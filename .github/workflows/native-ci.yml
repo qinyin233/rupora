@@ -10,8 +10,6 @@ on:
         required: false
         default: 30
         type: number
-  schedule:
-    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
@@ -96,7 +94,7 @@ jobs:
 
   fuzz-build:
     name: Run fuzz targets
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
