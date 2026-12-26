@@ -20,6 +20,7 @@ pub(in crate::editor) struct SourceLayout {
 // blinks. Reuse the parsed sections until text or styling actually changes.
 struct Regular {
     job: Arc<LayoutJob>,
+    reflowed: Option<(Arc<Galley>, Arc<Galley>)>,
     dark: bool,
     plain: Color32,
 }
@@ -365,13 +366,24 @@ impl SourceLayout {
             syntax::paint(&mut job, app_palette(dark));
             job
         };
-        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        self.regular = Some(Regular {
-            job: galley.job.clone(),
-            dark,
-            plain: color,
-        });
-        galley
+        ui.fonts_mut(|fonts| {
+            let original = fonts.layout_job(job);
+            if let Some((previous, visible)) =
+                self.regular.as_ref().and_then(|r| r.reflowed.as_ref())
+                && Arc::ptr_eq(previous, &original)
+            {
+                return visible.clone();
+            }
+            let visible = crate::typography::reflow(fonts, &original);
+            self.regular = Some(Regular {
+                job: original.job.clone(),
+                // Retain the font cache key only for corrected, bounded jobs.
+                reflowed: (!Arc::ptr_eq(&original, &visible)).then(|| (original, visible.clone())),
+                dark,
+                plain: color,
+            });
+            visible
+        })
     }
 
     fn layout(
@@ -462,9 +474,11 @@ impl SourceLayout {
                 let galley = if render {
                     let mut styled = job(state.text(i), &font, color, width);
                     highlight.apply(state, i, &mut styled, palette, &self.references);
-                    let actual = fonts.layout_job(styled);
+                    let original = fonts.layout_job(styled);
+                    let actual = crate::typography::reflow(fonts, &original);
                     state.lines[i].height = actual.size().y;
-                    live.push(actual.clone());
+                    // Keep the font cache entry for atlas invalidation.
+                    live.push(original);
                     actual
                 } else {
                     spacers
@@ -570,6 +584,30 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn regular_source_reuses_corrected_rows_until_the_layout_changes() {
+        let ctx = egui::Context::default();
+        let mut layout = SourceLayout::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let text = "## 小桥流水，春光正好。";
+            for width in 60..260 {
+                let visible = layout.regular_layout(ui, text, width as f32);
+                if layout.regular.as_ref().unwrap().reflowed.is_none() {
+                    continue;
+                }
+                let same = layout.regular_layout(ui, text, width as f32);
+                assert!(Arc::ptr_eq(&visible, &same));
+                let changed = layout.regular_layout(ui, "## 重新编辑", width as f32);
+                assert_eq!(changed.job.text, "## 重新编辑");
+                let wide = layout.regular_layout(ui, text, 600.);
+                assert_eq!(wide.rows.len(), 1);
+                assert!(layout.regular.as_ref().unwrap().reflowed.is_none());
+                return;
+            }
+            panic!("test never exercised corrected rows");
+        });
     }
 
     #[test]

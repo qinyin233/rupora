@@ -3983,6 +3983,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "unicase",
+ "unicode-segmentation",
  "ureq",
  "usvg",
  "winresource",

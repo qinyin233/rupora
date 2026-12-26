@@ -243,7 +243,7 @@ fn layout_cell(
         byte = end;
         character = run.range.end;
     }
-    ui.fonts_mut(|fonts| fonts.layout_job(job))
+    ui.fonts_mut(|fonts| crate::typography::layout(fonts, job))
 }
 
 fn visible(edges: &[f32], min: f32, max: f32) -> Range<usize> {

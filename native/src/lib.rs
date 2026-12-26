@@ -27,6 +27,7 @@ mod presentation;
 mod rendering;
 mod session;
 mod svg_fonts;
+mod typography;
 
 #[cfg(test)]
 mod interrupted_save_tests;

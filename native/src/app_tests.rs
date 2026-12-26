@@ -3962,6 +3962,61 @@ fn hybrid_test_frame(
 }
 
 #[test]
+fn cjk_soft_wrap_preserves_source_through_copy_ime_and_undo() {
+    let body = "周六的清晨，河道被夜雨洗得发亮。沿着石桥往东，穿过第一片芦苇，白鹭就站在浅滩边。";
+    let selected = "往东，穿过第一片芦苇，白鹭就站在";
+    for mode in [ViewMode::Hybrid, ViewMode::Edit, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        let mut source = format!("# 今夏的湿地\n\n{body}\n\n渡口🙂");
+        if mode == ViewMode::Split {
+            source.push_str(&"\n\n河面波光粼粼，水草在风里起伏。".repeat(420));
+        }
+        app.session[0].content = source.clone();
+        app.session[0].update_after_edit();
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let start = source[..source.find(selected).unwrap()].chars().count();
+        app.queue_editor_selection(start..start + selected.chars().count());
+        let frame = |app: &mut RuporaApp, events| {
+            editor_frame_at_size(app, &ctx, events, egui::vec2(825., 555.))
+        };
+        frame(&mut app, vec![]);
+        let copy = frame(&mut app, vec![egui::Event::Copy]);
+        assert!(
+            copy.platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd,egui::OutputCommand::CopyText(text) if text==selected)),
+            "{mode:?}"
+        );
+        frame(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "xiang".into(),
+                active_range_chars: Some(0..5),
+            })],
+        );
+        assert_eq!(app.session[0].content, source, "{mode:?}");
+        frame(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit(
+                "向西，夜鹭飞到".into(),
+            ))],
+        );
+        assert_eq!(
+            app.session[0].content,
+            source.replacen(selected, "向西，夜鹭飞到", 1),
+            "{mode:?}"
+        );
+        app.undo_active();
+        assert_eq!(app.session[0].content, source, "{mode:?}");
+    }
+}
+
+#[test]
 fn source_audit_cross_block_copy_then_type_and_cut_paste_keep_the_full_range() {
     for cut in [true, false] {
         let directory = tempfile::tempdir().unwrap();

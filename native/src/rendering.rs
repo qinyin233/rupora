@@ -170,7 +170,7 @@ pub(crate) fn wysiwyg_layout(
         job.sections[0].format.line_height = Some(WYSIWYG_BODY_LINE_HEIGHT);
         job.first_row_min_height = WYSIWYG_BODY_LINE_HEIGHT;
         job.keep_trailing_whitespace = true;
-        return ui.fonts_mut(|fonts| fonts.layout_job(job));
+        return ui.fonts_mut(|fonts| crate::typography::layout(fonts, job));
     }
 
     let mut job = LayoutJob::default();
@@ -209,7 +209,7 @@ pub(crate) fn wysiwyg_layout(
         job.append(&text[start..end], leading_space, format);
         previous_was_inline_code = is_inline_code;
     }
-    ui.fonts_mut(|fonts| fonts.layout_job(job))
+    ui.fonts_mut(|fonts| crate::typography::layout(fonts, job))
 }
 
 pub(crate) fn syntax_highlighted_code_layout(

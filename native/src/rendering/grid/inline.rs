@@ -241,7 +241,7 @@ impl<'a> ActiveCell<'a> {
                 format.font_id = FontId::proportional(15.5);
             }
             job.append(buffer.as_str(), 0., format);
-            ui.fonts_mut(|fonts| fonts.layout_job(job))
+            ui.fonts_mut(|fonts| crate::typography::layout(fonts, job))
         };
         let span = match visual {
             std::borrow::Cow::Borrowed(_) => cell.bytes.clone(),
