@@ -372,8 +372,15 @@ mod tests {
     #[test]
     fn verifies_a_signed_manifest_and_artifact() {
         let (payload, secret) = signed_payload("2.1.0");
-        let public = SigningKey::from_bytes(&secret).verifying_key().to_bytes();
+        // Pin the wire format used by the v2 signer. A round trip with
+        // the same library on both sides would miss incompatible changes.
+        let public = decode_verifying_key("6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=").unwrap();
+        assert_eq!(derive_verifying_key(&secret), public);
         let manifest = sign_manifest(payload.clone(), &secret).unwrap();
+        assert_eq!(
+            manifest.signature,
+            "kIMs/3pEAFDNLyv5WbXac+MJaYQDgrR41Zw5TWyFO0cLO4dcP46KYBQ8+0FmJjv8/PzFgtFVz9V0Ix7L4Yl6AQ=="
+        );
         let json = serde_json::to_string(&manifest).unwrap();
 
         let verified = verify_manifest(

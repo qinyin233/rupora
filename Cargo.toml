@@ -40,12 +40,12 @@ name = "editor_core"
 harness = false
 
 [dependencies]
-ammonia = "4.1.4"
+ammonia = "4.1.11"
 arboard = "3.6.1"
 base64 = "0.22.1"
 chardetng = "0.1.17"
 diffy = "0.5.1"
-ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 eframe = { version = "0.35.0", default-features = false, features = [
     "accesskit",
     "default_fonts",
@@ -74,7 +74,7 @@ mermaid-svg = "0.7.0"
 open = "5.4.0"
 pathdiff = "0.2.3"
 printpdf = { version = "0.12.5", default-features = false, features = ["html", "jpeg", "png", "svg"] }
-pulldown-cmark = "0.13.4"
+pulldown-cmark = "0.13.6"
 pulldown-cmark-escape = "0.11.0"
 ratex-layout = "0.1.14"
 ratex-parser = "0.1.14"
@@ -83,7 +83,7 @@ rfd = "0.17.2"
 resvg = "0.45.1"
 semver = "1.0.28"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 serde_yaml_ng = "0.10.0"
 sha2 = "0.10.9"
 tempfile = "3.27.0"
