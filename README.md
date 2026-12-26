@@ -84,9 +84,14 @@ RUPORA 使用原生 Rust 处理窗口、输入、Markdown 编辑、布局、渲�
 
 ### 1. 准备环境
 
-安装 [Rust](https://www.rust-lang.org/tools/install) `1.92` 或更高版本。
+安装 [Git](https://git-scm.com/downloads) 和 [Rust](https://www.rust-lang.org/tools/install) `1.92` 或更高版本。
 
-Windows 和 macOS 不需要额外的前端工具链。Debian/Ubuntu 还需要原生窗口依赖：
+**Windows** 使用默认的 MSVC 工具链时，可通过 Visual Studio Installer 安装
+[MSVC C++ 生成工具和 Windows SDK](https://rust-lang.github.io/rustup/installation/windows-msvc.html)，
+无需安装完整的 Visual Studio IDE。MSVC 提供链接器 `link.exe`，Windows SDK 提供系统库和资源编译器
+`rc.exe`，供 [build.rs](build.rs) 嵌入图标和版本信息。安装后重新打开终端。
+
+**Debian/Ubuntu** 还需要安装原生窗口依赖。
 
 ```bash
 sudo apt-get update

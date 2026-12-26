@@ -7,6 +7,7 @@
 - Rust 1.92 或更高版本
 - Windows、macOS，或带 Wayland/X11 的 Linux
 
+各平台的构建依赖见[快速开始](README.md#1-准备环境)。
 默认 2.x 原生应用不需要 Node.js、Tauri CLI 或 WebView 开发环境。
 
 ## 本地开发
@@ -14,8 +15,17 @@
 ```bash
 git clone https://github.com/qinyin233/rupora.git
 cd rupora
-cargo run
+cargo run --locked
 ```
+
+如需与 [CI](.github/workflows/native-ci.yml) 使用相同的 Rust 版本，可在仓库根目录运行以下命令。
+
+```bash
+rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
+rustup override set 1.92.0
+```
+
+这个版本设置只对本机的当前目录和子目录生效。在仓库根目录运行 `rustup override unset` 即可取消。
 
 提交前请运行：
 
