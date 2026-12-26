@@ -1617,18 +1617,48 @@ impl RuporaApp {
     }
 
     fn save_recovery_snapshot_if_due(&mut self) {
-        if self.last_recovery_write.elapsed() < Duration::from_secs(5) {
+        if let Some(result) = self.recovery_store.poll_write() {
+            self.note_recovery_result(result);
+        }
+        if self.last_recovery_write.elapsed() >= Duration::from_secs(5) {
+            self.schedule_recovery_snapshot();
+        }
+    }
+
+    fn schedule_recovery_snapshot(&mut self) {
+        if self.recovery_store.writing() {
             return;
         }
-        self.save_recovery_snapshot();
+        self.last_recovery_write = Instant::now();
+        if let Some(result) = self.recovery_store.schedule(self.session.documents()) {
+            self.note_recovery_result(result);
+        }
     }
 
     fn save_recovery_snapshot(&mut self) {
         self.last_recovery_write = Instant::now();
-        match self
+        let result = self
             .recovery_store
-            .save_if_changed(self.session.documents())
+            .save_if_changed(self.session.documents());
+        self.note_recovery_result(result);
+    }
+
+    fn finish_recovery_on_exit(&self) -> Result<(), String> {
+        if self.discard_recovery_on_exit
+            || self
+                .session
+                .documents()
+                .iter()
+                .all(|document| !document.dirty)
         {
+            self.recovery_store.clear()
+        } else {
+            self.recovery_store.save(self.session.documents())
+        }
+    }
+
+    fn note_recovery_result(&mut self, result: Result<(), String>) {
+        match result {
             Ok(()) => {
                 if self.recovery_error.take().as_ref() == Some(&self.status) {
                     self.status = "草稿恢复记录已更新".to_owned();
@@ -2440,20 +2470,16 @@ impl eframe::App for RuporaApp {
         self.opening.preserve_pending_session(&mut self.state);
         eframe::set_value(storage, APP_STATE_KEY, &self.state);
         eframe::set_value(storage, UI_EXPERIENCE_KEY, &CURRENT_UI_EXPERIENCE);
-        self.save_recovery_snapshot();
+        // eframe also saves settings periodically on the UI thread. Share the
+        // ordinary checkpoint timer here. on_exit handles the final barrier.
+        if !self.discard_recovery_on_exit {
+            self.save_recovery_snapshot_if_due();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.discard_recovery_on_exit
-            || self
-                .session
-                .documents()
-                .iter()
-                .all(|document| !document.dirty)
-        {
-            let _ = self.recovery_store.clear();
-        } else {
-            let _ = self.recovery_store.save(self.session.documents());
+        if self.finish_recovery_on_exit().is_err() {
+            diagnostics::append_event("WARN", "Could not finalize draft recovery on exit").ok();
         }
         diagnostics::append_event("INFO", "RUPORA exited normally").ok();
     }

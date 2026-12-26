@@ -920,26 +920,31 @@ impl RuporaApp {
                         if let Some(error) = &self.recovery_error {
                             // Keep the warning visible across ordinary status
                             // updates, even if there is no room for statistics.
-                            let detail = format!("{error}\n请手动保存文稿。点击重试更新恢复记录。");
-                            let retry = ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("草稿备份异常 · 重试")
-                                            .size(12.0)
-                                            .color(ui.visuals().warn_fg_color),
-                                    )
-                                    .truncate(),
+                            let pending = self.recovery_store.writing();
+                            let (label, hint) = if pending {
+                                ("正在重试草稿备份…", "正在重试。请手动保存重要修改。")
+                            } else {
+                                (
+                                    "草稿备份异常 · 重试",
+                                    "请手动保存文稿。点击重试更新恢复记录。",
                                 )
-                                .on_hover_text(&detail);
-                            ui.ctx().accesskit_node_builder(retry.id, |node| {
+                            };
+                            let detail = format!("{error}\n{hint}");
+                            let message = RichText::new(label)
+                                .size(12.0)
+                                .color(ui.visuals().warn_fg_color);
+                            let response = if pending {
+                                ui.add(egui::Label::new(message).selectable(false).truncate())
+                            } else {
+                                ui.add(Button::new(message).truncate())
+                            }
+                            .on_hover_text(&detail);
+                            ui.ctx().accesskit_node_builder(response.id, |node| {
+                                node.set_label(label);
                                 node.set_description(detail);
                             });
-                            if retry.command_clicked() {
-                                self.save_recovery_snapshot();
-                                self.status = self
-                                    .recovery_error
-                                    .clone()
-                                    .unwrap_or_else(|| "草稿恢复记录已更新".to_owned());
+                            if !pending && response.command_clicked() {
+                                self.schedule_recovery_snapshot();
                             }
                             ui.add_space(12.0);
                         }
@@ -959,15 +964,34 @@ impl RuporaApp {
                             );
                             let compact = format!("{} 字符", a.characters);
                             if width >= 390.0 {
-                                ui.add(
-                                    egui::Label::new(caption(if width >= 670.0 {
-                                        &info
+                                let mut detail = format!("{} 词    {info}", a.words);
+                                if doc.dirty {
+                                    let hint = if self
+                                        .recovery_store
+                                        .last_write_included(doc.snapshot_token())
+                                    {
+                                        "上次草稿备份已包含当前版本。文稿尚未保存。"
+                                    } else if self.recovery_store.writing() {
+                                        "正在备份草稿。新修改会在下一轮备份。文稿尚未保存。"
                                     } else {
-                                        &compact
-                                    }))
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!("{} 词    {info}", a.words));
+                                        "最新修改正在等待草稿备份。文稿尚未保存。"
+                                    };
+                                    detail.push('\n');
+                                    detail.push_str(hint);
+                                }
+                                let stats = ui
+                                    .add(
+                                        egui::Label::new(caption(if width >= 670.0 {
+                                            &info
+                                        } else {
+                                            &compact
+                                        }))
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&detail);
+                                ui.ctx().accesskit_node_builder(stats.id, |node| {
+                                    node.set_description(detail);
+                                });
                                 ui.add_space(16.0);
                             }
                             if matches!(self.state.view_mode, ViewMode::Edit | ViewMode::Split)

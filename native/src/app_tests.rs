@@ -1689,11 +1689,13 @@ fn failed_draft_backup_survives_status_updates_and_can_be_retried_from_the_foote
         data: None,
     });
     frame(&mut app, vec![retry.clone()]);
+    poll_timed_recovery(&mut app);
     assert!(app.recovery_error.is_some());
     assert_eq!(fs::read_to_string(&blocked).unwrap(), "file, not directory");
     fs::remove_file(&blocked).unwrap();
     fs::create_dir(&blocked).unwrap();
     frame(&mut app, vec![retry]);
+    poll_timed_recovery(&mut app);
     assert!(app.recovery_error.is_none());
     assert!(
         !frame(&mut app, vec![])
@@ -3503,6 +3505,153 @@ fn tab_reveals_an_overflowed_close_button_before_enter_closes_its_document() {
     panic!("Tab never reached {close}");
 }
 
+fn start_timed_recovery(app: &mut RuporaApp) {
+    app.last_recovery_write = Instant::now() - Duration::from_secs(6);
+    app.save_recovery_snapshot_if_due();
+    assert!(app.recovery_store.writing());
+}
+
+fn poll_timed_recovery(app: &mut RuporaApp) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.recovery_store.writing() {
+        assert!(Instant::now() < deadline, "recovery worker did not finish");
+        app.save_recovery_snapshot_if_due();
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn footer_describes_the_last_completed_draft_without_claiming_a_file_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.insert_text("秋日的山林", EditKind::Other);
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    ctx.enable_accesskit();
+
+    // Draw without a timer poll so that even a fast worker remains pending.
+    let detail = |app: &mut RuporaApp, width| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 540.),
+            )),
+            ..Default::default()
+        };
+        let tree = ctx
+            .run_ui(input, |root| app.status_bar(root))
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        tree.nodes
+            .iter()
+            .filter_map(|(_, node)| node.description())
+            .find(|description| description.contains("字符"))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(detail(&mut app, 820.).contains("等待草稿备份"));
+    start_timed_recovery(&mut app);
+    assert!(detail(&mut app, 510.).contains("正在备份草稿"));
+    poll_timed_recovery(&mut app);
+    let backed_up = detail(&mut app, 820.);
+    assert!(backed_up.contains("已包含当前版本"));
+    assert!(backed_up.contains("文稿尚未保存"));
+    app.insert_text("，秋雨", EditKind::Other);
+    assert!(detail(&mut app, 510.).contains("等待草稿备份"));
+    assert!(app.session[0].dirty);
+}
+
+#[test]
+fn timed_recovery_keeps_edits_made_during_the_previous_checkpoint_dirty() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.insert_text("第一版🙂", EditKind::Other);
+    start_timed_recovery(&mut app);
+    app.insert_text("第二版", EditKind::Other);
+    assert!(
+        app.recovery_store
+            .schedule(app.session.documents())
+            .is_none()
+    );
+    poll_timed_recovery(&mut app);
+    assert_eq!(app.recovery_store.load().unwrap()[0].content, "第一版🙂");
+    assert_eq!(app.session[0].content, "第一版🙂第二版");
+    assert!(app.session[0].dirty);
+
+    // Periodic eframe settings persistence must not block on a fresh write.
+    app.last_recovery_write = Instant::now() - Duration::from_secs(6);
+    eframe::App::save(&mut app, &mut TestAppStorage::default());
+    assert!(app.recovery_store.writing());
+    poll_timed_recovery(&mut app);
+    assert_eq!(
+        app.recovery_store.load().unwrap()[0].content,
+        "第一版🙂第二版"
+    );
+    assert!(app.recovery_error.is_none());
+}
+
+#[test]
+fn timed_recovery_reports_io_errors_and_retries_the_same_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    let blocked = directory.path().join("missing");
+    fs::write(&blocked, "not a directory").unwrap();
+    app.recovery_store = RecoveryStore::at(blocked.join("recovery.json"));
+    app.new_document();
+    app.insert_text("保留这段正文", EditKind::Other);
+    start_timed_recovery(&mut app);
+    poll_timed_recovery(&mut app);
+    assert_eq!(app.recovery_error.as_deref(), Some(app.status.as_str()));
+    assert!(app.status.contains("无法创建恢复目录"));
+    fs::remove_file(&blocked).unwrap();
+    start_timed_recovery(&mut app);
+    app.status = "已切换视图".into();
+    poll_timed_recovery(&mut app);
+    assert_eq!(app.status, "已切换视图");
+    assert!(app.recovery_error.is_none());
+    assert_eq!(
+        app.recovery_store.load().unwrap()[0].content,
+        "保留这段正文"
+    );
+}
+
+#[test]
+fn timed_recovery_cannot_restore_discarded_or_saved_tabs_after_exit_or_close() {
+    for discard in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.insert_text("正在保存", EditKind::Other);
+        start_timed_recovery(&mut app);
+        app.insert_text("最后一笔", EditKind::Other);
+        app.discard_recovery_on_exit = discard;
+        app.finish_recovery_on_exit().unwrap();
+        assert!(!app.recovery_store.writing());
+        if discard {
+            assert!(!directory.path().join("recovery.json").exists());
+        } else {
+            assert_eq!(
+                app.recovery_store.load().unwrap()[0].content,
+                "正在保存最后一笔"
+            );
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.insert_text("上一个草稿", EditKind::Other);
+    start_timed_recovery(&mut app);
+    app.session[0].undo().unwrap();
+    assert!(!app.session[0].dirty);
+    app.close_document(0);
+    assert!(!app.recovery_store.writing());
+    assert!(!directory.path().join("recovery.json").exists());
+}
+
 #[test]
 fn recovery_timer_skips_unchanged_drafts_and_repairs_a_missing_checkpoint() {
     let directory = tempfile::tempdir().unwrap();
@@ -3512,6 +3661,9 @@ fn recovery_timer_skips_unchanged_drafts_and_repairs_a_missing_checkpoint() {
     let timer = |app: &mut RuporaApp| {
         app.last_recovery_write = Instant::now() - Duration::from_secs(6);
         app.save_recovery_snapshot_if_due();
+        if let Some(result) = app.recovery_store.finish_write() {
+            result.unwrap();
+        }
     };
     app.session[0].edit(EditKind::Other, None, |text| {
         *text = "草稿🙂abcdef".repeat(4096);
@@ -3564,6 +3716,11 @@ fn successful_save_retires_the_old_checkpoint_before_the_next_timer() {
     app.save_recovery_snapshot();
     assert_eq!(app.recovery_store.load().unwrap().len(), 2);
     app.session[1].edit(EditKind::Typing, None, |text| {
+        text.push_str("修改中");
+        None
+    });
+    start_timed_recovery(&mut app);
+    app.session[1].edit(EditKind::Typing, None, |text| {
         *text = "第一行\n定稿🙂".into();
         None
     });
@@ -3572,6 +3729,7 @@ fn successful_save_retires_the_old_checkpoint_before_the_next_timer() {
 
     assert_eq!(fs::read_to_string(&path).unwrap(), "第一行\r\n定稿🙂");
     assert!(!app.session[1].dirty);
+    assert!(!app.recovery_store.writing());
     let recovery = app.recovery_store.load().unwrap();
     assert_eq!(recovery.len(), 1);
     assert_eq!(recovery[0].content, "继续保留🙂");

@@ -97,13 +97,14 @@ enum Scenario {
     ExistingDocument,
     NewDocument,
     RecoveryRewrite,
+    TimedRecoveryRewrite,
 }
 
 impl Scenario {
     fn writer(self) -> &'static str {
         match self {
             Self::ExistingDocument | Self::NewDocument => "document",
-            Self::RecoveryRewrite => "recovery",
+            Self::RecoveryRewrite | Self::TimedRecoveryRewrite => "recovery",
         }
     }
 }
@@ -112,6 +113,13 @@ impl Scenario {
 struct RunSpec {
     scenario: Scenario,
     stage: String,
+}
+
+// Pass only the isolated child process's interruption request to its writer.
+// Other concurrent tests keep their own thread-local state.
+pub(crate) fn worker_checkpoint() -> impl FnOnce() + Send + 'static {
+    let request = INTERRUPT.with(|slot| slot.borrow().clone());
+    move || INTERRUPT.with(|slot| *slot.borrow_mut() = request)
 }
 
 fn edit_to(document: &mut Document, content: &str) {
@@ -144,12 +152,17 @@ fn interrupted_save_child() {
     match spec.scenario {
         Scenario::ExistingDocument => document.save(false).unwrap(),
         Scenario::NewDocument => document.save_as(target, false).unwrap(),
-        Scenario::RecoveryRewrite => {
+        Scenario::RecoveryRewrite | Scenario::TimedRecoveryRewrite => {
             let mut untitled = Document::untitled(2);
             edit_to(&mut untitled, UNTITLED_NEW);
-            RecoveryStore::at(root.join("recovery.json"))
-                .save(&[document, untitled])
-                .unwrap();
+            let store = RecoveryStore::at(root.join("recovery.json"));
+            let documents = [document, untitled];
+            if matches!(spec.scenario, Scenario::TimedRecoveryRewrite) {
+                assert!(store.schedule(&documents).is_none());
+                store.finish_write().unwrap().unwrap();
+            } else {
+                store.save(&documents).unwrap();
+            }
         }
     }
     panic!("the requested checkpoint was never reached");
@@ -285,7 +298,10 @@ fn fixture(scenario: Scenario) -> tempfile::TempDir {
     };
     edit_to(&mut document, CHECKPOINT);
     let mut documents = vec![document];
-    if matches!(scenario, Scenario::RecoveryRewrite) {
+    if matches!(
+        scenario,
+        Scenario::RecoveryRewrite | Scenario::TimedRecoveryRewrite
+    ) {
         let mut untitled = Document::untitled(2);
         edit_to(&mut untitled, UNTITLED_OLD);
         documents.push(untitled);
@@ -441,20 +457,26 @@ fn process_termination_during_document_save_preserves_disk_and_checkpoint() {
 
 #[test]
 fn process_termination_during_recovery_save_preserves_complete_drafts_and_newer_disk() {
+    for scenario in [Scenario::RecoveryRewrite, Scenario::TimedRecoveryRewrite] {
+        check_interrupted_recovery(scenario);
+    }
+}
+
+fn check_interrupted_recovery(scenario: Scenario) {
     for stage in STAGES {
-        let directory = fixture(Scenario::RecoveryRewrite);
+        let directory = fixture(scenario);
         let root = directory.path();
         let _locks = IsolatedLocks::in_directory(root);
         let target = root.join("document.md");
         let snapshot = root.join("recovery.json");
         let old_snapshot = fs::read(&snapshot).unwrap();
         eprintln!(
-            "process kill: RecoveryRewrite/{stage} on {}-{} at {} (filesystem not queried by harness)",
+            "process kill: {scenario:?}/{stage} on {}-{} at {} (filesystem not queried by harness)",
             std::env::consts::OS,
             std::env::consts::ARCH,
             root.display()
         );
-        let mut writer = InterruptedWriter::start(root, Scenario::RecoveryRewrite, stage);
+        let mut writer = InterruptedWriter::start(root, scenario, stage);
         assert_lock_is_held(&target);
         writer.kill_and_reap();
         assert_lock_is_released(&target);

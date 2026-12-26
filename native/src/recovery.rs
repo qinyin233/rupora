@@ -1,3 +1,6 @@
+mod background;
+mod encoder;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{HashSet, hash_map::DefaultHasher},
@@ -14,6 +17,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::document::{Document, SnapshotToken};
+use background::{Draft, PendingWrite};
 
 const RECOVERY_VERSION: u32 = 4;
 const MAX_RECOVERY_BYTES: u64 = 64 * 1024 * 1024;
@@ -134,51 +138,6 @@ struct RecoveryEntryRef<'a> {
     line_ending: Option<&'a str>,
 }
 
-struct BoundedByteCounter {
-    bytes: usize,
-    limit: usize,
-    exceeded: bool,
-}
-
-fn entries_fit_budget(entries: &[RecoveryEntry]) -> Result<bool, String> {
-    if entries.len() > MAX_RECOVERY_DOCUMENTS {
-        return Ok(false);
-    }
-    let mut counter = BoundedByteCounter {
-        bytes: 0,
-        limit: (MAX_RECOVERY_BYTES as usize).saturating_sub(1_024),
-        exceeded: false,
-    };
-    match serde_json::to_writer(&mut counter, entries) {
-        Ok(()) => Ok(true),
-        Err(_) if counter.exceeded => Ok(false),
-        Err(error) => Err(format!("无法估算恢复快照编码大小：{error}")),
-    }
-}
-
-impl Write for BoundedByteCounter {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let Some(next) = self.bytes.checked_add(buffer.len()) else {
-            self.exceeded = true;
-            return Err(std::io::Error::other(
-                "serialized recovery entry is too large",
-            ));
-        };
-        if next > self.limit {
-            self.exceeded = true;
-            return Err(std::io::Error::other(
-                "serialized recovery entry is too large",
-            ));
-        }
-        self.bytes = next;
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 enum RecoveryLoadError {
     Corrupt(String),
     Preserve(String),
@@ -188,6 +147,7 @@ pub struct RecoveryStore {
     path: Option<PathBuf>,
     preserve_blocked: Cell<bool>,
     written_snapshot: RefCell<Option<WrittenSnapshot>>,
+    pending: RefCell<Option<PendingWrite>>,
 }
 
 #[derive(Clone)]
@@ -214,23 +174,25 @@ fn checkpoint_metadata(path: &Path) -> Option<(u64, SystemTime)> {
 impl RecoveryStore {
     pub fn for_app(app_id: &str) -> Self {
         let path = eframe::storage_dir(app_id).map(|directory| directory.join("recovery.json"));
+        Self::new(path)
+    }
+
+    fn new(path: Option<PathBuf>) -> Self {
         Self {
             path,
             preserve_blocked: Cell::new(false),
             written_snapshot: RefCell::new(None),
+            pending: RefCell::new(None),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn at(path: PathBuf) -> Self {
-        Self {
-            path: Some(path),
-            preserve_blocked: Cell::new(false),
-            written_snapshot: RefCell::new(None),
-        }
+        Self::new(Some(path))
     }
 
     pub fn load(&self) -> Result<Vec<RecoveryEntry>, String> {
+        let _ = self.finish_write();
         let Some(path) = self.path.as_deref() else {
             return Ok(Vec::new());
         };
@@ -273,6 +235,14 @@ impl RecoveryStore {
     /// An explicit save still writes unconditionally. A failed or partial
     /// checkpoint cannot acknowledge edits it did not store.
     pub(crate) fn save_if_changed(&self, documents: &[Document]) -> Result<(), String> {
+        let _ = self.finish_write();
+        if self.is_current(documents) {
+            return Ok(());
+        }
+        self.save(documents)
+    }
+
+    fn is_current(&self, documents: &[Document]) -> bool {
         if !self.preserve_blocked.get()
             && let Some(path) = self.path.as_deref()
             && let Some(checkpoint) = self
@@ -280,39 +250,54 @@ impl RecoveryStore {
                 .borrow()
                 .as_ref()
                 .and_then(|written| written.complete.as_ref())
-            && documents
+        {
+            return documents
                 .iter()
                 .filter(|doc| doc.dirty)
                 .map(Document::snapshot_token)
                 .eq(checkpoint.versions.iter().copied())
-            && checkpoint_metadata(path) == Some(checkpoint.file)
-        {
-            return Ok(());
+                && checkpoint_metadata(path) == Some(checkpoint.file);
         }
-        self.save(documents)
+        false
     }
 
     pub fn save(&self, documents: &[Document]) -> Result<(), String> {
+        let _ = self.finish_write();
+        // Explicit saves borrow strings and use the same encoder as the timer.
+        self.save_drafts(&Draft::collect(documents))
+    }
+
+    fn save_drafts(&self, documents: &[Draft<'_>]) -> Result<(), String> {
         if self.preserve_blocked.get() {
             return Err("恢复快照来自不受支持的版本或暂时不可读，已禁止覆盖".to_owned());
         }
-        let dirty_documents = documents.iter().filter(|document| document.dirty).count();
+        let dirty_documents = documents.len();
         if dirty_documents == 0 {
             return self.clear();
         }
         let Some(path) = self.path.as_deref() else {
             return Err("无法定位恢复目录，请手动保存未保存的文稿".to_owned());
         };
-        let mut entries = Vec::new();
+        let saved_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let mut encoder = encoder::Encoder::new(saved_at_unix_ms);
         let mut document_ids = Vec::new();
-        let mut estimated_bytes = 1_024usize;
         let mut omitted_ids = HashSet::new();
-        for document in documents.iter().filter(|document| document.dirty) {
-            if entries.len() >= MAX_RECOVERY_DOCUMENTS {
+        for document in documents {
+            // Escaping can only increase byte length. Do not scan a draft
+            // which already exceeds the remaining budget.
+            if document_ids.len() >= MAX_RECOVERY_DOCUMENTS
+                || document
+                    .content
+                    .len()
+                    .saturating_add(document.base_content.len())
+                    >= encoder.remaining()
+            {
                 omitted_ids.insert(document.id());
                 continue;
             }
-            let base_content = document.recovery_base_content();
             let path_native = document
                 .path
                 .as_deref()
@@ -322,76 +307,57 @@ impl RecoveryStore {
                 path: None,
                 path_native: path_native.as_ref(),
                 content: &document.content,
-                base_content: Some(base_content),
-                encoding: Some(document.encoding.label()),
-                line_ending: Some(document.line_ending.label()),
+                base_content: Some(&document.base_content),
+                encoding: Some(document.encoding),
+                line_ending: Some(document.line_ending),
             };
-            let remaining_budget = (MAX_RECOVERY_BYTES as usize).saturating_sub(estimated_bytes);
-            let mut counter = BoundedByteCounter {
-                bytes: 0,
-                limit: remaining_budget.saturating_sub(1),
-                exceeded: false,
-            };
-            if let Err(error) = serde_json::to_writer(&mut counter, &entry_ref) {
-                if !counter.exceeded {
-                    return Err(format!("无法估算恢复条目编码大小：{error}"));
-                }
+            if encoder.append(&entry_ref)? {
+                document_ids.push(document.id());
+            } else {
                 omitted_ids.insert(document.id());
-                continue;
             }
-            let Some(next_estimate) = estimated_bytes.checked_add(counter.bytes + 1) else {
-                omitted_ids.insert(document.id());
-                continue;
-            };
-            if next_estimate as u64 > MAX_RECOVERY_BYTES {
-                omitted_ids.insert(document.id());
-                continue;
-            }
-            estimated_bytes = next_estimate;
-            document_ids.push(document.id());
-            entries.push(RecoveryEntry {
-                path: None,
-                path_native,
-                content: document.content.clone(),
-                base_content: Some(base_content.to_owned()),
-                encoding: Some(document.encoding.label().to_owned()),
-                line_ending: Some(document.line_ending.label().to_owned()),
-            });
         }
 
-        let mut updated_documents = entries.len();
+        let mut updated_documents = document_ids.len();
         let mut retained_documents = 0;
         if !omitted_ids.is_empty()
             && let Some(previous) = self.previous_snapshot_for(documents)?
         {
+            let mut fits = true;
             for (id, entry) in &previous {
                 if omitted_ids.contains(id) {
+                    if document_ids.len() >= MAX_RECOVERY_DOCUMENTS || !encoder.append(entry)? {
+                        fits = false;
+                        break;
+                    }
                     document_ids.push(*id);
-                    entries.push(entry.clone());
                     retained_documents += 1;
                 }
             }
-            if !entries_fit_budget(&entries)? {
+            // The combined budget includes the closing array bracket.
+            if !fits || encoder.remaining() == 0 {
                 // Updating some entries must not evict the only recovery
                 // copy of another. If both cannot fit, retain the previous
                 // copies, pruning documents explicitly closed or saved.
                 document_ids.clear();
-                entries.clear();
+                encoder.reset();
                 for (id, entry) in previous {
+                    if !encoder.append(&entry)? {
+                        return Err("无法完整保留旧恢复副本；本次未写入".to_owned());
+                    }
                     document_ids.push(id);
-                    entries.push(entry);
                 }
                 updated_documents = 0;
-                retained_documents = entries.len();
+                retained_documents = document_ids.len();
             }
-            if entries.is_empty() {
+            if document_ids.is_empty() {
                 // The known old snapshot contained only documents that
                 // were closed or saved. Do not resurrect them merely
                 // because every remaining draft is too large to store.
                 self.clear()?;
             }
         }
-        if entries.is_empty() {
+        if document_ids.is_empty() {
             return Err(
                 "所有未保存文档都超过恢复资源预算，当前没有可保留的恢复副本；最新修改未保存"
                     .to_owned(),
@@ -402,20 +368,7 @@ impl RecoveryStore {
                 .map_err(|error| format!("无法创建恢复目录 {}：{error}", parent.display()))?;
         }
 
-        let saved_at_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let checksum = entries_sha256(&entries)?;
-        let snapshot = RecoverySnapshot {
-            version: RECOVERY_VERSION,
-            saved_at_unix_ms,
-            checksum: None,
-            checksum_sha256: Some(checksum.clone()),
-            documents: entries,
-        };
-        let json = serde_json::to_vec(&snapshot)
-            .map_err(|error| format!("无法序列化恢复数据：{error}"))?;
+        let (json, checksum) = encoder.finish();
         if json.len() as u64 > MAX_RECOVERY_BYTES {
             return Err("恢复快照编码后超过资源预算；已保留之前的快照".to_owned());
         }
@@ -423,11 +376,7 @@ impl RecoveryStore {
         let complete = checkpoint_metadata(path)
             .filter(|(len, _)| omitted_ids.is_empty() && *len == json.len() as u64)
             .map(|file| CompleteCheckpoint {
-                versions: documents
-                    .iter()
-                    .filter(|doc| doc.dirty)
-                    .map(Document::snapshot_token)
-                    .collect(),
+                versions: documents.iter().map(|doc| doc.token).collect(),
                 file,
             });
         *self.written_snapshot.borrow_mut() = Some(WrittenSnapshot {
@@ -446,6 +395,7 @@ impl RecoveryStore {
     }
 
     pub fn clear(&self) -> Result<(), String> {
+        let _ = self.finish_write();
         if self.preserve_blocked.get() {
             return Err("恢复快照已被保护，不能自动清理".to_owned());
         }
@@ -465,7 +415,7 @@ impl RecoveryStore {
 
     fn previous_snapshot_for(
         &self,
-        documents: &[Document],
+        documents: &[Draft<'_>],
     ) -> Result<Option<Vec<(u64, RecoveryEntry)>>, String> {
         let Some(path) = self.path.as_deref() else {
             return Ok(None);
@@ -509,10 +459,7 @@ impl RecoveryStore {
         }
         let mut retained = Vec::new();
         for (id, mut entry) in written.document_ids.into_iter().zip(entries) {
-            let Some(document) = documents
-                .iter()
-                .find(|document| document.id() == id && document.dirty)
-            else {
+            let Some(document) = documents.iter().find(|document| document.id() == id) else {
                 continue;
             };
             let previous_path = entry
@@ -521,7 +468,7 @@ impl RecoveryStore {
                 .map(RecoveryPath::decode)
                 .transpose()?
                 .or_else(|| entry.path.clone());
-            if previous_path != document.path {
+            if previous_path.as_deref() != document.path.as_deref() {
                 // A save-as or relink can change the file associated with this
                 // ID. Preserve old text as a copy, never against the old file.
                 entry.path = None;
@@ -871,6 +818,60 @@ mod tests {
         documents.remove(0);
         store.save_if_changed(&documents).unwrap();
         assert_eq!(store.load().unwrap().last().unwrap().content, "draft 100");
+    }
+
+    #[test]
+    fn partial_background_retries_keep_identity_and_release_the_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("recovery.json");
+        let store = RecoveryStore::at(path.clone());
+        let mut documents = audit_dirty_documents(MAX_RECOVERY_DOCUMENTS + 1);
+        let checkpoint = |docs: &[Document]| {
+            assert!(store.schedule(docs).is_none());
+            let result = store.finish_write().unwrap();
+            assert!(!store.writing());
+            result
+        };
+        assert!(checkpoint(&documents).unwrap_err().contains("预算不足"));
+        assert!(!store.last_write_included(documents[0].snapshot_token()));
+
+        // Move the oldest protected draft outside the selection. Replacing
+        // it with the new tab would silently evict its only recovery copy.
+        documents.rotate_left(1);
+        let error = checkpoint(&documents).unwrap_err();
+        assert!(error.contains("已更新 0 个文档"), "{error}");
+        let entries = store.load().unwrap();
+        assert_eq!(entries.len(), MAX_RECOVERY_DOCUMENTS);
+        assert!(entries.iter().any(|entry| entry.content == "draft 0"));
+        assert!(!entries.iter().any(|entry| entry.content == "draft 100"));
+
+        documents.pop();
+        checkpoint(&documents).unwrap();
+        assert!(store.last_write_included(documents[0].snapshot_token()));
+        assert_eq!(store.load().unwrap().last().unwrap().content, "draft 100");
+        assert!(matches!(store.schedule(&documents), Some(Ok(()))));
+        assert!(!store.writing());
+        fs::remove_file(&path).unwrap();
+        checkpoint(&documents).unwrap();
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn protected_snapshots_and_explicit_clear_win_over_the_timer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("recovery.json");
+        let docs = audit_dirty_documents(2);
+        let store = RecoveryStore::at(path.clone());
+        assert!(store.schedule(&docs).is_none());
+        store.clear().unwrap();
+        assert!(!store.writing());
+        assert!(!path.exists());
+        let future = br#"{"version":999,"documents":[]}"#;
+        fs::write(&path, future).unwrap();
+        assert!(store.load().is_err());
+        assert!(store.schedule(&docs).unwrap().is_err());
+        assert!(!store.writing());
+        assert_eq!(fs::read(&path).unwrap(), future);
     }
 
     #[test]

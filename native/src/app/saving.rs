@@ -64,6 +64,11 @@ impl RuporaApp {
         choose: impl FnOnce(&str, bool) -> Option<PathBuf>,
         confirm: impl FnOnce(&Path, bool) -> bool,
     ) -> Result<bool, String> {
+        // A checkpoint of the old version must not commit after the new
+        // file. Finish it before checking the save target and prompting.
+        if let Some(result) = self.recovery_store.finish_write() {
+            self.note_recovery_result(result);
+        }
         if self.session[index].path.is_none() || force_dialog || encoding.is_some() {
             let Some(path) = choose(&self.session[index].title(), encoding.is_some()) else {
                 return Ok(false);
