@@ -1,6 +1,10 @@
 //! Shell integration regressions: menus, file lifecycle and editor wiring.
 #[path = "app/library_tests.rs"]
 mod library_tests;
+#[path = "app/outline_tests.rs"]
+mod outline_tests;
+#[path = "app/panel_input.rs"]
+mod panel_input;
 
 #[derive(Default)]
 struct TestAppStorage(std::collections::HashMap<String, String>);

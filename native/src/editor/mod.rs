@@ -110,6 +110,13 @@ struct PaneScroll {
     hovered: bool,
 }
 
+// Use the painted text, excluding the space between blocks. A clipped
+// sliver at the top should not keep the preceding section selected.
+fn visible_for_outline(ui: &Ui, rect: egui::Rect) -> bool {
+    let clip = ui.clip_rect();
+    rect.bottom() > clip.top() + (rect.height() * 0.5).min(10.0) && rect.top() < clip.bottom()
+}
+
 fn reveal_caret(ui: &Ui, caret: egui::Rect) {
     // Keep local typing steady, but leave context on both sides of a distant
     // target reached through the outline, search or a view switch.
@@ -160,6 +167,13 @@ enum ImeFrameAction {
     Cancel,
 }
 
+/// The source caret when editing, or the first visible block when reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutlinePosition {
+    Character(usize),
+    Line(usize),
+}
+
 #[derive(Default)]
 pub(crate) struct EditorSurface {
     editor_cursor: Option<CCursorRange>,
@@ -171,6 +185,8 @@ pub(crate) struct EditorSurface {
     hybrid_ime_session: Option<HybridImeSession>,
     source_ime_session: Option<SourceImeSession>,
     source_position: Option<source::SourcePosition>,
+    visible_line: Option<usize>,
+    preview_jump: Option<BlockId>,
     ime_interrupted_frame: Option<u64>,
     hybrid_pointer_anchor: Option<HybridPointerAnchor>,
     hybrid_cross_selection: Option<HybridCrossSelection>,
@@ -226,7 +242,28 @@ impl EditorSurface {
     pub(crate) fn defer_format(&mut self, command: MarkdownCommand) {
         self.deferred_command = Some(ContextCommand::Format(command));
     }
+    pub(crate) fn outline_position(&self, mode: ViewMode) -> OutlinePosition {
+        use OutlinePosition::{Character, Line};
+        if let Some(cursor) = self.pending_editor_cursor {
+            return Character(cursor.primary.index.0);
+        }
+        if mode == ViewMode::Edit
+            || mode == ViewMode::Split && self.split_scroll_driver != SplitScrollDriver::Preview
+        {
+            if let Some(position) = &self.source_position {
+                return Character(position.anchor.index.0);
+            }
+        } else if let Some(line) = self.visible_line {
+            return Line(line);
+        }
+        Character(
+            self.editor_cursor
+                .map_or(0, |cursor| cursor.primary.index.0),
+        )
+    }
     pub(crate) fn change_mode(&mut self, mode: ViewMode) {
+        self.visible_line = None;
+        self.preview_jump = None;
         self.pending_editor_cursor = self.editor_cursor;
         self.split_preview_cursor = None;
         self.source_position = None;
@@ -236,6 +273,8 @@ impl EditorSurface {
         }
     }
     pub(crate) fn invalidate_content(&mut self) {
+        self.visible_line = None;
+        self.preview_jump = None;
         self.split_preview_cursor = None;
         self.source_position = None;
         self.hybrid_active = None;

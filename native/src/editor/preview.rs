@@ -31,6 +31,15 @@ impl EditorSurface {
                 .prepare_document(document_id, source, blocks, references.clone());
         let dark = options.dark;
         let palette = app_palette(options.dark);
+        // Near the end of a document a heading may never reach the top.
+        // Keep an explicit jump selected while its block is still visible.
+        let jump = if split {
+            None
+        } else {
+            scroll_to_block.or(self.preview_jump)
+        };
+        let mut visible_jump = None;
+        let mut first_line = None;
         let mut task_toggle = None;
         let mut clicked_destination = None;
         let mut scroll_area = ScrollArea::vertical()
@@ -67,6 +76,12 @@ impl EditorSurface {
                             let preview_source = prepared.preview_source();
                             let code = fenced_code_content(source_block);
                             let preview = prepared.show(ui);
+                            if visible_for_outline(ui, preview.rect) {
+                                first_line.get_or_insert(block.line);
+                                if jump == Some(block.id) {
+                                    visible_jump = Some((block.id, block.line));
+                                }
+                            }
                             let response = ui.interact(
                                 preview.rect,
                                 ui.make_persistent_id((
@@ -160,6 +175,8 @@ impl EditorSurface {
                             ui.add_space(12.0);
                             viewport.finish_block(ui, start, Some(&prepared));
                         }
+                        self.preview_jump = visible_jump.map(|(id, _)| id);
+                        self.visible_line = visible_jump.map(|(_, line)| line).or(first_line);
                         ui.add_space(60.0);
                     });
                 });

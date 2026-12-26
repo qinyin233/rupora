@@ -10,7 +10,7 @@ pub(super) struct SourcePosition {
     scale: f32,
     origin: f32,
     caret: Option<CCursor>,
-    anchor: CCursor,
+    pub(super) anchor: CCursor,
     y: f32,
 }
 

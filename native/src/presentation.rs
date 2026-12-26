@@ -641,31 +641,96 @@ pub(crate) fn library_section_action(
     clicked
 }
 
-pub(crate) fn outline_row(ui: &mut Ui, heading: &Heading, palette: AppPalette) -> bool {
-    let indent = f32::from(heading.level.saturating_sub(1)) * 10.0;
-    let label = RichText::new(&heading.text).size(13.0);
-    let label = match heading.level {
-        1 => label.strong().color(palette.text),
-        2 => label.color(palette.text),
-        _ => label.color(palette.secondary),
+pub(crate) fn outline_row(
+    ui: &Ui,
+    response: egui::Response,
+    heading: &Heading,
+    current: bool,
+    palette: AppPalette,
+) -> egui::Response {
+    let rect = response.rect;
+    // A single long line can be an entire document. Bound the text laid out
+    // for a sidebar row and tooltip without changing the underlying heading.
+    let prefix = &heading.text[..heading.text.floor_char_boundary(1024)];
+    let truncated;
+    let title = if prefix.len() < heading.text.len() {
+        truncated = format!("{prefix}…");
+        &truncated
+    } else if prefix.trim().is_empty() {
+        "未命名标题"
+    } else {
+        prefix
     };
-    ui.horizontal(|ui| {
-        ui.add_space(indent);
-        ui.add_sized(
-            [ui.available_width(), 28.0],
-            egui::Button::new("")
-                .left_text(label)
-                .frame(false)
-                .truncate(),
-        )
-        .on_hover_text(format!(
-            "{}\n第 {} 行 · H{}",
-            heading.text, heading.line, heading.level
-        ))
+    let painter = ui.painter();
+    if current || response.hovered() || response.is_pointer_button_down_on() {
+        painter.rect_filled(
+            rect,
+            5.0,
+            if current {
+                palette.accent_soft
+            } else {
+                palette.hover
+            },
+        );
+    }
+    if current {
+        painter.vline(
+            rect.left() + 4.,
+            rect.shrink(7.).y_range(),
+            Stroke::new(2.5, palette.accent),
+        );
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            5.,
+            Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if current {
+        palette.accent
+    } else if heading.level <= 2 {
+        palette.text
+    } else {
+        palette.secondary
+    };
+    let indent = 11.0 + f32::from(heading.level.saturating_sub(1)) * 9.;
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        FontId::proportional(if heading.level == 1 { 14.0 } else { 13.0 }),
+        color,
+    );
+    job.wrap.max_width = (rect.width() - indent - 6.).max(1.);
+    job.wrap.max_rows = 1;
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    painter.galley(
+        egui::pos2(
+            rect.left() + indent,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), current, title)
+    });
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_selected(current);
+        node.set_level(usize::from(heading.level));
+        node.set_description(format!("第 {} 行 · H{}", heading.line, heading.level));
+    });
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_ui_at_pointer(|ui| {
+            ui.label(title);
+            ui.label(
+                RichText::new(format!("第 {} 行 · H{}", heading.line, heading.level))
+                    .small()
+                    .weak(),
+            );
+        })
         .reveal_on_focus()
-        .command_clicked()
-    })
-    .inner
 }
 
 pub(crate) fn display_family(ui: &Ui) -> FontFamily {

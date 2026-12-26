@@ -696,6 +696,7 @@ impl EditorSurface {
         let mut cursor_adjusted = false;
         let mut page_rect = None;
         let mut active_editor_rect = None;
+        let mut first_line = None;
         let mut pointer_regions = Vec::<HybridPointerRegion>::new();
         let mut copied_code_block = false;
         let mut clicked_destination = None;
@@ -1432,6 +1433,9 @@ impl EditorSurface {
                                             }
                                         } else {
                                             let preview = prepared_block.show(ui);
+                                            if first_line.is_none() && visible_for_outline(ui, preview.rect) {
+                                                first_line = Some(block.line);
+                                            }
                                             let activation_id =
                                                 ui.make_persistent_id(("activate-block", block.id));
                                             let response = ui
@@ -1570,6 +1574,14 @@ impl EditorSurface {
                                         (Some(block.id) != active_id).then_some(&prepared_block),
                                     );
                                 }
+                                // A pinned editor may remain alive far outside the visible page.
+                                self.visible_line = if active_editor_rect
+                                    .is_some_and(|rect| visible_for_outline(ui, rect))
+                                {
+                                    None
+                                } else {
+                                    first_line
+                                };
                                 ui.add_space(60.0);
                             });
                         });

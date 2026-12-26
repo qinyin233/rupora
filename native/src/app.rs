@@ -45,6 +45,7 @@ use std::{
 
 mod find;
 mod library;
+mod outline;
 mod palette;
 mod quick_open;
 mod saving;
@@ -301,6 +302,7 @@ pub struct RuporaApp {
     find_focus_requested: Option<FindField>,
     workspace: Option<Workspace>,
     library: library::Library,
+    outline_state: outline::OutlineState,
     external_changes: ExternalChanges,
     command_palette_open: bool,
     quick_open: Option<quick_open::QuickOpen>,
@@ -494,6 +496,7 @@ impl RuporaApp {
             find_focus_requested: None,
             workspace,
             library: library::Library::default(),
+            outline_state: outline::OutlineState::default(),
             external_changes: ExternalChanges::new(Instant::now()),
             command_palette_open: false,
             quick_open: None,
@@ -1526,9 +1529,6 @@ impl RuporaApp {
         };
         let char_index = editing::char_index_for_line(&self.session[index].content, one_based_line);
         self.queue_editor_selection(char_index..char_index);
-        if self.state.view_mode == ViewMode::Preview {
-            self.state.view_mode = ViewMode::Edit;
-        }
         self.status = format!("已跳转到第 {one_based_line} 行");
     }
 
@@ -2134,6 +2134,7 @@ impl RuporaApp {
 
     fn show_editor_pane(&mut self, ui: &mut Ui, index: usize, mode: ViewMode) {
         let base_path = self.preview_base_path(index);
+        let previous = self.editor_surface.outline_position(mode);
         let output = self.editor_surface.show(
             ui,
             &mut self.session[index],
@@ -2148,6 +2149,10 @@ impl RuporaApp {
                     }),
             },
         );
+        // The outline panel is painted before the central editor.
+        if self.state.show_outline && self.editor_surface.outline_position(mode) != previous {
+            ui.ctx().request_repaint();
+        }
         let document_id = self.session[index].id();
         if !output.notice.is_empty() {
             self.status = output.notice;
