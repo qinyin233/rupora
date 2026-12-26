@@ -454,8 +454,49 @@ fn toggle_emphasis(text: &mut String, selection: Range<usize>, marker: &str) -> 
         return selection;
     }
     if selection.is_empty() {
-        return toggle_markdown_emphasis(text, selection, marker);
+        // Filling a blank line can join two unmatched backticks into a
+        // single code span. A placeholder inside code cannot be toggled off.
+        let mut candidate = text.clone();
+        let next = toggle_wrap(&mut candidate, selection.clone(), marker, marker);
+        let caret = char_to_byte(&candidate, next.start);
+        if emphasis_cuts_code(&candidate, &(caret..caret))
+            || (candidate.len() < text.len()
+                && candidate[..caret].ends_with(marker)
+                && candidate[caret..].starts_with(marker))
+        {
+            return selection;
+        }
+        *text = candidate;
+        return next;
     }
+    // Triple-star runs can combine bold and italics, repeat a style or
+    // include an escaped star. Check the inverse before peeling a layer.
+    if text[..selected.start].ends_with("***") && text[selected.end..].starts_with("***") {
+        let mut candidate = text.clone();
+        let next =
+            toggle_inline_emphasis(&mut candidate, selection.clone(), selected, marker, kind);
+        if candidate == *text {
+            return selection;
+        }
+        let mut reverse = candidate.clone();
+        let next_bytes = char_to_byte(&reverse, next.start)..char_to_byte(&reverse, next.end);
+        toggle_inline_emphasis(&mut reverse, next.clone(), next_bytes, marker, kind);
+        if reverse != *text {
+            return selection;
+        }
+        *text = candidate;
+        return next;
+    }
+    toggle_inline_emphasis(text, selection, selected, marker, kind)
+}
+
+fn toggle_inline_emphasis(
+    text: &mut String,
+    selection: Range<usize>,
+    selected: Range<usize>,
+    marker: &str,
+    kind: crate::inline_format::InlineFormat,
+) -> Range<usize> {
     let spans = crate::inline_format::spans(text);
     let matching = crate::inline_format::matching_body(&spans, &selected);
     if matching.iter().any(|span| span.html) {
@@ -484,12 +525,26 @@ fn toggle_emphasis(text: &mut String, selection: Range<usize>, marker: &str) -> 
     }
     let mut candidate = text.clone();
     let next = toggle_markdown_emphasis(&mut candidate, selection.clone(), marker);
-    if candidate.len() <= text.len() {
+    if candidate == *text {
+        return next;
+    }
+    // Adjacent stars can be literal or part of another delimiter. Check the
+    // parsed wrapper on the styled side of both addition and removal.
+    let recognized = if candidate.len() < text.len() {
+        matching.iter().any(|span| span.kind == kind)
+    } else {
+        let added = char_to_byte(&candidate, next.start)..char_to_byte(&candidate, next.end);
+        let candidate_spans = crate::inline_format::spans(&candidate);
+        crate::inline_format::matching_body(&candidate_spans, &added)
+            .iter()
+            .any(|span| span.kind == kind)
+    };
+    if recognized {
         *text = candidate;
         return next;
     }
-    // A source selection cutting through an existing delimiter is a syntax
-    // edit, not a request to format its rendered body. Preserve its old toggle.
+    // A partial escape or delimiter cannot safely be converted into an
+    // HTML wrapper. Do not insert literal stars that cannot be toggled off.
     let cuts_escape = has_odd_trailing_backslashes(&text[..selected.end])
         && text[selected.end..]
             .chars()
@@ -502,20 +557,19 @@ fn toggle_emphasis(text: &mut String, selection: Range<usize>, marker: &str) -> 
                 && !(span.body.start <= selected.start && selected.end <= span.body.end)
         })
     {
-        *text = candidate;
-        return next;
+        return selection;
     }
-    let added = char_to_byte(&candidate, next.start)..char_to_byte(&candidate, next.end);
-    let candidate_spans = crate::inline_format::spans(&candidate);
-    if crate::inline_format::matching_body(&candidate_spans, &added)
-        .iter()
-        .any(|span| span.kind == kind)
-    {
-        *text = candidate;
-        return next;
-    }
-    // Standard HTML has no delimiter-flanking restriction. Use it only when
-    // the parser can recognize both tags as a balanced inline wrapper.
+    wrap_html_emphasis(text, selection, selected, kind)
+}
+
+/// HTML can express emphasis where the Markdown flanking rules prevent
+/// it. Require a balanced pair and keep the surrounding visible content.
+fn wrap_html_emphasis(
+    text: &mut String,
+    selection: Range<usize>,
+    selected: Range<usize>,
+    kind: crate::inline_format::InlineFormat,
+) -> Range<usize> {
     let body = &text[selected.clone()];
     let start = selected.start + body.len() - body.trim_start().len();
     let end = start + body.trim().len();
@@ -550,6 +604,7 @@ fn toggle_emphasis(text: &mut String, selection: Range<usize>, marker: &str) -> 
     if !crate::inline_format::spans(&fallback)
         .iter()
         .any(|span| span.html && span.kind == kind && span.syntax == syntax)
+        || !content_without_emphasis(text, |_| {}).eq(content_without_emphasis(&fallback, |_| {}))
     {
         return selection;
     }
@@ -1885,6 +1940,75 @@ mod tests {
             2..4,
         );
         assert_eq!(source, original);
+    }
+
+    #[test]
+    fn emphasis_placeholders_do_not_bridge_code_or_peel_ambiguous_star_runs() {
+        for newline in ["\n", "\r", "\r\n"] {
+            let original = format!("`a{newline}{newline}b`");
+            let at = 2 + newline.len();
+            let mut text = original.clone();
+            let next = apply_markdown_command(&mut text, at..at, MarkdownCommand::Italic);
+            assert_eq!(text, original);
+            assert_eq!(next, at..at);
+        }
+        for (source, caret, command) in [
+            ("a****b", 3, MarkdownCommand::Italic),
+            ("a********b", 5, MarkdownCommand::Bold),
+        ] {
+            let mut text = source.to_owned();
+            let next = apply_markdown_command(&mut text, caret..caret, command);
+            assert_eq!(text, source);
+            assert_eq!(next, caret..caret);
+        }
+    }
+
+    #[test]
+    fn emphasis_keeps_repeated_layers_of_the_same_style_intact() {
+        for (source, selection, command) in [
+            ("****甲🙂****", 4..6, MarkdownCommand::Bold),
+            (r"\****!****", 5..6, MarkdownCommand::Bold),
+            (r"\******!******", 7..8, MarkdownCommand::Italic),
+            ("*****a*b*****", 5..8, MarkdownCommand::Italic),
+        ] {
+            let original = source.to_owned();
+            let mut text = original.clone();
+            let next = apply_markdown_command(&mut text, selection.clone(), command);
+            assert_eq!(text, original);
+            assert_eq!(next, selection);
+        }
+    }
+
+    #[test]
+    fn emphasis_keeps_stars_that_the_parser_renders_as_text() {
+        for (source, selection, command, html) in [
+            (
+                "甲*！*乙",
+                2..3,
+                MarkdownCommand::Italic,
+                "甲*<em>！</em>*乙",
+            ),
+            (
+                "a**?**b",
+                3..4,
+                MarkdownCommand::Bold,
+                "a**<strong>?</strong>**b",
+            ),
+            ("a**?**b", 3..4, MarkdownCommand::Italic, "a**<em>?</em>**b"),
+            (r"\*abc*", 2..5, MarkdownCommand::Italic, "*<em>abc</em>*"),
+            ("a*[x*b", 2..4, MarkdownCommand::Italic, "a*<em>[x</em>*b"),
+        ] {
+            let mut text = source.to_owned();
+            let next = apply_markdown_command(&mut text, selection.clone(), command);
+            assert_eq!(
+                crate::markdown::render_html_fragment(&text),
+                format!("<p>{html}</p>\n"),
+                "{source}"
+            );
+            let restored = apply_markdown_command(&mut text, next, command);
+            assert_eq!(text, source);
+            assert_eq!(restored, selection);
+        }
     }
 
     #[test]
