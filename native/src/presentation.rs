@@ -13,6 +13,7 @@ use eframe::egui::{
 use crate::{export, markdown::Heading, wysiwyg::VisualStyle};
 
 pub(crate) const WYSIWYG_STRONG_FAMILY: &str = "rupora-wysiwyg-strong";
+const DISPLAY_FAMILY: &str = "rupora-display";
 pub(crate) const WYSIWYG_BODY_LINE_HEIGHT: f32 = 27.0;
 pub(crate) const WYSIWYG_INLINE_CODE_LINE_HEIGHT: f32 = 20.0;
 pub(crate) const WYSIWYG_INLINE_CODE_VERTICAL_PADDING: f32 = 2.0;
@@ -36,40 +37,57 @@ pub(crate) struct AppPalette {
 }
 
 pub(crate) fn app_palette(dark: bool) -> AppPalette {
+    let rgb = Color32::from_rgb;
     if dark {
         AppPalette {
-            canvas: Color32::from_rgb(23, 25, 29),
-            surface: Color32::from_rgb(31, 34, 39),
-            sidebar: Color32::from_rgb(26, 29, 34),
-            text: Color32::from_rgb(238, 241, 246),
-            secondary: Color32::from_rgb(171, 180, 195),
-            border: Color32::from_rgb(53, 59, 69),
-            accent: Color32::from_rgb(115, 181, 255),
-            accent_soft: Color32::from_rgb(36, 58, 84),
-            code_bg: Color32::from_rgb(39, 41, 45),
-            code_keyword: Color32::from_rgb(198, 149, 255),
-            code_string: Color32::from_rgb(143, 203, 157),
-            code_comment: Color32::from_rgb(164, 174, 190),
-            code_number: Color32::from_rgb(235, 184, 116),
-            hover: Color32::from_rgb(43, 45, 50),
+            canvas: rgb(29, 35, 33),
+            surface: rgb(35, 42, 39),
+            sidebar: rgb(19, 31, 29),
+            text: rgb(244, 239, 223),
+            secondary: rgb(186, 195, 181),
+            border: rgb(64, 76, 70),
+            accent: rgb(255, 171, 134),
+            accent_soft: rgb(81, 57, 46),
+            code_bg: rgb(26, 32, 30),
+            code_keyword: rgb(235, 173, 133),
+            code_string: rgb(160, 205, 173),
+            code_comment: rgb(168, 178, 169),
+            code_number: rgb(228, 196, 141),
+            hover: rgb(50, 62, 56),
         }
     } else {
         AppPalette {
-            canvas: Color32::from_rgb(243, 244, 246),
-            surface: Color32::WHITE,
-            sidebar: Color32::from_rgb(246, 248, 251),
-            text: Color32::from_rgb(32, 36, 44),
-            secondary: Color32::from_rgb(89, 97, 112),
-            border: Color32::from_rgb(217, 222, 230),
-            accent: Color32::from_rgb(0, 89, 189),
-            accent_soft: Color32::from_rgb(225, 236, 252),
-            code_bg: Color32::from_rgb(247, 248, 250),
-            code_keyword: Color32::from_rgb(126, 65, 196),
-            code_string: Color32::from_rgb(25, 113, 75),
-            code_comment: Color32::from_rgb(93, 104, 118),
-            code_number: Color32::from_rgb(177, 91, 22),
-            hover: Color32::from_rgb(235, 237, 241),
+            canvas: rgb(247, 245, 237),
+            surface: rgb(255, 254, 248),
+            sidebar: rgb(30, 55, 50),
+            text: rgb(32, 47, 42),
+            secondary: rgb(89, 97, 87),
+            border: rgb(223, 220, 205),
+            accent: rgb(158, 62, 34),
+            accent_soft: rgb(248, 229, 212),
+            code_bg: rgb(241, 241, 231),
+            code_keyword: rgb(144, 59, 45),
+            code_string: rgb(33, 101, 76),
+            code_comment: rgb(91, 104, 91),
+            code_number: rgb(121, 76, 16),
+            hover: rgb(236, 237, 227),
         }
+    }
+}
+
+/// The library has a dark ink background in both themes.
+pub(crate) fn library_palette(dark: bool) -> AppPalette {
+    let ink = app_palette(dark).sidebar;
+    AppPalette {
+        surface: ink,
+        canvas: ink,
+        sidebar: ink,
+        border: Color32::from_rgb(63, 86, 78),
+        accent: Color32::from_rgb(255, 178, 137),
+        accent_soft: Color32::from_rgb(57, 84, 74),
+        secondary: Color32::from_rgb(190, 204, 190),
+        hover: Color32::from_rgb(46, 72, 64),
+        ..app_palette(true)
     }
 }
 
@@ -91,7 +109,7 @@ pub(crate) fn document_page_layout(width: f32, height: f32) -> DocumentPageLayou
     } else {
         24.0
     };
-    let page_width = (width - 2.0 * gutter).clamp(1.0, 880.0);
+    let page_width = (width - 2.0 * gutter).clamp(1.0, 826.0);
     let horizontal_padding = if page_width < 280.0 {
         12
     } else if page_width < 440.0 {
@@ -101,8 +119,8 @@ pub(crate) fn document_page_layout(width: f32, height: f32) -> DocumentPageLayou
     } else {
         56
     };
-    let vertical_padding = if width < 640.0 { 16 } else { 24 };
-    let top_margin = if width < 640.0 { 8.0 } else { 12.0 };
+    let vertical_padding = if width < 640.0 { 18 } else { 32 };
+    let top_margin = if width < 640.0 { 8.0 } else { 20.0 };
     DocumentPageLayout {
         side_margin: ((width - page_width) * 0.5).max(0.0),
         top_margin,
@@ -113,11 +131,7 @@ pub(crate) fn document_page_layout(width: f32, height: f32) -> DocumentPageLayou
     }
 }
 
-pub(crate) fn document_page_frame(
-    palette: AppPalette,
-    _dark: bool,
-    layout: &DocumentPageLayout,
-) -> egui::Frame {
+pub(crate) fn document_page_frame(palette: AppPalette, layout: &DocumentPageLayout) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.surface)
         .inner_margin(Margin::symmetric(
@@ -130,7 +144,7 @@ pub(crate) fn code_block_frame(palette: AppPalette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.code_bg)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(10)
+        .corner_radius(4)
         .inner_margin(Margin::symmetric(16, 12))
 }
 
@@ -178,6 +192,18 @@ pub(crate) enum AppIcon {
     Check,
     ChevronRight,
     ChevronDown,
+    Undo,
+    Redo,
+    Bold,
+    Italic,
+    Strike,
+    Link,
+    Quote,
+    Code,
+    Heading,
+    Sun,
+    Moon,
+    Brand,
 }
 
 impl AppIcon {
@@ -203,6 +229,18 @@ impl AppIcon {
             Self::Check => "已完成",
             Self::ChevronRight => "展开",
             Self::ChevronDown => "折叠",
+            Self::Undo => "撤销",
+            Self::Redo => "重做",
+            Self::Bold => "粗体",
+            Self::Italic => "斜体",
+            Self::Strike => "删除线",
+            Self::Link => "链接",
+            Self::Quote => "引用",
+            Self::Code => "行内代码",
+            Self::Heading => "标题级别",
+            Self::Sun => "切换浅色主题",
+            Self::Moon => "切换深色主题",
+            Self::Brand => "Rupora",
         }
     }
 }
@@ -212,6 +250,57 @@ pub(crate) struct AppIconButton {
     pub(crate) selected: bool,
     pub(crate) palette: AppPalette,
     pub(crate) size: f32,
+}
+
+pub(crate) trait CommandResponse {
+    fn reveal_on_focus(self) -> Self;
+    fn command_clicked(&self) -> bool;
+}
+
+impl CommandResponse for egui::Response {
+    fn reveal_on_focus(self) -> Self {
+        if self.gained_focus() {
+            self.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+        }
+        self
+    }
+
+    /// egui reports keyboard activation as a click but leaves the keystroke
+    /// for widgets drawn later. A command may focus a TextEdit in this frame.
+    fn command_clicked(&self) -> bool {
+        if !self.clicked() {
+            return false;
+        }
+        if self.has_focus() && !self.clicked_by(egui::PointerButton::Primary) {
+            self.ctx.input_mut(|input| {
+                use egui::{Event, Key};
+                let events = &mut input.events;
+                let Some(index) = events.iter().position(|event| {
+                    matches!(
+                        event,
+                        Event::Key {
+                            key: Key::Enter | Key::Space,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                }) else {
+                    return;
+                };
+                if matches!(
+                    events.remove(index),
+                    Event::Key {
+                        key: Key::Space,
+                        ..
+                    }
+                ) && matches!(events.get(index), Some(Event::Text(text)) if text == " ")
+                {
+                    events.remove(index);
+                }
+            });
+        }
+        true
+    }
 }
 
 impl egui::Widget for AppIconButton {
@@ -245,7 +334,7 @@ impl egui::Widget for AppIconButton {
             ui.painter(),
             egui::Rect::from_center_size(
                 rect.center(),
-                Vec2::splat((self.size - 12.0).clamp(12.0, 20.0)),
+                Vec2::splat((self.size - 10.0).clamp(14.0, 20.0)),
             ),
             self.icon,
             color,
@@ -393,21 +482,26 @@ pub(crate) fn document_tab(
     let mut close = false;
     let mut reveal = false;
     let tab = egui::Frame::new()
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(0.5, Color32::TRANSPARENT))
-        .inner_margin(Margin::symmetric(10, 3))
+        .fill(if selected {
+            palette.accent_soft
+        } else {
+            Color32::TRANSPARENT
+        })
+        .corner_radius(5)
+        .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
+            ui.set_height(30.0);
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let (marker, _) =
                     ui.allocate_exact_size(Vec2::new(14.0, 28.0), egui::Sense::hover());
                 if dirty {
                     ui.painter()
-                        .circle_filled(marker.center(), 3.0, palette.accent);
+                        .circle_filled(marker.center(), 3.5, palette.accent);
                 } else {
                     paint_app_icon(
                         ui.painter(),
-                        egui::Rect::from_center_size(marker.center(), Vec2::splat(13.0)),
+                        egui::Rect::from_center_size(marker.center(), Vec2::splat(16.0)),
                         AppIcon::File,
                         if selected {
                             palette.accent
@@ -418,7 +512,7 @@ pub(crate) fn document_tab(
                 }
                 let response = ui
                     .add_sized(
-                        [(width - 71.0).max(40.0), 28.0],
+                        [(width - 66.0).max(40.0), 28.0],
                         egui::Button::new("")
                             .left_text(if selected {
                                 RichText::new(title).size(14.0).strong().color(palette.text)
@@ -438,7 +532,7 @@ pub(crate) fn document_tab(
                             ui.label("有未保存的修改");
                         }
                     });
-                activate = response.clicked();
+                activate = response.command_clicked();
                 reveal = response.gained_focus();
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -457,12 +551,6 @@ pub(crate) fn document_tab(
                         node.set_description(path.display().to_string());
                     });
                 }
-                // A clipped tab must not leave a standalone close button at
-                // the edge of the scroll area without a readable title.
-                if response.rect.left() < ui.clip_rect().left() - 1.0 {
-                    ui.allocate_space(Vec2::splat(24.0));
-                    return;
-                }
                 let close_button = ui.add(AppIconButton {
                     icon: AppIcon::Close,
                     selected: false,
@@ -470,7 +558,8 @@ pub(crate) fn document_tab(
                     size: 24.0,
                 });
                 reveal |= close_button.gained_focus();
-                close = close_button.clicked() && ui.clip_rect().contains_rect(close_button.rect);
+                close = close_button.command_clicked()
+                    && ui.clip_rect().contains_rect(close_button.rect);
                 if close {
                     // A held Enter must not close the next tab at this position.
                     close_button.surrender_focus();
@@ -490,16 +579,6 @@ pub(crate) fn document_tab(
         tab.response
             .scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
     }
-    if selected {
-        let rect = tab.response.rect;
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.left() + 10.0, rect.bottom() - 1.0),
-                egui::pos2(rect.right() - 10.0, rect.bottom() - 1.0),
-            ],
-            Stroke::new(2.0, palette.accent),
-        );
-    }
     DocumentTabResponse {
         response: tab.response,
         activate,
@@ -507,170 +586,21 @@ pub(crate) fn document_tab(
     }
 }
 
-pub(crate) fn paint_app_icon(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    icon: AppIcon,
-    color: Color32,
-) {
-    // Every icon uses the same 20 pt grid. Scale the paths and strokes together
-    // so a close control and a navigation icon retain the same optical weight.
-    let scale = rect.width().min(rect.height()) / 20.0;
-    let origin = rect.center() - Vec2::splat(10.0 * scale);
-    let point = |x: f32, y: f32| origin + egui::vec2(x, y) * scale;
-    let stroke = Stroke::new(1.5 * scale, color);
-    let line = |points: &[(f32, f32)]| {
-        let points: Vec<_> = points.iter().map(|&(x, y)| point(x, y)).collect();
-        painter.add(egui::Shape::line(points.clone(), stroke));
-        if let (Some(first), Some(last)) = (points.first(), points.last()) {
-            painter.circle_filled(*first, stroke.width * 0.5, color);
-            painter.circle_filled(*last, stroke.width * 0.5, color);
-        }
-    };
-    let rounded_rect = |min: (f32, f32), max: (f32, f32), radius: f32| {
-        painter.rect_stroke(
-            egui::Rect::from_min_max(point(min.0, min.1), point(max.0, max.1)),
-            radius * scale,
-            stroke,
-            egui::StrokeKind::Middle,
+mod icons;
+pub(crate) use icons::paint_app_icon;
+
+pub(crate) fn library_section(ui: &mut Ui, label: &str, palette: AppPalette) {
+    ui.horizontal(|ui| {
+        ui.add_space(3.0);
+        ui.label(RichText::new(label).size(12.0).color(palette.secondary));
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().hline(
+            rect.x_range(),
+            rect.center().y,
+            Stroke::new(1.0, palette.border),
         );
-    };
-    match icon {
-        AppIcon::New => {
-            line(&[(4.0, 10.0), (16.0, 10.0)]);
-            line(&[(10.0, 4.0), (10.0, 16.0)]);
-        }
-        AppIcon::Folder => {
-            line(&[
-                (3.0, 16.0),
-                (2.5, 5.0),
-                (7.0, 5.0),
-                (9.0, 7.0),
-                (17.0, 7.0),
-                (17.0, 9.0),
-            ]);
-            line(&[
-                (3.0, 16.0),
-                (5.0, 9.0),
-                (18.0, 9.0),
-                (16.0, 16.0),
-                (3.0, 16.0),
-            ]);
-        }
-        AppIcon::Save => {
-            line(&[
-                (3.0, 3.0),
-                (13.5, 3.0),
-                (17.0, 6.5),
-                (17.0, 17.0),
-                (3.0, 17.0),
-                (3.0, 3.0),
-            ]);
-            line(&[(6.0, 3.0), (6.0, 8.0), (13.0, 8.0), (13.0, 3.0)]);
-            rounded_rect((6.0, 11.5), (14.0, 17.0), 1.0);
-        }
-        AppIcon::Sidebar => {
-            rounded_rect((2.5, 3.5), (17.5, 16.5), 2.0);
-            line(&[(7.5, 3.5), (7.5, 16.5)]);
-            line(&[(4.5, 7.0), (5.5, 7.0)]);
-            line(&[(4.5, 10.0), (5.5, 10.0)]);
-        }
-        AppIcon::Outline => {
-            for y in [5.0, 10.0, 15.0] {
-                painter.circle_filled(point(3.5, y), scale, color);
-                line(&[(7.0, y), (17.0, y)]);
-            }
-        }
-        AppIcon::Source => {
-            line(&[(6.0, 5.5), (2.0, 10.0), (6.0, 14.5)]);
-            line(&[(14.0, 5.5), (18.0, 10.0), (14.0, 14.5)]);
-            line(&[(11.5, 3.5), (8.5, 16.5)]);
-        }
-        AppIcon::File => {
-            line(&[
-                (11.5, 2.5),
-                (4.0, 2.5),
-                (4.0, 17.5),
-                (16.0, 17.5),
-                (16.0, 7.0),
-                (11.5, 2.5),
-                (11.5, 7.0),
-                (16.0, 7.0),
-            ]);
-            line(&[(7.0, 11.0), (13.0, 11.0)]);
-            line(&[(7.0, 14.0), (11.0, 14.0)]);
-        }
-        AppIcon::Close => {
-            line(&[(5.0, 5.0), (15.0, 15.0)]);
-            line(&[(15.0, 5.0), (5.0, 15.0)]);
-        }
-        AppIcon::Search => {
-            painter.circle_stroke(point(8.5, 8.5), 5.5 * scale, stroke);
-            line(&[(12.5, 12.5), (17.0, 17.0)]);
-        }
-        AppIcon::Write => {
-            line(&[
-                (4.0, 13.0),
-                (13.5, 3.5),
-                (16.5, 6.5),
-                (7.0, 16.0),
-                (3.0, 17.0),
-                (4.0, 13.0),
-                (7.0, 16.0),
-            ]);
-            line(&[(11.5, 5.5), (14.5, 8.5)]);
-        }
-        AppIcon::Read => {
-            line(&[
-                (10.0, 5.0),
-                (6.0, 3.5),
-                (2.5, 3.5),
-                (2.5, 15.0),
-                (6.0, 15.0),
-                (10.0, 16.5),
-                (14.0, 15.0),
-                (17.5, 15.0),
-                (17.5, 3.5),
-                (14.0, 3.5),
-                (10.0, 5.0),
-                (10.0, 16.5),
-            ]);
-        }
-        AppIcon::Split => {
-            rounded_rect((2.5, 3.5), (17.5, 16.5), 2.0);
-            line(&[(10.0, 3.5), (10.0, 16.5)]);
-        }
-        AppIcon::More => {
-            for x in [4.0, 10.0, 16.0] {
-                painter.circle_filled(point(x, 10.0), 1.25 * scale, color);
-            }
-        }
-        AppIcon::Refresh => {
-            let points: Vec<_> = (0..=20)
-                .map(|step| {
-                    let angle = (-45.0 + step as f32 * 14.0).to_radians();
-                    (10.0 + 6.0 * angle.cos(), 10.0 + 6.0 * angle.sin())
-                })
-                .collect();
-            line(&points);
-            line(&[(14.3, 2.7), (14.3, 5.7), (17.3, 5.7)]);
-        }
-        AppIcon::ArrowUp => {
-            line(&[(10.0, 16.0), (10.0, 4.0)]);
-            line(&[(5.5, 8.5), (10.0, 4.0), (14.5, 8.5)]);
-        }
-        AppIcon::ArrowDown => {
-            line(&[(10.0, 4.0), (10.0, 16.0)]);
-            line(&[(5.5, 11.5), (10.0, 16.0), (14.5, 11.5)]);
-        }
-        AppIcon::Copy => {
-            rounded_rect((6.5, 6.5), (17.0, 17.0), 2.0);
-            line(&[(12.5, 3.0), (5.0, 3.0), (3.0, 5.0), (3.0, 12.5)]);
-        }
-        AppIcon::Check => line(&[(4.0, 10.0), (8.0, 14.0), (16.0, 6.0)]),
-        AppIcon::ChevronRight => line(&[(7.0, 4.5), (12.5, 10.0), (7.0, 15.5)]),
-        AppIcon::ChevronDown => line(&[(4.5, 7.0), (10.0, 12.5), (15.5, 7.0)]),
-    }
+    });
+    ui.add_space(6.0);
 }
 
 pub(crate) fn outline_row(ui: &mut Ui, heading: &Heading, palette: AppPalette) -> bool {
@@ -694,21 +624,39 @@ pub(crate) fn outline_row(ui: &mut Ui, heading: &Heading, palette: AppPalette) -
             "{}\n第 {} 行 · H{}",
             heading.text, heading.line, heading.level
         ))
-        .clicked()
+        .reveal_on_focus()
+        .command_clicked()
     })
     .inner
 }
 
-pub(crate) fn visual_text_format(style: VisualStyle, palette: AppPalette) -> TextFormat {
+pub(crate) fn display_family(ui: &Ui) -> FontFamily {
+    let face = FontFamily::Name(DISPLAY_FAMILY.into());
+    if ui.fonts(|fonts| fonts.definitions().families.contains_key(&face)) {
+        face
+    } else {
+        FontFamily::Proportional
+    }
+}
+
+pub(crate) fn visual_text_format(
+    style: VisualStyle,
+    palette: AppPalette,
+    display: Option<&FontFamily>,
+    compact: bool,
+) -> TextFormat {
     let size = if style.code && style.marker {
         17.0
     } else if style.footnote {
         11.0
     } else {
         match (style.code, style.heading) {
-            (_, 1) => 34.0,
-            (_, 2) => 27.0,
-            (_, 3) => 22.0,
+            (_, 1) if compact => 30.0,
+            (_, 2) if compact => 23.0,
+            (_, 3) if compact => 20.0,
+            (_, 1) => 39.0,
+            (_, 2) => 26.0,
+            (_, 3) => 21.0,
             (_, 4) => 18.0,
             (true, _) => 15.0,
             _ => 17.0,
@@ -716,6 +664,10 @@ pub(crate) fn visual_text_format(style: VisualStyle, palette: AppPalette) -> Tex
     };
     let family = if style.code {
         FontFamily::Monospace
+    } else if style.heading == 1
+        && let Some(face) = display
+    {
+        face.clone()
     } else if style.strong || style.heading > 0 || style.table_header {
         FontFamily::Name(WYSIWYG_STRONG_FAMILY.into())
     } else {
@@ -723,7 +675,7 @@ pub(crate) fn visual_text_format(style: VisualStyle, palette: AppPalette) -> Tex
     };
     let mut format = TextFormat::simple(
         FontId::new(size, family),
-        if style.code && style.marker {
+        if style.marker && (style.code || style.quote) {
             palette.accent
         } else if style.marker || style.quote {
             palette.secondary
@@ -734,7 +686,10 @@ pub(crate) fn visual_text_format(style: VisualStyle, palette: AppPalette) -> Tex
         },
     );
     format.line_height = Some(match (style.code, style.heading) {
-        (_, 1) => 44.0,
+        (_, 1) if compact => 40.0,
+        (_, 2) if compact => 33.0,
+        (_, 3) if compact => 29.0,
+        (_, 1) => 53.0,
         (_, 2) => 36.0,
         (_, 3) => 31.0,
         (_, 4) => WYSIWYG_BODY_LINE_HEIGHT,
@@ -748,6 +703,9 @@ pub(crate) fn visual_text_format(style: VisualStyle, palette: AppPalette) -> Tex
     }
     if style.strong || style.heading > 0 || style.table_header {
         format.extra_letter_spacing = 0.2;
+    }
+    if style.heading == 1 {
+        format.extra_letter_spacing = 0.8;
     }
     if style.table_header {
         format.background = palette.code_bg.gamma_multiply(0.7);
@@ -855,17 +813,6 @@ pub(crate) fn apply_theme(ctx: &Context, dark: bool) {
             TextStyle::Monospace,
             FontId::new(15.0, FontFamily::Monospace),
         );
-        for (name, size) in [
-            ("rupora-title", 30.0),
-            ("rupora-h2", 24.0),
-            ("rupora-h3", 20.0),
-            ("rupora-h4", 17.0),
-        ] {
-            style.text_styles.insert(
-                TextStyle::Name(name.into()),
-                FontId::new(size, FontFamily::Proportional),
-            );
-        }
     });
 }
 
@@ -916,6 +863,42 @@ pub(crate) fn install_fonts(ctx: &Context) {
             .cloned()
             .unwrap_or_default(),
     );
+    let candidates = if cfg!(windows) {
+        [
+            "C:/Windows/Fonts/georgiab.ttf",
+            "C:/Windows/Fonts/STZHONGS.TTF",
+            "C:/Windows/Fonts/simsun.ttc",
+        ]
+    } else if cfg!(target_os = "macos") {
+        [
+            "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+        ]
+    } else {
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+        ]
+    };
+    let mut display_fonts = Vec::new();
+    for (index, path) in candidates.iter().enumerate() {
+        if let Ok(data) = fs::read(path) {
+            let name = format!("display-{index}");
+            fonts
+                .font_data
+                .insert(name.clone(), Arc::new(FontData::from_owned(data)));
+            display_fonts.push(name);
+            if index > 0 {
+                break;
+            }
+        }
+    }
+    display_fonts.extend(strong_fonts.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name(DISPLAY_FAMILY.into()), display_fonts);
     fonts
         .families
         .insert(FontFamily::Name(WYSIWYG_STRONG_FAMILY.into()), strong_fonts);
@@ -971,16 +954,19 @@ mod tests {
                 "{foreground:?} on {background:?}: {contrast:.2}:1"
             );
         };
-        for dark in [false, true] {
-            let palette = app_palette(dark);
+        for palette in [
+            app_palette(false),
+            app_palette(true),
+            library_palette(false),
+            library_palette(true),
+        ] {
             for background in [
                 palette.surface,
                 palette.canvas,
-                palette.sidebar,
                 palette.hover,
                 palette.accent_soft,
             ] {
-                for foreground in [palette.text, palette.secondary] {
+                for foreground in [palette.text, palette.secondary, palette.accent] {
                     check(foreground, background);
                 }
             }
@@ -1009,7 +995,7 @@ mod tests {
                 ui.add_space(layout.top_margin);
                 let frame = ui.horizontal(|ui| {
                     ui.add_space(layout.side_margin);
-                    document_page_frame(app_palette(false), false, &layout).show(ui, |ui| {
+                    document_page_frame(app_palette(false), &layout).show(ui, |ui| {
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             ui.set_width(layout.content_width);
                             ui.set_min_height(layout.min_content_height);

@@ -696,7 +696,7 @@ impl EditorSurface {
                 ui.add_space(page_layout.top_margin);
                 ui.horizontal(|ui| {
                     ui.add_space(page_layout.side_margin);
-                    let page = document_page_frame(palette, options.dark, &page_layout)
+                    let page = document_page_frame(palette, &page_layout)
                         .show(ui, |ui| {
                             set_wysiwyg_document_accessibility(ui, &document_title);
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {

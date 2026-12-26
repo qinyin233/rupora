@@ -29,8 +29,8 @@ use crate::{
     },
     presentation::{
         AppIcon, AppIconButton, AppPalette, WYSIWYG_BODY_LINE_HEIGHT,
-        WYSIWYG_INLINE_CODE_VERTICAL_PADDING, app_palette, code_block_frame, show_code_header,
-        visual_text_format,
+        WYSIWYG_INLINE_CODE_VERTICAL_PADDING, app_palette, code_block_frame, display_family,
+        show_code_header, visual_text_format,
     },
     table,
     wysiwyg::{VisualProjection, fenced_code_language, is_fenced_code_block},
@@ -181,10 +181,14 @@ pub(crate) fn wysiwyg_layout(
         }
         byte_index
     };
+    let mut display = None;
     for run in runs {
         let start = byte_at(run.range.start);
         let end = byte_at(run.range.end);
-        let format = visual_text_format(run.style, palette);
+        if run.style.heading == 1 && display.is_none() {
+            display = Some(display_family(ui));
+        }
+        let format = visual_text_format(run.style, palette, display.as_ref(), wrap_width < 360.0);
         let is_inline_code = inline_code_chips && run.style.code && !run.style.marker;
         let leading_space = if is_inline_code != previous_was_inline_code {
             3.0

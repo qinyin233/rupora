@@ -43,10 +43,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod shell;
+
 const APP_STATE_KEY: &str = "rupora-native-state";
 const UI_EXPERIENCE_KEY: &str = "rupora-native-ui-experience";
 const CURRENT_UI_EXPERIENCE: u32 = 3;
-const TAB_STRIDE: f32 = 154.0; // 152 pt minimum tab and a 2 pt gap.
 
 fn restore_persisted_state(storage: Option<&dyn Storage>) -> PersistedState {
     let mut state: PersistedState = storage
@@ -1777,32 +1778,36 @@ impl RuporaApp {
         let mut merge = false;
         let mut relink = false;
         let missing = !path.exists();
+        let palette = app_palette(self.state.dark);
         Panel::top("external-change")
-            .exact_size(40.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.accent_soft)
+                    .inner_margin(Margin::symmetric(16, 8)),
+            )
             .show(root, |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        if missing {
-                            "磁盘文件已被移动或删除。"
-                        } else {
-                            "磁盘文件已发生变化，当前编辑内容尚未覆盖。"
-                        },
-                    );
-                    if missing && ui.button("重新定位…").clicked() {
+                ui.colored_label(
+                    palette.accent,
+                    if missing {
+                        "磁盘文件已被移动或删除。"
+                    } else {
+                        "磁盘文件已发生变化，当前编辑内容尚未覆盖。"
+                    },
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if missing && ui.button("重新定位…").command_clicked() {
                         relink = true;
                     }
-                    if ui.button("从磁盘重新加载").clicked() {
+                    if ui.button("从磁盘重新加载").command_clicked() {
                         reload = true;
                     }
-                    if ui.button("比较").clicked() {
+                    if ui.button("比较").command_clicked() {
                         compare = true;
                     }
-                    if ui.button("三方合并").clicked() {
+                    if ui.button("三方合并").command_clicked() {
                         merge = true;
                     }
-                    if ui.button("另存为…").clicked() {
+                    if ui.button("另存为…").command_clicked() {
                         save_as = true;
                     }
                 });
@@ -1928,21 +1933,21 @@ impl RuporaApp {
                     );
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("增加列").clicked() {
+                    if ui.button("增加列").command_clicked() {
                         state.table.add_column();
                     }
                     if ui
                         .add_enabled(state.table.headers.len() > 1, Button::new("删除末列"))
-                        .clicked()
+                        .command_clicked()
                     {
                         state.table.remove_column();
                     }
-                    if ui.button("增加行").clicked() {
+                    if ui.button("增加行").command_clicked() {
                         state.table.add_row();
                     }
                     if ui
                         .add_enabled(!state.table.rows.is_empty(), Button::new("删除末行"))
-                        .clicked()
+                        .command_clicked()
                     {
                         state.table.remove_row();
                     }
@@ -2007,13 +2012,13 @@ impl RuporaApp {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("应用到 Markdown").clicked() {
+                    if ui.button("应用到 Markdown").command_clicked() {
                         apply = true;
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.button("取消").command_clicked() {
                         cancel = true;
                     }
-                    if ui.button("复制表格 Markdown").clicked() {
+                    if ui.button("复制表格 Markdown").command_clicked() {
                         ui.ctx().copy_text(state.table.to_markdown());
                     }
                 });
@@ -2071,510 +2076,6 @@ impl RuporaApp {
                 self.table_editor = Some(state);
             }
         }
-    }
-
-    fn top_bar(&mut self, root: &mut Ui) {
-        let palette = app_palette(self.state.dark);
-        Panel::top("toolbar")
-            .exact_size(54.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.surface)
-                    .inner_margin(Margin::symmetric(14, 7)),
-            )
-            .show(root, |ui| {
-                let width = ui.available_width();
-                let labelled_modes =
-                    width >= 760.0 && (self.session.documents().len() <= 1 || width >= 920.0);
-                ui.spacing_mut().item_spacing.x = 3.0;
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if app_icon_button(
-                        ui,
-                        AppIcon::Sidebar,
-                        self.state.show_sidebar,
-                        "显示或隐藏工作区与最近文件",
-                        palette,
-                    )
-                    .clicked()
-                    {
-                        self.state.show_sidebar = !self.state.show_sidebar;
-                    }
-                    if width >= 550.0 && self.session.active().is_some() {
-                        if app_icon_button(
-                            ui,
-                            AppIcon::New,
-                            false,
-                            &format!("新建文稿  {}", self.state.key_bindings.new_document),
-                            palette,
-                        )
-                        .clicked()
-                        {
-                            self.execute(AppCommand::New);
-                        }
-                        if app_icon_button(
-                            ui,
-                            AppIcon::Folder,
-                            false,
-                            &format!("打开文件  {}", self.state.key_bindings.open_file),
-                            palette,
-                        )
-                        .clicked()
-                        {
-                            self.execute(AppCommand::Open);
-                        }
-                    }
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    // Reserve the actions first so long names scroll inside the
-                    // remaining width without pushing the view switcher away.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.more_menu(ui);
-                        if self.session.active().is_none() {
-                            return;
-                        }
-                        if width >= 550.0
-                            && app_icon_button(
-                                ui,
-                                AppIcon::Outline,
-                                self.state.show_outline,
-                                "显示或隐藏大纲",
-                                palette,
-                            )
-                            .clicked()
-                        {
-                            self.state.show_outline = !self.state.show_outline;
-                        }
-                        if app_icon_button(
-                            ui,
-                            AppIcon::Search,
-                            self.find_open,
-                            &format!("查找  {}", self.state.key_bindings.find),
-                            palette,
-                        )
-                        .clicked()
-                        {
-                            self.find_open = !self.find_open;
-                            self.find_focus_requested = self.find_open;
-                        }
-                        if app_icon_button(
-                            ui,
-                            AppIcon::Save,
-                            false,
-                            &format!("保存文稿  {}", self.state.key_bindings.save),
-                            palette,
-                        )
-                        .clicked()
-                        {
-                            self.execute(AppCommand::Save);
-                        }
-                        ui.add_space(9.0);
-                        egui::Frame::new()
-                            .fill(palette.canvas)
-                            .corner_radius(8)
-                            .inner_margin(2)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 1.0;
-                                    for (mode, icon, label) in [
-                                        (ViewMode::Preview, AppIcon::Read, "阅读"),
-                                        (ViewMode::Split, AppIcon::Split, "分栏"),
-                                        (ViewMode::Edit, AppIcon::Source, "源码"),
-                                        (ViewMode::Hybrid, AppIcon::Write, "写作"),
-                                    ] {
-                                        let selected = self.state.view_mode == mode;
-                                        let response = if labelled_modes {
-                                            app_action_button(
-                                                ui, icon, label, selected, palette, 74.0,
-                                            )
-                                            .on_hover_text(format!("切换到{label}视图"))
-                                        } else {
-                                            app_icon_button(ui, icon, selected, label, palette)
-                                        };
-                                        if response.clicked() {
-                                            self.execute(AppCommand::SetView(mode));
-                                        }
-                                    }
-                                });
-                            });
-                        ui.add_space(10.0);
-                        let count = self.session.documents().len();
-                        if count > 1 && ui.available_width() + 2.0 < count as f32 * TAB_STRIDE {
-                            self.document_menu(ui, palette);
-                        }
-                        ui.allocate_ui_with_layout(
-                            ui.available_size(),
-                            Layout::top_down(Align::Min),
-                            |ui| self.editor_tabs(ui),
-                        );
-                    });
-                });
-            });
-    }
-
-    fn more_menu(&mut self, ui: &mut Ui) {
-        let extension_names = self
-            .background
-            .extensions()
-            .services()
-            .iter()
-            .map(|service| service.name.clone())
-            .collect::<Vec<_>>();
-        let palette = app_palette(self.state.dark);
-        let response = app_icon_button(ui, AppIcon::More, false, "更多操作与设置", palette);
-        egui::Popup::menu(&response).width(248.0).show(|ui| {
-            Self::compact_menu_contents(ui, "more-menu-scroll", |ui| {
-                if ui
-                    .button("新建")
-                    .on_hover_text(&self.state.key_bindings.new_document)
-                    .clicked()
-                {
-                    self.execute(AppCommand::New);
-                }
-                if ui
-                    .button("打开")
-                    .on_hover_text(&self.state.key_bindings.open_file)
-                    .clicked()
-                {
-                    self.execute(AppCommand::Open);
-                }
-                if ui
-                    .button("文件夹")
-                    .on_hover_text(&self.state.key_bindings.open_folder)
-                    .clicked()
-                {
-                    self.execute(AppCommand::OpenFolder);
-                }
-                if ui
-                    .button("保存")
-                    .on_hover_text(&self.state.key_bindings.save)
-                    .clicked()
-                {
-                    self.execute(AppCommand::Save);
-                }
-                if ui
-                    .button("另存为")
-                    .on_hover_text(&self.state.key_bindings.save_as)
-                    .clicked()
-                {
-                    self.execute(AppCommand::SaveAs);
-                }
-                if ui.button("另存为 UTF-8…").clicked() {
-                    self.execute(AppCommand::SaveAsUtf8);
-                }
-                let can_undo = self.session.active().is_some_and(Document::can_undo);
-                if ui
-                    .add_enabled(can_undo, Button::new("撤销"))
-                    .on_hover_text(&self.state.key_bindings.undo)
-                    .clicked()
-                {
-                    self.execute(AppCommand::Undo);
-                }
-                let can_redo = self.session.active().is_some_and(Document::can_redo);
-                if ui
-                    .add_enabled(can_redo, Button::new("重做"))
-                    .on_hover_text(&self.state.key_bindings.redo)
-                    .clicked()
-                {
-                    self.execute(AppCommand::Redo);
-                }
-                ui.menu_button("导出", |ui| {
-                    Self::compact_menu_contents(ui, "export-menu-scroll", |ui| {
-                        if ui.button("HTML…").clicked() {
-                            self.execute(AppCommand::ExportHtml);
-                            ui.close();
-                        }
-                        if ui.button("PDF…").clicked() {
-                            self.execute(AppCommand::ExportPdf);
-                            ui.close();
-                        }
-                        if ui.button("打印…").clicked() {
-                            self.execute(AppCommand::Print);
-                            ui.close();
-                        }
-                    });
-                });
-                ui.menu_button("扩展", |ui| {
-                    Self::compact_menu_contents(ui, "extensions-menu-scroll", |ui| {
-                        if !self.background.extensions().is_enabled() {
-                            ui.label("扩展默认关闭");
-                        } else if extension_names.is_empty() {
-                            ui.label("没有已配置的扩展服务");
-                        }
-                        for (index, name) in extension_names.iter().enumerate() {
-                            if ui
-                                .add_enabled(
-                                    !self.background.extension_running()
-                                        && self.session.active_id().is_some(),
-                                    Button::new(name),
-                                )
-                                .clicked()
-                            {
-                                self.execute(AppCommand::RunExtension(index));
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("打开扩展配置").clicked() {
-                            self.execute(AppCommand::OpenExtensionConfig);
-                            ui.close();
-                        }
-                        if ui.button("重新加载扩展配置").clicked() {
-                            self.execute(AppCommand::ReloadExtensions);
-                            ui.close();
-                        }
-                    });
-                });
-                ui.menu_button("帮助", |ui| {
-                    Self::compact_menu_contents(ui, "help-menu-scroll", |ui| {
-                        if ui
-                            .add_enabled(
-                                !self.background.update_check_running(),
-                                Button::new("检查更新…"),
-                            )
-                            .clicked()
-                        {
-                            self.execute(AppCommand::CheckUpdates);
-                            ui.close();
-                        }
-                        if self.background.available_update().is_some()
-                            && ui.button("打开新版本发布页").clicked()
-                        {
-                            self.execute(AppCommand::OpenReleasePage);
-                            ui.close();
-                        }
-                        if ui.button("所有版本与校验信息").clicked() {
-                            self.execute(AppCommand::OpenReleasePage);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("打开诊断日志目录").clicked() {
-                            self.execute(AppCommand::OpenDiagnostics);
-                            ui.close();
-                        }
-                        if ui.button("关于 RUPORA").clicked() {
-                            self.execute(AppCommand::About);
-                            ui.close();
-                        }
-                    });
-                });
-
-                ui.separator();
-                ui.menu_button("格式", |ui| {
-                    Self::compact_menu_contents(ui, "format-menu-scroll", |ui| {
-                        if ui.button("粗体    Ctrl+B").clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::Bold));
-                            ui.close();
-                        }
-                        if ui.button("斜体    Ctrl+I").clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::Italic));
-                            ui.close();
-                        }
-                        if ui.button("删除线").clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::Strikethrough));
-                            ui.close();
-                        }
-                        if ui.button("行内代码").clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::InlineCode));
-                            ui.close();
-                        }
-                        if ui.button("链接    Ctrl+K").clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::Link));
-                            ui.close();
-                        }
-                        ui.separator();
-                        for level in 1..=6 {
-                            if ui.button(format!("标题 {level}")).clicked() {
-                                self.execute(AppCommand::Format(MarkdownCommand::Heading(level)));
-                                ui.close();
-                            }
-                        }
-                        if ui.button("引用").clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::Quote));
-                            ui.close();
-                        }
-                        if ui.button("无序列表").clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::BulletList));
-                            ui.close();
-                        }
-                        if ui.button("有序列表").clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::OrderedList));
-                            ui.close();
-                        }
-                        if ui.button("代码块").clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::CodeBlock));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("目录 [TOC]").clicked() {
-                            self.execute(AppCommand::InsertToc);
-                            ui.close();
-                        }
-                        if ui.button("脚注").clicked() {
-                            self.execute(AppCommand::InsertFootnote);
-                            ui.close();
-                        }
-                        if ui.button("可视化表格…").clicked() {
-                            self.execute(AppCommand::EditTable);
-                            ui.close();
-                        }
-                        let anchors = self
-                            .session
-                            .active()
-                            .map(|document| markdown::heading_anchors(&document.content))
-                            .unwrap_or_default();
-                        ui.menu_button("交叉引用", |ui| {
-                            Self::compact_menu_contents(ui, "references-menu-scroll", |ui| {
-                                if anchors.is_empty() {
-                                    ui.label("当前文档没有标题");
-                                }
-                                for anchor in &anchors {
-                                    let label = format!(
-                                        "H{}  {}",
-                                        anchor.heading.level, anchor.heading.text
-                                    );
-                                    if ui.button(label).clicked() {
-                                        self.insert_cross_reference(
-                                            &anchor.heading.text,
-                                            &anchor.id,
-                                        );
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        });
-                    });
-                });
-                if ui
-                    .button("查找")
-                    .on_hover_text(&self.state.key_bindings.find)
-                    .clicked()
-                {
-                    self.find_open = true;
-                    self.find_focus_requested = true;
-                }
-                if ui
-                    .button("命令")
-                    .on_hover_text(&self.state.key_bindings.command_palette)
-                    .clicked()
-                {
-                    self.command_palette_open = true;
-                    self.command_focus_requested = true;
-                }
-                ui.separator();
-                ui.menu_button("外观与导航", |ui| {
-                    Self::compact_menu_contents(ui, "appearance-menu-scroll", |ui| {
-                        let theme_label = if self.state.dark { "浅色" } else { "深色" };
-                        if ui.button(theme_label).clicked() {
-                            self.state.dark = !self.state.dark;
-                            apply_theme(ui.ctx(), self.state.dark);
-                        }
-                        ui.checkbox(&mut self.state.show_outline, "大纲");
-                        ui.checkbox(&mut self.state.show_sidebar, "文稿架");
-                    });
-                });
-            });
-        });
-    }
-
-    /// Menus keep their own width and scrolling budget instead of inheriting
-    /// the application's horizontal toolbar layout or the popup's area width.
-    fn compact_menu_contents<R>(
-        ui: &mut Ui,
-        scroll_id: &'static str,
-        contents: impl FnOnce(&mut Ui) -> R,
-    ) -> R {
-        const MENU_WIDTH: f32 = 248.0;
-        ui.set_width(MENU_WIDTH);
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
-        ui.spacing_mut().interact_size.y = 26.0;
-        let maximum_height = (ui.ctx().content_rect().height() - 140.0).clamp(120.0, 440.0);
-        ScrollArea::vertical()
-            .id_salt(scroll_id)
-            .max_height(maximum_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.set_max_width(MENU_WIDTH);
-                contents(ui)
-            })
-            .inner
-    }
-
-    fn find_bar(&mut self, root: &mut Ui) {
-        if !self.find_open {
-            return;
-        }
-        let palette = app_palette(self.state.dark);
-        Panel::top("find-and-replace")
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.canvas)
-                    .inner_margin(Margin::symmetric(20, 10)),
-            )
-            .show(root, |ui| {
-                let field_width = (ui.available_width() - 278.0).clamp(110.0, 360.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("查找").size(13.0));
-                    let response = ui.add_sized(
-                        [field_width, 30.0],
-                        TextEdit::singleline(&mut self.find_query).hint_text("查找内容"),
-                    );
-                    if self.find_focus_requested {
-                        self.editor_surface.cancel_focus_request();
-                        response.request_focus();
-                        self.find_focus_requested = false;
-                    }
-                    if response.lost_focus()
-                        && ui.input_mut(|input| input.consume_key(input.modifiers, Key::Enter))
-                    {
-                        self.find_match(!ui.input(|input| input.modifiers.shift));
-                    }
-                    if app_icon_button(
-                        ui,
-                        AppIcon::ArrowUp,
-                        false,
-                        "上一个匹配项 · Shift+Enter",
-                        palette,
-                    )
-                    .clicked()
-                    {
-                        self.find_match(false);
-                    }
-                    if app_icon_button(
-                        ui,
-                        AppIcon::ArrowDown,
-                        false,
-                        "下一个匹配项 · Enter",
-                        palette,
-                    )
-                    .clicked()
-                    {
-                        self.find_match(true);
-                    }
-                    ui.checkbox(&mut self.find_match_case, "区分大小写");
-                    if app_icon_button(ui, AppIcon::Close, false, "关闭查找", palette).clicked()
-                    {
-                        self.find_open = false;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("替换").size(13.0));
-                    ui.add_sized(
-                        [field_width, 30.0],
-                        TextEdit::singleline(&mut self.replace_query).hint_text("替换为"),
-                    );
-                    if ui.add_sized([64.0, 30.0], Button::new("替换")).clicked() {
-                        self.replace_current();
-                    }
-                    if ui
-                        .add_sized([88.0, 30.0], Button::new("全部替换"))
-                        .clicked()
-                    {
-                        self.replace_all_matches();
-                    }
-                });
-            });
     }
 
     fn about_window(&mut self, root: &mut Ui) {
@@ -2693,7 +2194,7 @@ impl RuporaApp {
                     selected = Some(filtered[0].1);
                 }
                 for (label, command) in filtered.into_iter().take(12) {
-                    if ui.selectable_label(false, *label).clicked() {
+                    if ui.selectable_label(false, *label).command_clicked() {
                         selected = Some(*command);
                     }
                 }
@@ -2745,327 +2246,11 @@ impl RuporaApp {
                         "存在重复快捷键，前面的命令会优先。",
                     );
                 }
-                if ui.button("恢复默认").clicked() {
+                if ui.button("恢复默认").command_clicked() {
                     self.state.key_bindings = KeyBindings::default();
                 }
             });
         self.shortcut_settings_open = open;
-    }
-
-    fn sidebar(&mut self, root: &mut Ui) {
-        if !self.state.show_sidebar {
-            return;
-        }
-        let palette = app_palette(self.state.dark);
-        let editor_width = if self.state.view_mode == ViewMode::Split {
-            400.0
-        } else {
-            380.0
-        };
-        let outline_width = if self.state.show_outline { 160.0 } else { 0.0 };
-        let maximum_width =
-            (root.available_width() - editor_width - outline_width).clamp(180.0, 320.0);
-        let mut open_path = None;
-        let mut refresh_workspace = false;
-        let mut close_workspace = false;
-        let mut open_folder = false;
-        Panel::left("documents")
-            .default_size(220.0)
-            .size_range(180.0..=maximum_width)
-            .resizable(true)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.sidebar)
-                    .inner_margin(Margin::symmetric(12, 16)),
-            )
-            .show(root, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("document-shelf")
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        if let Some(workspace) = self.workspace.as_ref() {
-                            ui.horizontal(|ui| {
-                                let root_name = workspace
-                                    .root
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy())
-                                    .unwrap_or_else(|| {
-                                        workspace.root.as_os_str().to_string_lossy()
-                                    });
-                                ui.add_sized(
-                                    [(ui.available_width() - 64.0).max(24.0), 28.0],
-                                    egui::Label::new(RichText::new(root_name).strong().size(13.0))
-                                        .halign(Align::Min)
-                                        .truncate(),
-                                )
-                                .on_hover_text(workspace.root.display().to_string());
-                                if ui
-                                    .add(AppIconButton {
-                                        icon: AppIcon::Refresh,
-                                        selected: false,
-                                        palette,
-                                        size: 24.0,
-                                    })
-                                    .on_hover_text("刷新工作区")
-                                    .clicked()
-                                {
-                                    refresh_workspace = true;
-                                }
-                                if ui
-                                    .add(AppIconButton {
-                                        icon: AppIcon::Close,
-                                        selected: false,
-                                        palette,
-                                        size: 24.0,
-                                    })
-                                    .on_hover_text("关闭工作区")
-                                    .clicked()
-                                {
-                                    close_workspace = true;
-                                }
-                            });
-                            let active_path = self
-                                .session
-                                .active()
-                                .and_then(|document| document.path.as_deref());
-                            open_path = workspace_entries_ui(ui, &workspace.entries, active_path);
-                        } else if app_action_button(
-                            ui,
-                            AppIcon::Folder,
-                            "打开文件夹",
-                            false,
-                            palette,
-                            ui.available_width(),
-                        )
-                        .on_hover_text(&self.state.key_bindings.open_folder)
-                        .clicked()
-                        {
-                            open_folder = true;
-                        }
-                        let mut recent = self
-                            .state
-                            .recent_files
-                            .iter()
-                            .filter(|path| {
-                                !self
-                                    .session
-                                    .documents()
-                                    .iter()
-                                    .any(|open| open.path.as_ref() == Some(*path))
-                            })
-                            .take(6)
-                            .peekable();
-                        if recent.peek().is_some() {
-                            ui.add_space(20.0);
-                            ui.label(
-                                RichText::new("最近打开")
-                                    .size(12.0)
-                                    .color(palette.secondary),
-                            );
-                            ui.add_space(5.0);
-                            for path in recent {
-                                let name = path
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy())
-                                    .unwrap_or_else(|| path.as_os_str().to_string_lossy());
-                                let recent_file = app_action_button(
-                                    ui,
-                                    AppIcon::File,
-                                    &name,
-                                    false,
-                                    palette,
-                                    ui.available_width(),
-                                );
-                                ui.ctx().accesskit_node_builder(recent_file.id, |node| {
-                                    node.set_description(path.display().to_string());
-                                });
-                                if recent_file
-                                    .on_hover_text(path.display().to_string())
-                                    .clicked()
-                                {
-                                    open_path = Some(path.clone());
-                                }
-                            }
-                        }
-                    });
-            });
-        if close_workspace {
-            self.workspace = None;
-            self.state.workspace_root = None;
-            self.status = "已关闭工作区".to_owned();
-        } else if refresh_workspace && let Some(workspace) = self.workspace.as_mut() {
-            self.status = match workspace.refresh() {
-                Ok(()) => "工作区已刷新".to_owned(),
-                Err(error) => error,
-            };
-        }
-        if open_folder {
-            self.execute(AppCommand::OpenFolder);
-        }
-        if let Some(path) = open_path {
-            self.open_paths([path]);
-        }
-    }
-
-    fn outline(&mut self, root: &mut Ui) {
-        if !self.state.show_outline {
-            return;
-        }
-        let headings = self
-            .session
-            .active()
-            .map(|document| document.analysis.headings.as_slice())
-            .unwrap_or_default();
-
-        let mut jump_to_line = None;
-        let palette = app_palette(self.state.dark);
-        let editor_width = if self.state.view_mode == ViewMode::Split {
-            380.0
-        } else {
-            340.0
-        };
-        let maximum_width = (root.available_width() - editor_width).clamp(160.0, 300.0);
-        Panel::right("outline")
-            .default_size(200.0)
-            .size_range(160.0..=maximum_width)
-            .resizable(true)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.surface)
-                    .inner_margin(Margin::symmetric(16, 16)),
-            )
-            .show(root, |ui| {
-                ui.label(
-                    RichText::new("大纲")
-                        .size(13.0)
-                        .strong()
-                        .color(palette.text),
-                );
-                ui.add_space(10.0);
-                if headings.is_empty() {
-                    ui.label(
-                        RichText::new("添加标题后可在这里跳转")
-                            .small()
-                            .color(palette.secondary),
-                    );
-                } else {
-                    ScrollArea::vertical().show(ui, |ui| {
-                        for heading in headings {
-                            if outline_row(ui, heading, palette) {
-                                jump_to_line = Some(heading.line);
-                            }
-                        }
-                    });
-                }
-            });
-        if let Some(line) = jump_to_line {
-            self.jump_to_line(line);
-        }
-    }
-
-    fn document_menu(&mut self, ui: &mut Ui, palette: AppPalette) {
-        let response = app_icon_button(ui, AppIcon::ChevronDown, false, "所有文稿", palette);
-        ui.ctx()
-            .accesskit_node_builder(response.id, |node| node.set_label("所有文稿"));
-        let mut activate = None;
-        egui::Popup::menu(&response).width(248.0).show(|ui| {
-            Self::compact_menu_contents(ui, "document-menu-scroll", |ui| {
-                for (index, document) in self.session.documents().iter().enumerate() {
-                    let selected = self.session.active_id() == Some(document.id());
-                    let mut label = document.title();
-                    if document.dirty {
-                        label.push_str("  •");
-                    }
-                    let path = document.path.as_deref();
-                    if let Some(folder) = path.and_then(Path::parent).and_then(Path::file_name) {
-                        label.push_str("    ");
-                        label.push_str(&folder.to_string_lossy());
-                    }
-                    let item = ui.add(Button::selectable(selected, label));
-                    if item.gained_focus() {
-                        item.scroll_to_me(None);
-                    }
-                    if item.clicked() {
-                        activate = Some(index);
-                        ui.close();
-                    }
-                    if let Some(path) = path {
-                        ui.ctx().accesskit_node_builder(item.id, |node| {
-                            node.set_description(path.display().to_string());
-                        });
-                        item.on_hover_ui(|ui| {
-                            ui.label(path.display().to_string());
-                        });
-                    }
-                }
-            });
-        });
-        if let Some(index) = activate {
-            self.activate_document(index);
-        }
-    }
-
-    fn editor_tabs(&mut self, ui: &mut Ui) {
-        let palette = app_palette(self.state.dark);
-        let count = self.session.documents().len();
-        let mut activate = None;
-        let mut close = None;
-        let reveal_key = ui.id().with("visible-active-tab");
-        let active_layout = (
-            self.session.active_id(),
-            ui.available_width().to_bits(),
-            count,
-        );
-        let reveal_active = ui.data_mut(|data| {
-            let previous = data.get_temp::<(Option<u64>, u32, usize)>(reveal_key);
-            data.insert_temp(reveal_key, active_layout);
-            previous != Some(active_layout)
-        });
-        let width = ui.available_width();
-        // Fit a whole number of tabs, including the close targets, before
-        // overflowing. Recompute on close even when the active ID is unchanged.
-        let slots = ((width + 2.0) / TAB_STRIDE)
-            .floor()
-            .min(count as f32)
-            .max(1.0);
-        let tab_width =
-            ((width + 2.0) / slots - 2.0)
-                .floor()
-                .min(if count == 1 { 264.0 } else { 210.0 });
-        ScrollArea::horizontal()
-            .id_salt("editor-tabs-scroll")
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (index, document) in self.session.documents().iter().enumerate() {
-                        let selected = self.session.active_id() == Some(document.id());
-                        let tab = document_tab(
-                            ui,
-                            &document.title(),
-                            document.path.as_deref(),
-                            document.dirty,
-                            selected,
-                            palette,
-                            tab_width,
-                        );
-                        if tab.activate {
-                            activate = Some(index);
-                        }
-                        if tab.close {
-                            close = Some(index);
-                        }
-                        if selected && reveal_active {
-                            tab.response.scroll_to_me(None);
-                        }
-                    }
-                });
-            });
-        if let Some(index) = activate {
-            self.activate_document(index);
-        }
-        if let Some(index) = close {
-            self.close_document(index);
-        }
     }
 
     fn editor(&mut self, root: &mut Ui) {
@@ -3078,13 +2263,13 @@ impl RuporaApp {
                     ui.vertical_centered(|ui| {
                         if app_action_button(ui, AppIcon::New, "新建文稿", true, palette, 160.0)
                             .on_hover_text(&self.state.key_bindings.new_document)
-                            .clicked()
+                            .command_clicked()
                         {
                             self.execute(AppCommand::New);
                         }
                         if app_action_button(ui, AppIcon::Folder, "打开文件", false, palette, 160.0)
                             .on_hover_text(&self.state.key_bindings.open_file)
-                            .clicked()
+                            .command_clicked()
                         {
                             self.execute(AppCommand::Open);
                         }
@@ -3230,39 +2415,6 @@ impl RuporaApp {
         } else {
             self.status = format!("找不到文档内锚点：#{anchor}");
         }
-    }
-
-    fn status_bar(&mut self, root: &mut Ui) {
-        let palette = app_palette(self.state.dark);
-        Panel::bottom("status")
-            .exact_size(28.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.surface)
-                    .inner_margin(Margin::symmetric(20, 2)),
-            )
-            .show(root, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let caption =
-                        |text: &str| RichText::new(text).size(12.0).color(palette.secondary);
-                    if let Some(document) = self.session.active() {
-                        let analysis = &document.analysis;
-                        let info = format!(
-                            "{} 字符    {} 行    {}    {}",
-                            analysis.characters,
-                            analysis.lines,
-                            document.encoding.label(),
-                            document.line_ending.label()
-                        );
-                        ui.add(egui::Label::new(caption(&info)).truncate())
-                            .on_hover_text(format!("{} 词    {info}", analysis.words));
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(caption(&self.status)).truncate())
-                            .on_hover_text(&self.status);
-                    });
-                });
-            });
     }
 
     /// Returns whether this call already sent an explicit Close command.
@@ -3467,6 +2619,7 @@ impl eframe::App for RuporaApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
         let completing_shell_barrier = self.ordered_shell_pending;
+        self.sidebar(ui);
         self.top_bar(ui);
         self.find_bar(ui);
         self.command_palette(ui);
@@ -3476,7 +2629,6 @@ impl eframe::App for RuporaApp {
         self.table_editor_window(ui);
         self.external_change_bar(ui);
         self.status_bar(ui);
-        self.sidebar(ui);
         self.outline(ui);
         self.editor(ui);
         if completing_shell_barrier {
@@ -3629,66 +2781,6 @@ fn duplicate_shortcuts(bindings: &KeyBindings) -> bool {
         .into_iter()
         .map(|shortcut| shortcut.trim().to_ascii_uppercase())
         .any(|shortcut| !shortcut.is_empty() && !unique.insert(shortcut))
-}
-
-fn workspace_entries_ui(
-    ui: &mut Ui,
-    entries: &[WorkspaceEntry],
-    active_path: Option<&Path>,
-) -> Option<PathBuf> {
-    let mut selected = None;
-    for entry in entries {
-        if entry.is_dir {
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                entry.name.clone(),
-                egui::FontId::proportional(13.0),
-                ui.visuals().text_color(),
-            );
-            job.wrap.max_width =
-                (ui.available_width() - ui.spacing().indent - 2.0 * ui.spacing().button_padding.x)
-                    .max(1.0);
-            job.wrap.max_rows = 1;
-            let label = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            let response = egui::CollapsingHeader::new(label)
-                .id_salt(&entry.path)
-                .default_open(false)
-                .icon(|ui, openness, response| {
-                    paint_app_icon(
-                        ui.painter(),
-                        response.rect.shrink(1.0),
-                        if openness > 0.5 {
-                            AppIcon::ChevronDown
-                        } else {
-                            AppIcon::ChevronRight
-                        },
-                        ui.visuals().weak_text_color(),
-                    );
-                })
-                .show(ui, |ui| {
-                    workspace_entries_ui(ui, &entry.children, active_path)
-                });
-            response
-                .header_response
-                .on_hover_text(entry.path.display().to_string());
-            if let Some(path) = response.body_returned.flatten() {
-                selected = Some(path);
-            }
-        } else if ui
-            .add_sized(
-                [ui.available_width(), 28.0],
-                Button::new("")
-                    .left_text(&entry.name)
-                    .selected(active_path == Some(entry.path.as_path()))
-                    .frame(false)
-                    .truncate(),
-            )
-            .on_hover_text(entry.path.display().to_string())
-            .clicked()
-        {
-            selected = Some(entry.path.clone());
-        }
-    }
-    selected
 }
 
 fn is_markdown_path(path: &Path) -> bool {

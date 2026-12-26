@@ -2075,14 +2075,16 @@ fn workspace_keeps_one_document_identity_and_one_switch_per_view() {
                 ..Default::default()
             },
             |ui| {
+                app.sidebar(ui);
                 app.top_bar(ui);
                 app.status_bar(ui);
                 remaining = ui.available_rect_before_wrap();
-                app.sidebar(ui);
             },
         );
         assert!(
-            remaining.top() <= 56.0 && remaining.height() >= 474.0,
+            remaining.top() <= 61.0
+                && remaining.height() >= 450.0
+                && remaining.width() >= width - 322.0,
             "{remaining:?}"
         );
         let update = output.platform_output.accesskit_update.unwrap();
@@ -2152,7 +2154,212 @@ fn workspace_keeps_one_document_identity_and_one_switch_per_view() {
             .iter()
             .find_map(|(_, n)| (n.value() == Some("已保存")).then(|| n.bounds().unwrap()))
             .unwrap();
-        assert!((status.x0 - 20.0).abs() < 1.1, "{status:?}");
+        assert!(
+            status.x0 >= button("阅读").bounds().unwrap().x1
+                && status.x1 <= f64::from(width)
+                && status.y0 >= 512.0,
+            "{status:?}"
+        );
+        assert!(active.y1 < 224.0, "library row expanded {active:?}");
+        assert_eq!(button("文稿架").toggled(), Some(Toggled::True));
+    }
+}
+
+#[test]
+fn conflict_actions_fit_beside_the_widest_library() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("conflict.md");
+    fs::write(&path, "original").unwrap();
+    let mut app = isolated_app(directory.path());
+    app.open_paths([path.clone()]);
+    let id = app.session.active_id().unwrap();
+    app.session[0].dirty = true;
+    app.external_changes.mark_conflict(id);
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    apply_theme(&ctx, false);
+    for missing in [false, true] {
+        if missing {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(&path, "external change").unwrap();
+        }
+        let mut remaining = egui::Rect::NOTHING;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                Panel::left("wide-library")
+                    .exact_size(320.0)
+                    .show(ui, |_| {});
+                app.external_change_bar(ui);
+                remaining = ui.available_rect_before_wrap();
+            },
+        );
+        let tree = output.platform_output.accesskit_update.unwrap();
+        for name in ["从磁盘重新加载", "比较", "三方合并", "另存为…", "重新定位…"]
+        {
+            let button = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name));
+            if !missing && name == "重新定位…" {
+                assert!(button.is_none());
+                continue;
+            }
+            let rect = button
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .1
+                .bounds()
+                .unwrap();
+            assert!(
+                rect.x0 >= 320.0 && rect.x1 <= 820.0 && rect.y1 <= f64::from(remaining.top()),
+                "{name} {rect:?}"
+            );
+        }
+        assert_eq!(app.session[0].content, "original");
+    }
+}
+
+#[test]
+fn library_keeps_focused_workspace_and_recent_file_visible_after_many_documents() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    for _ in 0..15 {
+        app.new_document();
+    }
+    app.activate_document(0);
+    app.state.recent_files = vec![directory.path().join("recent.md")];
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    apply_theme(&ctx, false);
+    let frame = |app: &mut RuporaApp, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820.0, 560.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.sidebar(ui),
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+    };
+    let initial = frame(&mut app, vec![]);
+    for label in ["打开文件夹", "recent.md"] {
+        let (id, node) = initial
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .unwrap();
+        assert!(node.bounds().unwrap().y0 > 560.0);
+        frame(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus,
+                target_tree: TreeId::ROOT,
+                target_node: *id,
+                data: None,
+            })],
+        );
+        let after = frame(&mut app, vec![]);
+        assert_eq!(after.focus, *id);
+        let bounds = after
+            .nodes
+            .iter()
+            .find(|(i, _)| i == id)
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        assert!(
+            bounds.y0 >= 130.0 && bounds.y1 <= 560.0,
+            "{label} {bounds:?}"
+        );
+    }
+}
+
+#[test]
+fn activating_a_format_button_does_not_type_into_the_selection() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    let directory = tempfile::tempdir().unwrap();
+    for (key, typing) in [(Key::Enter, false), (Key::Space, false), (Key::Space, true)] {
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.session[0].content = "abc!".into();
+        app.session[0].update_after_edit();
+        app.state.view_mode = ViewMode::Edit;
+        app.queue_editor_selection(0..3);
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_fonts(&ctx);
+        let frame = |app: &mut RuporaApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.sidebar(ui);
+                    app.top_bar(ui);
+                    app.status_bar(ui);
+                    app.editor(ui);
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let tree = frame(&mut app, vec![]);
+        let bold = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("粗体"))
+            .unwrap()
+            .0;
+        let focused = frame(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus,
+                target_tree: TreeId::ROOT,
+                target_node: bold,
+                data: None,
+            })],
+        );
+        assert_eq!(focused.focus, bold);
+        assert_eq!(app.active_selection(0), 0..3);
+        let mut events = vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        if key == Key::Space {
+            events.push(egui::Event::Text(" ".into()));
+        }
+        if typing {
+            events.push(egui::Event::Text("行文".into()));
+        }
+        frame(&mut app, events);
+        if typing {
+            assert_eq!(app.session[0].content, "**行文**!");
+        } else {
+            assert_eq!(app.session[0].content, "**abc**!", "{key:?}");
+            assert_eq!(app.active_selection(0), 2..5);
+        }
     }
 }
 
@@ -2173,7 +2380,12 @@ fn toolbar_switches_views_and_closes_only_the_intended_document() {
                 events,
                 ..Default::default()
             },
-            |ui| app.top_bar(ui),
+            |ui| {
+                app.sidebar(ui);
+                app.top_bar(ui);
+                app.status_bar(ui);
+                app.editor(ui);
+            },
         )
         .platform_output
         .accesskit_update
@@ -2214,6 +2426,7 @@ fn toolbar_switches_views_and_closes_only_the_intended_document() {
     let mut app = isolated_app(dir.path());
     let ctx = Context::default();
     ctx.enable_accesskit();
+    install_fonts(&ctx);
     apply_theme(&ctx, false);
     let paths = ["甲", "乙"].map(|folder| dir.path().join(folder).join("README.md"));
     for path in &paths {
@@ -2248,7 +2461,25 @@ fn toolbar_switches_views_and_closes_only_the_intended_document() {
         );
         assert_eq!(app.session.active_id(), Some(id));
         assert_eq!(app.session[1].content, "正文🙂");
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("粗体")),
+            mode != ViewMode::Preview
+        );
     }
+    app.queue_editor_selection(0..2);
+    for (label, text) in [
+        ("粗体", "**正文**🙂"),
+        ("撤销", "正文🙂"),
+        ("重做", "**正文**🙂"),
+        ("撤销", "正文🙂"),
+    ] {
+        click(&mut app, &ctx, label);
+        assert_eq!(app.session[1].content, text, "{label}");
+        assert_eq!(app.session[0].content, "正文🙂");
+    }
+    assert!(!app.session[1].dirty);
     click(&mut app, &ctx, &format!("关闭 {}", paths[0].display()));
     assert_eq!(app.session.documents().len(), 1);
     assert_eq!(app.session.active_id(), Some(id));
@@ -2262,10 +2493,15 @@ fn toolbar_switches_views_and_closes_only_the_intended_document() {
     for _ in 0..6 {
         app.new_document();
     }
+    click(&mut app, &ctx, "文稿架");
+    assert!(!app.state.show_sidebar);
+    frame(&mut app, &ctx, vec![]);
     click(&mut app, &ctx, "所有文稿");
     frame(&mut app, &ctx, vec![]);
     click(&mut app, &ctx, "README.md    甲");
     assert_eq!(app.session.active().unwrap().path.as_ref(), Some(&paths[0]));
+    click(&mut app, &ctx, "README.md");
+    assert!(app.state.show_sidebar);
 }
 
 #[test]
@@ -2274,15 +2510,17 @@ fn tab_reveals_an_overflowed_close_button_before_enter_closes_its_document() {
 
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());
-    for _ in 0..12 {
+    for _ in 0..15 {
         app.new_document();
     }
     app.activate_document(0);
     app.execute(AppCommand::SetView(ViewMode::Preview));
     let active = app.session.active_id();
+    app.session[0].dirty = true;
+    let pinned = format!("未保存 · {}", app.session[0].title());
     let mut expected: Vec<_> = app.session.documents().iter().map(Document::id).collect();
-    expected.remove(4);
-    let title = app.session[4].title();
+    expected.remove(11);
+    let title = app.session[11].title();
     let close = format!("关闭 {title}");
     let ctx = Context::default();
     ctx.enable_accesskit();
@@ -2301,7 +2539,11 @@ fn tab_reveals_an_overflowed_close_button_before_enter_closes_its_document() {
                 events,
                 ..Default::default()
             },
-            |ui| app.top_bar(ui),
+            |ui| {
+                app.sidebar(ui);
+                app.top_bar(ui);
+                app.status_bar(ui);
+            },
         )
     };
     let key = |key, pressed| egui::Event::Key {
@@ -2324,7 +2566,13 @@ fn tab_reveals_an_overflowed_close_button_before_enter_closes_its_document() {
         .platform_output
         .accesskit_update
         .unwrap();
-    assert!(bounds(&initial, &title).x0 > bounds(&initial, "写作").x0);
+    assert!(bounds(&initial, &title).y0 > 560.0);
+    assert!(
+        !initial
+            .nodes
+            .iter()
+            .any(|(_, n)| n.value() == Some(pinned.as_str()))
+    );
     for _ in 0..48 {
         frame(&mut app, vec![key(Key::Tab, true)]);
         frame(&mut app, vec![key(Key::Tab, false)]);
@@ -2339,11 +2587,19 @@ fn tab_reveals_an_overflowed_close_button_before_enter_closes_its_document() {
         }
         let name = bounds(&tree, &title);
         let button = bounds(&tree, &close);
+        let pinned_rect = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| (n.value() == Some(pinned.as_str())).then(|| n.bounds().unwrap()))
+            .expect("the scrolled-away document still needs an identity");
+        assert!(pinned_rect.y1 < 150.0);
         let visible = output.shapes.iter().any(|shape| {
             let clip = shape.clip_rect;
             matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == title)
                 && f64::from(clip.left()) <= name.x0
                 && button.x1 <= f64::from(clip.right())
+                && name.y0 >= f64::from(clip.top())
+                && button.y1 <= f64::from(clip.bottom())
         });
         assert_eq!(app.session.active_id(), active);
         frame(&mut app, vec![key(Key::Enter, true)]);
@@ -2427,12 +2683,12 @@ fn full_audit_activating_an_overflowed_tab_reveals_its_title() {
     }
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());
-    for _ in 0..12 {
+    for _ in 0..24 {
         app.new_document();
     }
     let ctx = Context::default();
     let mut time = 0.0;
-    for index in [11, 0, 9] {
+    for index in [23, 0, 17] {
         app.activate_document(index);
         let title = app.session[index].title();
         let mut found = false;
@@ -2447,7 +2703,11 @@ fn full_audit_activating_an_overflowed_tab_reveals_its_title() {
                     )),
                     ..Default::default()
                 },
-                |ui| app.top_bar(ui),
+                |ui| {
+                    app.sidebar(ui);
+                    app.top_bar(ui);
+                    app.status_bar(ui);
+                },
             );
             found |= output
                 .shapes

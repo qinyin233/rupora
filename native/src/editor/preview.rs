@@ -40,7 +40,7 @@ impl EditorSurface {
             ui.add_space(page_layout.top_margin);
             ui.horizontal(|ui| {
                 ui.add_space(page_layout.side_margin);
-                document_page_frame(palette, options.dark, &page_layout).show(ui, |ui| {
+                document_page_frame(palette, &page_layout).show(ui, |ui| {
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.set_width(page_layout.content_width);
                         ui.set_min_height(page_layout.min_content_height);

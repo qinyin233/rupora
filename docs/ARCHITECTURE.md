@@ -15,7 +15,8 @@ App 只另持有尚待交付的原生输入、目标文档 ID 和用于恢复交
 | `rendering::RenderCache` | 文档渲染准备、原生块布局、galley 命中、无障碍、资源与块高缓存 | 准备的块统一提供高度估计、呈现和测量记录；拥有依赖失效规则 |
 | `external_changes::ExternalChanges` | 扫描节流、按文档身份记录冲突与错误；重载、合并、重新关联 | 接收 Session 与时间，返回文档变更结果；不接触对话框或编辑器 |
 | `background::BackgroundTasks` | 扩展配置、更新与扩展线程生命周期、非阻塞收取结果 | 启动任务、查询运行状态、`poll()` 返回带原文档身份和快照的结果 |
-| `presentation` | 颜色、字体、图标、页面和代码块外观 | 无应用状态的绘制函数与值类型 |
+| `app::shell` | 文稿架、格式与查找工具、菜单、大纲、视图和状态栏 | 使用当前会话与命令分发，文稿内容和编辑历史由原有模块管理 |
+| `presentation` | 颜色、字体、图标、页面和代码块外观 | 共享控件与绘制函数，`presentation::icons` 提供矢量路径 |
 
 ```mermaid
 flowchart TD
