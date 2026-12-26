@@ -1642,22 +1642,37 @@ impl RuporaApp {
             self.status = "请输入查找内容".to_owned();
             return;
         }
+        let source = &self.session[index].content;
+        // Decoded text can already be larger than its encoded file. Allow
+        // shrinking it, but never amplify a replacement beyond the budget.
+        let limit = source
+            .len()
+            .max(crate::document::MAX_DOCUMENT_BYTES as usize);
+        let (output, count) = match editing::prepare_replace_all(
+            source,
+            &self.find_query,
+            &self.replace_query,
+            self.find_match_case,
+            limit,
+        ) {
+            Ok(Some(result)) => result,
+            Ok(None) => {
+                self.status = "未找到匹配项".to_owned();
+                return;
+            }
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
         let selection_before = self.editor_surface.cursor().map(cursor_range_to_char_range);
-        let mut count = 0;
-        self.session[index].edit(EditKind::Replace, selection_before, |content| {
-            count = editing::replace_all(
-                content,
-                &self.find_query,
-                &self.replace_query,
-                self.find_match_case,
-            );
-            None
-        });
-        if count > 0 {
+        if self.session[index].commit_edit(EditKind::Replace, selection_before, None, output) {
             self.editor_surface.invalidate_content();
             self.editor_surface.clear_selection();
+            self.status = format!("已替换 {count} 处");
+        } else {
+            self.status = "替换内容相同，文稿未变化".to_owned();
         }
-        self.status = format!("已替换 {count} 处");
     }
 
     fn handle_dropped_files(&mut self, ctx: &Context) {

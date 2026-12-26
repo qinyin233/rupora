@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 use rupora::{
-    editing::{MarkdownCommand, apply_markdown_command},
+    editing::{MarkdownCommand, apply_markdown_command, find_next, find_previous, replace_all},
     markdown::{BlockIndex, MAX_GENERATED_DOCUMENT_BYTES, analyze, render_html_fragment},
     merge,
     table::{self, Alignment, MarkdownTable},
@@ -14,6 +14,39 @@ proptest! {
         )),
         ..ProptestConfig::default()
     })]
+
+    #[test]
+    fn streaming_search_agrees_with_literal_utf8_matches(
+        prefix in ".{0,24}",
+        query in "[aAbBé中🙂]{1,6}",
+        middle in "[aAbBé中🙂]{0,40}",
+        replacement in ".{0,16}",
+        offset in 0usize..96,
+        match_case in any::<bool>(),
+    ) {
+        let source = format!("{prefix}{}{middle}{query}", query.to_ascii_uppercase());
+        let fold = |s: &str| if match_case { s.to_owned() } else { s.to_ascii_lowercase() };
+        let haystack = fold(&source);
+        let needle = fold(&query);
+        let hits = haystack.match_indices(&needle).map(|(i, _)| i..i + needle.len()).collect::<Vec<_>>();
+        let caret = source.char_indices().nth(offset).map_or(source.len(), |(byte, _)| byte);
+        let as_chars = |start: usize| {
+            let first = source[..start].chars().count();
+            first..first + query.chars().count()
+        };
+        let previous = hits.iter().rev().find(|hit| hit.end <= caret).or_else(|| hits.last());
+        let next = haystack[caret..].find(&needle).map(|i| caret + i).or_else(|| haystack.find(&needle));
+        prop_assert_eq!(find_previous(&source, &query, offset, match_case), previous.map(|hit| as_chars(hit.start)));
+        prop_assert_eq!(find_next(&source, &query, offset, match_case), next.map(as_chars));
+
+        let mut expected = source.clone();
+        for range in hits.iter().rev() {
+            expected.replace_range(range.clone(), &replacement);
+        }
+        let mut result = source;
+        prop_assert_eq!(replace_all(&mut result, &query, &replacement, match_case), hits.len());
+        prop_assert_eq!(result, expected);
+    }
 
     #[test]
     fn fixed_marker_formatting_round_trips_arbitrary_unicode(

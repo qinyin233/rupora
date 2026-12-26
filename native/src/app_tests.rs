@@ -3242,6 +3242,57 @@ fn find_bar_disables_only_the_commands_that_need_a_query() {
 }
 
 #[test]
+fn bulk_replace_refuses_oversized_output_without_touching_the_document_or_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.insert_text(&"a".repeat(8193), EditKind::Typing);
+    app.insert_text("!", EditKind::Other);
+    app.undo_active();
+    app.queue_editor_selection(12..34);
+    app.find_query = "a".into();
+    app.replace_query = "🙂".repeat(2048);
+    let snapshot = app.session[0].snapshot();
+    assert!(app.session[0].can_redo());
+
+    app.replace_all_matches();
+
+    assert_eq!(app.session[0].snapshot(), snapshot);
+    assert!(app.session[0].can_redo());
+    assert!(app.session[0].can_undo());
+    assert_eq!(app.active_selection(0), 12..34);
+    assert!(app.status.contains("过大"));
+}
+
+#[test]
+fn bulk_replace_is_one_undoable_edit_and_noops_preserve_selection_and_redo() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.insert_text("啊🙂aA🙂AA", EditKind::Typing);
+    app.queue_editor_selection(2..4);
+    app.find_query = "aa".into();
+    app.replace_query = "猫".into();
+    app.replace_all_matches();
+    assert_eq!(app.session[0].content, "啊🙂猫🙂猫");
+    assert_eq!(app.status, "已替换 2 处");
+    app.undo_active();
+    assert_eq!(app.session[0].content, "啊🙂aA🙂AA");
+    assert_eq!(app.active_selection(0), 2..4);
+    let snapshot = app.session[0].snapshot();
+    for query in ["🙂", "没有匹配"] {
+        app.find_query = query.to_owned();
+        app.replace_query = query.to_owned();
+        app.replace_all_matches();
+        assert_eq!(app.session[0].snapshot(), snapshot);
+        assert_eq!(app.active_selection(0), 2..4);
+        assert!(app.session[0].can_redo());
+    }
+    app.redo_active();
+    assert_eq!(app.session[0].content, "啊🙂猫🙂猫");
+}
+
+#[test]
 fn empty_find_query_never_inserts_replacement_text() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());

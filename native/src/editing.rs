@@ -49,9 +49,17 @@ pub fn find_next(
     if query.is_empty() {
         return None;
     }
-    let start_byte = char_to_byte(text, start_char.min(text.chars().count()));
-    find_from_byte(text, query, start_byte, match_case)
-        .or_else(|| find_from_byte(text, query, 0, match_case))
+    let start = char_to_byte(text, start_char);
+    if let Some(range) = byte_matches(&text[start..], query, match_case).next() {
+        let local = byte_range_to_char_range(&text[start..], range);
+        return Some(start_char + local.start..start_char + local.end);
+    }
+    if start == 0 {
+        return None;
+    }
+    byte_matches(text, query, match_case)
+        .next()
+        .map(|range| byte_range_to_char_range(text, range))
 }
 
 pub fn find_previous(
@@ -63,14 +71,21 @@ pub fn find_previous(
     if query.is_empty() {
         return None;
     }
-    let before_byte = char_to_byte(text, before_char.min(text.chars().count()));
-    let matches = collect_byte_matches(text, query, match_case);
-    matches
-        .iter()
-        .rev()
-        .find(|range| range.end <= before_byte)
-        .or_else(|| matches.last())
-        .map(|range| byte_range_to_char_range(text, range.clone()))
+    let before = char_to_byte(text, before_char);
+    let mut matches = byte_matches(text, query, match_case);
+    // Keep the forward, non-overlapping partition used by Replace All.
+    // A reverse search for "aa" in "aaa" would choose a different occurrence.
+    let mut previous = None;
+    while let Some(range) = matches.next() {
+        if range.end > before {
+            if previous.is_none() {
+                previous = Some(matches.last().unwrap_or(range));
+            }
+            break;
+        }
+        previous = Some(range);
+    }
+    previous.map(|range| byte_range_to_char_range(text, range))
 }
 
 pub fn replace_range(text: &mut String, range: Range<usize>, replacement: &str) -> Range<usize> {
@@ -83,20 +98,53 @@ pub fn replace_range(text: &mut String, range: Range<usize>, replacement: &str) 
 }
 
 pub fn replace_all(text: &mut String, query: &str, replacement: &str, match_case: bool) -> usize {
-    let matches = collect_byte_matches(text, query, match_case);
-    if matches.is_empty() {
+    let Ok(Some((output, count))) =
+        prepare_replace_all(text, query, replacement, match_case, usize::MAX)
+    else {
         return 0;
+    };
+    *text = output;
+    count
+}
+
+/// Build one complete edit before touching the document or its history.
+/// Growing replacements need a sizing pass, never a list of every match.
+pub(crate) fn prepare_replace_all(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    match_case: bool,
+    max_bytes: usize,
+) -> Result<Option<(String, usize)>, String> {
+    let mut matches = byte_matches(text, query, match_case).peekable();
+    if matches.peek().is_none() {
+        return Ok(None);
     }
-    let mut output = String::with_capacity(text.len());
+    let capacity = if replacement.len() > query.len() || text.len() > max_bytes {
+        let count = matches.clone().count();
+        let retained = text.len() - count * query.len();
+        count
+            .checked_mul(replacement.len())
+            .and_then(|added| retained.checked_add(added))
+            .filter(|&bytes| bytes <= max_bytes)
+            .ok_or_else(|| "替换结果过大，未修改文稿".to_owned())?
+    } else {
+        text.len()
+    };
+    let mut output = String::new();
+    output
+        .try_reserve_exact(capacity)
+        .map_err(|_| "内存不足，未修改文稿".to_owned())?;
     let mut cursor = 0;
-    for range in &matches {
+    let mut count = 0;
+    for range in matches {
         output.push_str(&text[cursor..range.start]);
         output.push_str(replacement);
         cursor = range.end;
+        count += 1;
     }
     output.push_str(&text[cursor..]);
-    *text = output;
-    matches.len()
+    Ok(Some((output, count)))
 }
 
 pub fn selection_matches(text: &str, range: Range<usize>, query: &str, match_case: bool) -> bool {
@@ -341,61 +389,31 @@ pub fn apply_smart_pair(
     }
 }
 
-fn find_from_byte(
-    text: &str,
-    query: &str,
-    start_byte: usize,
+fn byte_matches<'a>(
+    text: &'a str,
+    query: &'a str,
     match_case: bool,
-) -> Option<Range<usize>> {
-    if match_case {
-        let relative = text[start_byte..].find(query)?;
-        let byte_start = start_byte + relative;
-        return Some(byte_range_to_char_range(
-            text,
-            byte_start..byte_start + query.len(),
-        ));
-    }
-
-    text[start_byte..]
-        .char_indices()
-        .map(|(offset, _)| start_byte + offset)
-        .find_map(|byte_start| {
-            let end = byte_start.checked_add(query.len())?;
-            let candidate = text.get(byte_start..end)?;
-            candidate
-                .eq_ignore_ascii_case(query)
-                .then(|| byte_range_to_char_range(text, byte_start..end))
-        })
-}
-
-fn collect_byte_matches(text: &str, query: &str, match_case: bool) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    if match_case {
-        return text
-            .match_indices(query)
-            .map(|(start, matched)| start..start + matched.len())
-            .collect();
-    }
-
-    let mut last_end = 0;
-    text.char_indices()
-        .map(|(index, _)| index)
-        .filter_map(|start| {
-            if start < last_end {
-                return None;
-            }
-            let end = start.checked_add(query.len())?;
-            let candidate = text.get(start..end)?;
-            if candidate.eq_ignore_ascii_case(query) {
-                last_end = end;
-                Some(start..end)
-            } else {
-                None
-            }
-        })
-        .collect()
+) -> impl Iterator<Item = Range<usize>> + Clone + 'a {
+    let exact = match_case || !query.as_bytes().iter().any(u8::is_ascii_alphabetic);
+    let mut literal = text.match_indices(query);
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        if query.is_empty() {
+            return None;
+        }
+        if exact {
+            let (start, matched) = literal.next()?;
+            return Some(start..start + matched.len());
+        }
+        // ASCII folding cannot change a UTF-8 continuation byte. A matching
+        // window therefore always starts and ends at character boundaries.
+        let offset = text.as_bytes()[next..]
+            .windows(query.len())
+            .position(|bytes| bytes.eq_ignore_ascii_case(query.as_bytes()))?;
+        let start = next + offset;
+        next = start + query.len();
+        Some(start..next)
+    })
 }
 
 /// Stars in code are literal, even when they look like an empty format pair.
@@ -1579,7 +1597,8 @@ pub(crate) fn line_break_before(source: &str, byte_index: usize) -> Option<Range
 }
 
 fn byte_range_to_char_range(text: &str, range: Range<usize>) -> Range<usize> {
-    text[..range.start].chars().count()..text[..range.end].chars().count()
+    let start = text[..range.start].chars().count();
+    start..start + text[range].chars().count()
 }
 
 #[cfg(test)]
@@ -2394,6 +2413,52 @@ mod tests {
         assert_eq!(find_next(text, "中文", 0, false), Some(6..8));
         assert_eq!(find_next(text, "alpha", 6, false), Some(9..14));
         assert_eq!(find_next(text, "Alpha", 14, true), Some(0..5));
+    }
+
+    #[test]
+    fn previous_search_wraps_and_preserves_forward_match_boundaries() {
+        let text = "🙂aaa甲aa";
+        for case in [false, true] {
+            let query = if case { "aa" } else { "Aa" };
+            for before in [0, 1, 2, 7, usize::MAX] {
+                assert_eq!(find_previous(text, query, before, case), Some(5..7));
+            }
+            for before in 3..=6 {
+                assert_eq!(find_previous(text, query, before, case), Some(1..3));
+            }
+            assert_eq!(find_next(text, query, usize::MAX, case), Some(1..3));
+            assert_eq!(find_next(text, query, 3, case), Some(5..7));
+            assert_eq!(find_previous(text, "🙂", 0, case), Some(0..1));
+            assert_eq!(find_previous(text, "空", 2, case), None);
+            assert_eq!(find_previous(text, "", 2, case), None);
+            assert_eq!(find_next(text, "", 2, case), None);
+        }
+    }
+
+    #[test]
+    fn mixed_utf8_matches_never_split_characters_or_match_insertions() {
+        let mut text = "é🙂Aa中é🙂aA中尾".to_owned();
+        assert_eq!(find_next(&text, "🙂aa中", 3, false), Some(6..10));
+        assert_eq!(find_previous(&text, "É", 0, false), None);
+        assert_eq!(replace_all(&mut text, "🙂aa中", "🙂aa中!", false), 2);
+        assert_eq!(text, "é🙂aa中!é🙂aa中!尾");
+        assert_eq!(replace_all(&mut text, "", "*", true), 0);
+        assert_eq!(text, "é🙂aa中!é🙂aa中!尾");
+    }
+
+    #[test]
+    fn replacement_budget_includes_retained_utf8_and_allows_exact_fit_or_shrinking() {
+        let text = "🙂aA";
+        assert_eq!(
+            prepare_replace_all(text, "a", "中", false, 10).unwrap(),
+            Some(("🙂中中".to_owned(), 2))
+        );
+        assert!(prepare_replace_all(text, "a", "中", false, 9).is_err());
+        assert_eq!(
+            prepare_replace_all(text, "a", "", false, 4).unwrap(),
+            Some(("🙂".to_owned(), 2))
+        );
+        assert_eq!(prepare_replace_all(text, "", "x", true, 0).unwrap(), None);
     }
 
     #[test]

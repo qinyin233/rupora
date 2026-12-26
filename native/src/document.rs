@@ -22,7 +22,7 @@ use crate::{
 const MAX_HISTORY_ENTRIES: usize = 256;
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const TYPING_COALESCE_WINDOW: Duration = Duration::from_millis(900);
-const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
 static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +294,17 @@ impl Document {
     ) -> bool {
         let mut working = self.content.clone();
         let selection_after = action(&mut working);
+        self.commit_edit(kind, selection_before, selection_after, working)
+    }
+
+    /// Commit a prepared result without cloning the source as a working copy.
+    pub(crate) fn commit_edit(
+        &mut self,
+        kind: EditKind,
+        selection_before: Option<Range<usize>>,
+        selection_after: Option<Range<usize>>,
+        working: String,
+    ) -> bool {
         if working == self.content {
             return false;
         }
