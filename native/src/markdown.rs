@@ -113,7 +113,7 @@ impl BlockIndex {
     }
 
     pub fn update(&mut self, source: &str) {
-        if self.source == source {
+        if self.source == source || self.update_isolated_paragraph(source) {
             return;
         }
 
@@ -145,6 +145,72 @@ impl BlockIndex {
         self.next_id = next_id;
         self.source.clear();
         self.source.push_str(source);
+    }
+
+    /// A single line starting with a letter, separated from its neighbors by
+    /// blank lines, stays a paragraph. Neither variant can introduce block
+    /// syntax or a reference definition. Hard breaks are an exception because
+    /// editable_paragraph_ranges gives the following newline to the paragraph.
+    fn update_isolated_paragraph(&mut self, source: &str) -> bool {
+        let old = &self.source;
+        let start = crate::editing::shared_prefix_bytes(old, source);
+        let index = self.blocks.partition_point(|block| block.range.end < start);
+        let Some(block) = self.blocks.get(index) else {
+            return false;
+        };
+        let range = &block.range;
+        if start < range.start || range.is_empty() {
+            return false;
+        }
+        let prefix = &old[..range.start];
+        let suffix = &old[range.end..];
+        if !(prefix.is_empty() || prefix.ends_with("\n\n") || prefix.ends_with("\r\n\r\n"))
+            || !(matches!(suffix, "" | "\n" | "\r\n")
+                || suffix.starts_with("\n\n")
+                || suffix.starts_with("\r\n\r\n"))
+        {
+            return false;
+        }
+        let Some(end) = source
+            .len()
+            .checked_sub(suffix.len())
+            .filter(|end| *end >= start)
+        else {
+            return false;
+        };
+        if source.get(end..) != Some(suffix) {
+            return false;
+        }
+        let before = &old[range.clone()];
+        let after = &source[range.start..end];
+        if ![before, after].into_iter().all(|text| {
+            text.starts_with(char::is_alphabetic)
+                && !text.ends_with("  ")
+                && !text.ends_with('\\')
+                && !text.contains(['\n', '\r'])
+        }) {
+            return false;
+        }
+        // The exact matcher can assign this identity to a later duplicate.
+        if self.blocks[index + 1..].iter().any(|other| {
+            let text = &old[other.range.clone()];
+            text == before || text == after
+        }) {
+            return false;
+        }
+        // Both boundaries belong to valid strings. The remaining suffix
+        // is identical, so shifting later ranges cannot leave the new source.
+        let delta = end as isize - range.end as isize;
+        self.source
+            .replace_range(start..range.end, &source[start..end]);
+        self.blocks[index].range.end = end;
+        if delta != 0 {
+            for other in &mut self.blocks[index + 1..] {
+                other.range.start = other.range.start.strict_add_signed(delta);
+                other.range.end = other.range.end.strict_add_signed(delta);
+            }
+        }
+        true
     }
 
     fn assign_block_ids(&self, source: &str, ranges: &[Range<usize>]) -> Vec<Option<BlockId>> {
@@ -2072,6 +2138,69 @@ mod tests {
                 (parsed.range.clone(), parsed.line)
             );
         }
+    }
+
+    #[test]
+    fn isolated_unicode_paragraph_edits_keep_the_full_index_and_shared_definitions() {
+        for newline in ["\n", "\r\n"] {
+            let document = |word: &str| {
+                format!("## 甲\n\n{word} [链接][id]\n\n乙\n\n[id]: /notes\n").replace('\n', newline)
+            };
+            let mut index = BlockIndex::new(&document("正文"));
+            let definitions = index.references();
+            for word in ["中文🙂", "café", "e\u{301}**x**", "短", "正文"] {
+                let updated = document(word);
+                assert!(index.update_isolated_paragraph(&updated));
+                let parsed = BlockIndex::new(&updated);
+                assert_eq!(index.source, updated);
+                assert_eq!(index.blocks, parsed.blocks);
+                assert_eq!(index.next_id, parsed.next_id);
+                assert_eq!(index.references, parsed.references);
+                assert!(std::sync::Arc::ptr_eq(&definitions, &index.references));
+            }
+        }
+    }
+
+    #[test]
+    fn structural_and_ambiguous_edits_defer_to_the_parser_without_changing_the_index() {
+        let original = "前言\n\nword\n\nending\n\n[R]: /one";
+        let index = BlockIndex::new(original);
+        for updated in [
+            "word  ",
+            "word\\",
+            "word\nmore",
+            "",
+            "# heading",
+            "abc\n---",
+            "[id]: /x",
+            "ending",
+            "word\n\nx",
+            "> quote",
+            "1. list",
+            "   indent",
+        ] {
+            let mut fast = index.clone();
+            let source = original.replace("word", updated);
+            assert!(!fast.update_isolated_paragraph(&source), "{updated:?}");
+            assert_eq!(fast.source, original);
+            assert_eq!(fast.blocks, index.blocks);
+            fast.update(&source);
+            let parsed = BlockIndex::new(&source);
+            let layout = |index: &BlockIndex| {
+                index
+                    .blocks
+                    .iter()
+                    .map(|b| (b.range.clone(), b.line))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(layout(&fast), layout(&parsed), "{updated:?}");
+            assert_eq!(fast.references, parsed.references);
+        }
+        let mut index = BlockIndex::new(original);
+        let edited = original.replace("word", "wordx").replace("/one", "/two");
+        assert!(!index.update_isolated_paragraph(&edited));
+        index.update(&edited);
+        assert_eq!(index.references, reference_definitions(&edited));
     }
 
     #[test]
