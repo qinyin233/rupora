@@ -1852,7 +1852,10 @@ impl RuporaApp {
 
     fn save_recovery_snapshot(&mut self) {
         self.last_recovery_write = Instant::now();
-        match self.recovery_store.save(self.session.documents()) {
+        match self
+            .recovery_store
+            .save_if_changed(self.session.documents())
+        {
             Ok(()) => self.recovery_error_reported = false,
             Err(error) if !self.recovery_error_reported => {
                 self.status = error;
@@ -2855,7 +2858,7 @@ impl eframe::App for RuporaApp {
             .and_then(|document| document.path.clone());
         eframe::set_value(storage, APP_STATE_KEY, &self.state);
         eframe::set_value(storage, UI_EXPERIENCE_KEY, &CURRENT_UI_EXPERIENCE);
-        let _ = self.recovery_store.save(self.session.documents());
+        self.save_recovery_snapshot();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

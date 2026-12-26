@@ -3341,6 +3341,51 @@ fn tab_reveals_an_overflowed_close_button_before_enter_closes_its_document() {
 }
 
 #[test]
+fn recovery_timer_skips_unchanged_drafts_and_repairs_a_missing_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    let path = directory.path().join("recovery.json");
+    let timer = |app: &mut RuporaApp| {
+        app.last_recovery_write = Instant::now() - Duration::from_secs(6);
+        app.save_recovery_snapshot_if_due();
+    };
+    app.session[0].edit(EditKind::Other, None, |text| {
+        *text = "草稿🙂abcdef".repeat(4096);
+        None
+    });
+    timer(&mut app);
+    let old = fs::read(&path).unwrap();
+    for _ in 0..5 {
+        timer(&mut app);
+    }
+    assert!(
+        old == fs::read(&path).unwrap(),
+        "rewrote an unchanged draft"
+    );
+
+    fs::remove_file(&path).unwrap();
+    timer(&mut app);
+    assert_eq!(
+        app.recovery_store.load().unwrap()[0].content,
+        app.session[0].content
+    );
+    app.session[0].edit(EditKind::Other, None, |text| {
+        text.replace_range(..3, "文");
+        None
+    });
+    timer(&mut app);
+    assert_eq!(
+        app.recovery_store.load().unwrap()[0].content,
+        app.session[0].content
+    );
+    app.session[0].undo().unwrap();
+    app.session[0].undo().unwrap();
+    timer(&mut app);
+    assert!(!path.exists());
+}
+
+#[test]
 fn successful_save_retires_the_old_checkpoint_before_the_next_timer() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("文稿.md");

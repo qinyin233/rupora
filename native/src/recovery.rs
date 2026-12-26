@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::document::Document;
+use crate::document::{Document, SnapshotToken};
 
 const RECOVERY_VERSION: u32 = 4;
 const MAX_RECOVERY_BYTES: u64 = 64 * 1024 * 1024;
@@ -194,6 +194,21 @@ pub struct RecoveryStore {
 struct WrittenSnapshot {
     checksum: String,
     document_ids: Vec<u64>,
+    complete: Option<CompleteCheckpoint>,
+}
+
+#[derive(Clone)]
+struct CompleteCheckpoint {
+    versions: Vec<SnapshotToken>,
+    file: (u64, SystemTime),
+}
+
+fn checkpoint_metadata(path: &Path) -> Option<(u64, SystemTime)> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some((metadata.len(), metadata.modified().ok()?))
 }
 
 impl RecoveryStore {
@@ -254,15 +269,44 @@ impl RecoveryStore {
         }
     }
 
+    /// Only the app's revision-tracked documents can take this fast path.
+    /// An explicit save still writes unconditionally. A failed or partial
+    /// checkpoint cannot acknowledge edits it did not store.
+    pub(crate) fn save_if_changed(&self, documents: &[Document]) -> Result<(), String> {
+        if !self.preserve_blocked.get()
+            && let Some(path) = self.path.as_deref()
+            && let Some(checkpoint) = self
+                .written_snapshot
+                .borrow()
+                .as_ref()
+                .and_then(|written| written.complete.as_ref())
+            && documents
+                .iter()
+                .filter(|doc| doc.dirty)
+                .map(Document::snapshot_token)
+                .eq(checkpoint.versions.iter().copied())
+            && checkpoint_metadata(path) == Some(checkpoint.file)
+        {
+            return Ok(());
+        }
+        self.save(documents)
+    }
+
     pub fn save(&self, documents: &[Document]) -> Result<(), String> {
         if self.preserve_blocked.get() {
             return Err("恢复快照来自不受支持的版本或暂时不可读，已禁止覆盖".to_owned());
         }
+        let dirty_documents = documents.iter().filter(|document| document.dirty).count();
+        if dirty_documents == 0 {
+            return self.clear();
+        }
+        let Some(path) = self.path.as_deref() else {
+            return Err("无法定位恢复目录，请手动保存未保存的文稿".to_owned());
+        };
         let mut entries = Vec::new();
         let mut document_ids = Vec::new();
         let mut estimated_bytes = 1_024usize;
         let mut omitted_ids = HashSet::new();
-        let dirty_documents = documents.iter().filter(|document| document.dirty).count();
         for document in documents.iter().filter(|document| document.dirty) {
             if entries.len() >= MAX_RECOVERY_DOCUMENTS {
                 omitted_ids.insert(document.id());
@@ -315,9 +359,6 @@ impl RecoveryStore {
             });
         }
 
-        if dirty_documents == 0 {
-            return self.clear();
-        }
         let mut updated_documents = entries.len();
         let mut retained_documents = 0;
         if !omitted_ids.is_empty()
@@ -356,9 +397,6 @@ impl RecoveryStore {
                     .to_owned(),
             );
         }
-        let Some(path) = self.path.as_deref() else {
-            return Ok(());
-        };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("无法创建恢复目录 {}：{error}", parent.display()))?;
@@ -382,9 +420,20 @@ impl RecoveryStore {
             return Err("恢复快照编码后超过资源预算；已保留之前的快照".to_owned());
         }
         write_atomically(path, &json)?;
+        let complete = checkpoint_metadata(path)
+            .filter(|(len, _)| omitted_ids.is_empty() && *len == json.len() as u64)
+            .map(|file| CompleteCheckpoint {
+                versions: documents
+                    .iter()
+                    .filter(|doc| doc.dirty)
+                    .map(Document::snapshot_token)
+                    .collect(),
+                file,
+            });
         *self.written_snapshot.borrow_mut() = Some(WrittenSnapshot {
             checksum,
             document_ids,
+            complete,
         });
         if !omitted_ids.is_empty() {
             let unprotected_documents = dirty_documents - updated_documents - retained_documents;
@@ -801,6 +850,40 @@ mod tests {
                 document
             })
             .collect()
+    }
+
+    #[test]
+    fn failed_and_partial_checkpoints_do_not_acknowledge_unsaved_versions() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("data");
+        fs::write(&parent, "blocks directory creation").unwrap();
+        let store = RecoveryStore::at(parent.join("recovery.json"));
+        let mut documents = audit_dirty_documents(MAX_RECOVERY_DOCUMENTS + 1);
+        assert!(store.save_if_changed(&documents[..1]).is_err());
+        fs::remove_file(&parent).unwrap();
+        store.save_if_changed(&documents[..1]).unwrap();
+        assert_eq!(store.load().unwrap()[0].content, "draft 0");
+        for _ in 0..2 {
+            let error = store.save_if_changed(&documents).unwrap_err();
+            assert!(error.contains("预算不足"));
+            assert_eq!(store.load().unwrap().len(), MAX_RECOVERY_DOCUMENTS);
+        }
+        documents.remove(0);
+        store.save_if_changed(&documents).unwrap();
+        assert_eq!(store.load().unwrap().last().unwrap().content, "draft 100");
+    }
+
+    #[test]
+    fn unavailable_recovery_directory_warns_only_when_drafts_need_storage() {
+        let mut store = RecoveryStore::at("unused".into());
+        store.path = None;
+        store.save_if_changed(&[]).unwrap();
+        assert!(
+            store
+                .save_if_changed(&audit_dirty_documents(1))
+                .unwrap_err()
+                .contains("恢复目录")
+        );
     }
 
     #[test]
