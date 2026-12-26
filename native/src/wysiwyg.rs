@@ -2769,28 +2769,44 @@ fn skip_one_line_break(source: &str, at: usize) -> Option<usize> {
     }
 }
 
-fn has_unclosed_fenced_code(source: &str) -> bool {
-    let mut open = None::<(char, usize)>;
-    for line in source.lines() {
+/// A closing fence must use the same marker, be at least as long, and
+/// carry no info string. Both source colors and writing-mode completion
+/// follow this state, including for a fence outside the visible lines.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CodeFence(Option<(char, usize)>);
+
+impl CodeFence {
+    pub(crate) fn advance(&mut self, line: &str) {
         let Some((_, character, length, info)) = parse_fence_line(line) else {
-            continue;
+            return;
         };
         if length < 3 {
-            continue;
+            return;
         }
-        match open {
-            None => open = Some((character, length)),
+        match self.0 {
+            None => self.0 = Some((character, length)),
             Some((opening_character, opening_length))
                 if character == opening_character
                     && length >= opening_length
                     && info.is_empty() =>
             {
-                open = None;
+                self.0 = None
             }
             Some(_) => {}
         }
     }
-    open.is_some()
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+fn has_unclosed_fenced_code(source: &str) -> bool {
+    let mut fence = CodeFence::default();
+    for line in source.lines() {
+        fence.advance(line);
+    }
+    fence.is_open()
 }
 
 struct ProjectionBuilder {

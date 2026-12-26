@@ -3,12 +3,25 @@
 use super::*;
 use egui::{Color32, Galley, text::LayoutJob};
 
-const MIN_BYTES: usize = 128 * 1024;
+// Rich runs can dominate full-buffer layout well before plain text does.
+const MIN_BYTES: usize = 16 * 1024;
+const CONTEXT_BYTES: usize = 8 * 1024;
+const CONTEXT_LINES: usize = 64;
 const SPACER_CHARS: usize = 128;
 
 #[derive(Default)]
 pub(in crate::editor) struct SourceLayout {
     state: Option<State>,
+    regular: Option<Regular>,
+    references: Arc<markdown::ReferenceDefinitions>,
+}
+
+// The native text widget asks for layout every frame, including for caret
+// blinks. Reuse the parsed sections until text or styling actually changes.
+struct Regular {
+    job: Arc<LayoutJob>,
+    dark: bool,
+    plain: Color32,
 }
 
 struct State {
@@ -24,11 +37,75 @@ struct Line {
     position: usize,
     chars: usize,
     height: f32,
+    fence_candidate: bool,
+    code: bool,
+}
+
+/// Neighboring nonblank lines share a parse. This includes table headers,
+/// setext headings and emphasis that spans more than one line. Limit the
+/// context on either side so one huge block cannot defeat paging.
+#[derive(Default)]
+struct HighlightWindow {
+    range: std::ops::Range<usize>,
+    colors: Vec<Color32>,
+}
+
+impl HighlightWindow {
+    fn apply(
+        &mut self,
+        state: &State,
+        i: usize,
+        job: &mut LayoutJob,
+        palette: AppPalette,
+        references: &markdown::ReferenceDefinitions,
+    ) {
+        let line = state.lines[i];
+        if line.code {
+            job.sections[0].format.color = palette.code_string;
+            return;
+        }
+        if job.text.is_empty() || job.text.len() > syntax::MAX_BYTES {
+            return;
+        }
+        if !self.range.contains(&line.byte) {
+            let mut start = line.byte;
+            let mut end = start + job.text.len();
+            let limit = end + CONTEXT_BYTES;
+            for prev in state.lines[..i].iter().rev().take(CONTEXT_LINES) {
+                if prev.code || prev.chars == 0 || line.byte - prev.byte > CONTEXT_BYTES {
+                    break;
+                }
+                start = prev.byte;
+            }
+            for next in i + 1..(i + 1 + CONTEXT_LINES).min(state.lines.len()) {
+                let candidate = state.lines[next];
+                if candidate.code || candidate.chars == 0 {
+                    break;
+                }
+                let tail = candidate.byte + state.text(next).len();
+                if tail > limit {
+                    break;
+                }
+                end = tail;
+            }
+            self.range = start..end;
+            self.colors = syntax::colors(
+                &state.job.text[self.range.clone()],
+                palette,
+                job.sections[0].format.color,
+                references,
+            );
+        }
+        if !self.colors.is_empty() {
+            let offset = line.byte - self.range.start;
+            syntax::apply(job, &self.colors[offset..offset + job.text.len()]);
+        }
+    }
 }
 
 struct Rendered {
     full: Arc<Galley>,
-    live: Vec<(usize, Arc<Galley>)>,
+    live: Vec<Arc<Galley>>,
     top: f32,
     bottom: f32,
     selection: [usize; 2],
@@ -103,6 +180,11 @@ impl State {
                 position,
                 chars,
                 height,
+                fence_candidate: matches!(
+                    line.trim_start_matches(' ').as_bytes().first(),
+                    Some(b'`' | b'~')
+                ),
+                code: false,
             });
             byte += line.len() + 1;
             position += chars + 1;
@@ -113,6 +195,20 @@ impl State {
                 position: position + (line.position - first.position),
                 ..*line
             }));
+        }
+        // An edit can change the interpretation of the entire tail.
+        // Revisit only possible fence markers, including reused lines.
+        let mut fence = crate::wysiwyg::CodeFence::default();
+        for i in 0..lines.len() {
+            let mut code = fence.is_open();
+            if lines[i].fence_candidate {
+                let end = lines
+                    .get(i + 1)
+                    .map_or(job.text.len(), |line| line.byte - 1);
+                fence.advance(&job.text[lines[i].byte..end]);
+                code |= fence.is_open();
+            }
+            lines[i].code = code;
         }
         Self {
             job: Arc::new(job),
@@ -146,6 +242,15 @@ impl State {
 }
 
 impl SourceLayout {
+    pub(super) fn set_references(&mut self, references: Arc<markdown::ReferenceDefinitions>) {
+        if !Arc::ptr_eq(&self.references, &references) {
+            self.references = references;
+            if let Some(state) = &mut self.state {
+                state.rendered = None;
+            }
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -200,8 +305,7 @@ impl SourceLayout {
                 self.layout(ui, text.as_str(), width, top, height, selection)
             } else {
                 self.state = None;
-                let (font, color) = source_style(ui);
-                ui.fonts_mut(|fonts| fonts.layout_job(job(text.as_str(), &font, color, width)))
+                self.regular_layout(ui, text.as_str(), width)
             }
         };
         let editor = TextEdit::multiline(buffer)
@@ -244,6 +348,32 @@ impl SourceLayout {
         self.state.is_some()
     }
 
+    fn regular_layout(&mut self, ui: &Ui, text: &str, width: f32) -> Arc<Galley> {
+        let (font, color) = source_style(ui);
+        let dark = ui.visuals().dark_mode;
+        let job = if let Some(regular) = &self.regular
+            && regular.dark == dark
+            && regular.plain == color
+            && regular.job.sections[0].format.font_id == font
+            && regular.job.text == text
+        {
+            let mut job = (*regular.job).clone();
+            job.wrap.max_width = width;
+            job
+        } else {
+            let mut job = job(text, &font, color, width);
+            syntax::paint(&mut job, app_palette(dark));
+            job
+        };
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        self.regular = Some(Regular {
+            job: galley.job.clone(),
+            dark,
+            plain: color,
+        });
+        galley
+    }
+
     fn layout(
         &mut self,
         ui: &Ui,
@@ -253,7 +383,9 @@ impl SourceLayout {
         height: f32,
         selection: Option<CCursorRange>,
     ) -> Arc<Galley> {
+        self.regular = None;
         let (font, color) = source_style(ui);
+        let palette = app_palette(ui.visuals().dark_mode);
         let scale = ui.ctx().pixels_per_point();
         let width = width.round().max(1.);
         let top = top.max(0.);
@@ -294,7 +426,6 @@ impl SourceLayout {
         });
         let bottom = top + height;
         ui.fonts_mut(|fonts| {
-            let mut real = |line: &str| fonts.layout_job(job(line, &font, color, width));
             if let Some(last) = &state.rendered
                 && last.selection == selection
                 && last.top <= top
@@ -302,17 +433,18 @@ impl SourceLayout {
                 && last
                     .live
                     .iter()
-                    .all(|(i, galley)| Arc::ptr_eq(&real(state.text(*i)), galley))
+                    .all(|galley| Arc::ptr_eq(&fonts.layout_job((*galley.job).clone()), galley))
             {
                 return last.full.clone();
             }
-            let space = real(" ");
+            let space = fonts.layout_job(job(" ", &font, color, width));
             if space.rows.len() != 1 || space.rows[0].glyphs.len() != 1 {
-                return real(text);
+                return fonts.layout_job(job(text, &font, color, width));
             }
             let chunk = spacer(&space, SPACER_CHARS, 0.);
             let mut spacers = HashMap::new();
             let mut live = Vec::new();
+            let mut highlight = HighlightWindow::default();
             let mut parts = Vec::with_capacity(state.lines.len());
             let mut y = 0f32;
             let count = state.lines.len();
@@ -328,9 +460,11 @@ impl SourceLayout {
                     || (y + h >= low && y <= high)
                     || near.iter().any(|range| range.contains(&i));
                 let galley = if render {
-                    let actual = real(state.text(i));
+                    let mut styled = job(state.text(i), &font, color, width);
+                    highlight.apply(state, i, &mut styled, palette, &self.references);
+                    let actual = fonts.layout_job(styled);
                     state.lines[i].height = actual.size().y;
-                    live.push((i, actual.clone()));
+                    live.push(actual.clone());
                     actual
                 } else {
                     spacers
@@ -387,18 +521,106 @@ fn spacer(blank: &Galley, chars: usize, height: f32) -> Galley {
 mod tests {
     use super::*;
 
+    fn build(text: &str, old: Option<&State>) -> State {
+        State::new(
+            job(text, &FontId::monospace(14.), Color32::WHITE, 145.),
+            1.,
+            8.,
+            14.,
+            18.,
+            old,
+        )
+    }
+    #[test]
+    fn source_cached_rows_refresh_on_theme_and_reference_changes() {
+        let mut layout = SourceLayout::default();
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let text = "[阅读][link]\n\n".repeat(1500);
+        let mut regular = SourceLayout::default();
+        let linked = markdown::reference_definitions("[link]: /file");
+        let missing = markdown::reference_definitions("");
+        for (dark, defined) in [(false, false), (false, true), (true, true), (true, false)] {
+            apply_theme(&ctx, dark);
+            layout.set_references(if defined {
+                linked.clone()
+            } else {
+                missing.clone()
+            });
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let palette = app_palette(dark);
+                let expected = if defined {
+                    palette.code_string
+                } else {
+                    palette.text
+                };
+                for _ in 0..2 {
+                    let _ = layout.layout(ui, &text, 400., 0., 540., None);
+                    let live = &layout
+                        .state
+                        .as_ref()
+                        .unwrap()
+                        .rendered
+                        .as_ref()
+                        .unwrap()
+                        .live;
+                    assert_eq!(live[0].job.sections[0].format.color, expected);
+                    let small = regular.regular_layout(ui, "## 标题", 400.);
+                    assert_eq!(small.job.sections[0].format.color, palette.accent);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn source_page_colors_use_neighboring_lines_and_document_references() {
+        let text = "| 日期 | 数量 |\n| --- | --- |\n| 一月 | 3 |\n\n**跨行\n强调** 和 [说明][ref]。\n\n~~~md\n# heading\n~~~\n\n[ref]: /notes";
+        let state = build(text, None);
+        let refs = markdown::reference_definitions(text);
+        let palette = app_palette(false);
+        let mut full = job(text, &FontId::monospace(14.), palette.text, 350.);
+        syntax::paint(&mut full, palette);
+        let mut window = HighlightWindow::default();
+        for i in [1, 2, 0, 5, 4, 8, 7, 9] {
+            let mut line = job(state.text(i), &FontId::monospace(14.), palette.text, 350.);
+            window.apply(&state, i, &mut line, palette, &refs);
+            let ink = |job: &LayoutJob, byte: usize| {
+                job.sections
+                    .iter()
+                    .find(|s| s.byte_range.contains(&egui::text::ByteIndex(byte)))
+                    .unwrap()
+                    .format
+                    .color
+            };
+            for (p, _) in line.text.char_indices() {
+                assert_eq!(
+                    ink(&line, p),
+                    ink(&full, state.lines[i].byte + p),
+                    "line {i} byte {p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn source_fences_reclassify_reused_lines_up_to_the_actual_closer() {
+        let rest = "\n# title\n    ~~~~\n~~~\n~~~~ nope\n~~~~\n# end";
+        let old = build(&format!("~~~~md{rest}"), None);
+        let lines = |s: &State| s.lines.iter().map(|l| l.code).collect::<Vec<_>>();
+        assert_eq!(lines(&old), [true, true, true, true, true, true, false]);
+        let edited = build(&format!("text{rest}"), Some(&old));
+        assert_eq!(
+            lines(&edited),
+            [false, false, false, true, true, true, false]
+        );
+        let closed = build(&format!("~~~md{rest}"), Some(&edited));
+        assert_eq!(lines(&closed), [true, true, true, true, true, true, false]);
+        let unclosed = build(&format!("```md{rest}"), Some(&closed));
+        assert_eq!(lines(&unclosed), [true; 7]);
+    }
+
     #[test]
     fn line_coordinates_match_a_fresh_index_for_unicode_edits() {
-        fn build(text: &str, old: Option<&State>) -> State {
-            State::new(
-                job(text, &FontId::monospace(14.), Color32::WHITE, 145.),
-                1.,
-                8.,
-                14.,
-                18.,
-                old,
-            )
-        }
         let source = "一\n\nb🙂\n𠮷a\u{301}\nA very long line of Chinese 字 and Latin.\n";
         let old = build(source, None);
         for (a, _) in source
@@ -421,6 +643,7 @@ mod tests {
                     }
                     let layout = SourceLayout {
                         state: Some(incremental),
+                        ..Default::default()
                     };
                     for at in [after[..a].chars().count(), after.chars().count()] {
                         assert_eq!(

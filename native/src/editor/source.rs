@@ -4,6 +4,7 @@ use crate::document::SnapshotToken;
 
 mod guides;
 pub(super) mod paged;
+mod syntax;
 
 /// A character and its on-screen position survive wrapping changes. Avoid
 /// retaining an old galley or walking its rows on unchanged frames.
@@ -208,6 +209,7 @@ impl EditorSurface {
                         let anchor = self.source_position.as_ref().filter(|old|
                             composition.is_none() && requested_cursor.is_none()
                                 && scroll_offset.is_none() && old.token==document.snapshot_token());
+                        self.source_layout.set_references(document.cached_references());
                         let mut editor_buffer = TrackingTextBuffer::new(
                             if let Some(session) = composition.as_mut() {
                                 &mut session.visual_content

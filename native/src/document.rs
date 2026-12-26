@@ -392,6 +392,14 @@ impl Document {
         }
     }
 
+    /// Source highlighting may use the last parsed reference definitions
+    /// until the idle refresh. It must never force a parse on each keystroke.
+    pub(crate) fn cached_references(
+        &self,
+    ) -> std::sync::Arc<crate::markdown::ReferenceDefinitions> {
+        self.block_index.references()
+    }
+
     /// Returns current blocks without interrupting the idle delay for statistics.
     pub fn blocks(&mut self) -> &[MarkdownBlock] {
         self.refresh_block_index();
