@@ -9,7 +9,7 @@ use super::ensure_pdf_html_size;
 // content height even when it draws multiple lines over the next paragraph.
 const STYLES: &str = r#"
 p,div,span,li,ol,ul,table,tr,td,blockquote,em,i,a,s,del,ins,u,sub,sup,small,mark,abbr,dd,dt,pre,figcaption {
-  font-family: "RUPORA CJK", sans-serif;
+  font-family: "RUPORA CJK", "Segoe UI Emoji", sans-serif;
 }
 h1,h2,h3,h4,h5,h6,b,strong,th { font-family: sans-serif; font-weight: bold; }
 code,kbd,samp { font-family: monospace; }
@@ -164,6 +164,31 @@ mod tests {
     use super::*;
     use crate::{export, markdown};
     use printpdf::{Op, PdfDocument, PdfParseOptions};
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_pdf_uses_distinct_glyphs_for_emoji_and_symbols() {
+        if !std::path::Path::new(r"C:\Windows\Fonts\seguiemj.ttf").is_file() {
+            return;
+        }
+        let source = "Mixed 🦀 text 🙂 with 🎉 and 📊. Next ✅.";
+        let html = markdown::render_html_document(source, "Symbols", false);
+        let bytes = export::render_pdf(&html).unwrap();
+        let doc = PdfDocument::parse(
+            &bytes,
+            &PdfParseOptions {
+                fail_on_error: true,
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        // A single unsupported character may still round-trip as text via
+        // .notdef. With multiple symbols it maps them all to the same glyph.
+        let text = doc.extract_text().concat().join("");
+        for symbol in ['🦀', '🙂', '🎉', '📊', '✅'] {
+            assert!(text.contains(symbol), "missing {symbol} in {text:?}");
+        }
+    }
 
     #[test]
     fn pdf_preserves_body_text_checklists_and_figures_after_a_heading() {
