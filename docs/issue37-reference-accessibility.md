@@ -57,8 +57,15 @@ Preview 也没有补充注册。日志 `target/issue37-preview-accesskit-red.log
 - `cargo build --release --locked -j 1` 通过，退出码 0，5 分 17 秒；
   `target/issue37-release.log`。验证期间源码未修改，未使用增量编译，Cargo 并发为 1。
 
-精确源码 CI/fuzz 尚待完成。
-旧提交的绿色 CI 不代替这些验证；#37 在证据补齐前保持开放。
+修复提交 `a1973a490c3ab03a3423f4ac12530743aaaed0ff` 的
+[push CI 37068231266](https://github.com/qinyin233/rupora/actions/runs/37068231266)
+和 [手动 CI 37068300704](https://github.com/qinyin233/rupora/actions/runs/37068300704)
+均已完成且成功，三平台测试、严格 Clippy、release、安全及性能门禁通过。
+push fuzz 跳过；手动 fuzz job `111041470686` 的解码日志确认三个目标实际成功：
+`markdown_pipeline` 66,764 次、`table_parser` 966,631 次、
+`wysiwyg_projection` 65,316 次，分别 61 秒。
+[#37 最终验收评论](https://github.com/qinyin233/rupora/issues/37#issuecomment-5962165295)
+补齐精确源码验证后关闭该问题。这些有限运行不证明没有未知缺陷，也不代替后续源码验证。
 
 ## 原生验收
 
