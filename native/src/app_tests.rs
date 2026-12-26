@@ -1,4 +1,120 @@
 //! Shell integration regressions: menus, file lifecycle and editor wiring.
+#[derive(Default)]
+struct TestAppStorage(std::collections::HashMap<String, String>);
+
+impl Storage for TestAppStorage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn persisted_ui_roundtrip_preserves_all_current_view_modes() {
+    for mode in [
+        ViewMode::Edit,
+        ViewMode::Hybrid,
+        ViewMode::Split,
+        ViewMode::Preview,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = RuporaApp::from_state(
+            PersistedState {
+                dark: true,
+                show_sidebar: false,
+                show_outline: true,
+                ..Default::default()
+            },
+            RecoveryStore::at(directory.path().join("recovery.json")),
+            None,
+            ExtensionRegistry::disabled(directory.path().join("extensions.json")),
+            None,
+        );
+        let path = directory.path().join("中文🙂.md");
+        let source = "前🙂尾\n";
+        fs::write(&path, source).unwrap();
+        app.open_paths([path.clone()]);
+        app.execute(AppCommand::SetView(mode));
+        let mut storage = TestAppStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let restored = restore_persisted_state(Some(&storage));
+        assert_eq!(restored.view_mode, mode, "saved mode {mode:?}");
+        assert_eq!(restored.session_files, std::slice::from_ref(&path));
+        assert_eq!(restored.active_session_file.as_ref(), Some(&path));
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(&app.state).unwrap(),
+        );
+        assert_eq!(app.session[0].content, source);
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
+    }
+}
+
+#[test]
+fn persisted_ui_migration_runs_once_for_older_versions() {
+    for version in 0..CURRENT_UI_EXPERIENCE {
+        let mut storage = TestAppStorage::default();
+        let old = PersistedState {
+            dark: true,
+            show_sidebar: false,
+            show_outline: true,
+            view_mode: ViewMode::Preview,
+            ..Default::default()
+        };
+        eframe::set_value(&mut storage, APP_STATE_KEY, &old);
+        eframe::set_value(&mut storage, UI_EXPERIENCE_KEY, &version);
+        let migrated = restore_persisted_state(Some(&storage));
+        assert_eq!(migrated.view_mode, ViewMode::Hybrid);
+        assert!(!migrated.show_outline);
+        assert!(migrated.dark);
+        assert!(!migrated.show_sidebar);
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = RuporaApp::from_state(
+            migrated,
+            RecoveryStore::at(directory.path().join("recovery.json")),
+            None,
+            ExtensionRegistry::disabled(directory.path().join("extensions.json")),
+            None,
+        );
+        app.new_document();
+        app.execute(AppCommand::SetView(ViewMode::Split));
+        eframe::App::save(&mut app, &mut storage);
+        assert_eq!(
+            restore_persisted_state(Some(&storage)).view_mode,
+            ViewMode::Split
+        );
+    }
+}
+
+#[test]
+fn persisted_ui_restoration_handles_missing_or_invalid_storage() {
+    let empty = TestAppStorage::default();
+    let mut invalid = TestAppStorage::default();
+    invalid.set_string(APP_STATE_KEY, "invalid stored state".to_owned());
+    eframe::set_value(&mut invalid, UI_EXPERIENCE_KEY, &CURRENT_UI_EXPERIENCE);
+    for storage in [
+        None,
+        Some(&empty as &dyn Storage),
+        Some(&invalid as &dyn Storage),
+    ] {
+        let restored = restore_persisted_state(storage);
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(PersistedState::default()).unwrap(),
+        );
+    }
+}
+
 fn code_and_following_paragraph_rects(
     app: &mut RuporaApp,
     context: &Context,

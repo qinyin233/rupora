@@ -46,6 +46,21 @@ use std::{
 const APP_STATE_KEY: &str = "rupora-native-state";
 const UI_EXPERIENCE_KEY: &str = "rupora-native-ui-experience";
 const CURRENT_UI_EXPERIENCE: u32 = 3;
+
+fn restore_persisted_state(storage: Option<&dyn Storage>) -> PersistedState {
+    let mut state: PersistedState = storage
+        .and_then(|storage| eframe::get_value(storage, APP_STATE_KEY))
+        .unwrap_or_default();
+    let ui_experience = storage
+        .and_then(|storage| eframe::get_value::<u32>(storage, UI_EXPERIENCE_KEY))
+        .unwrap_or_default();
+    if ui_experience < CURRENT_UI_EXPERIENCE {
+        state.view_mode = ViewMode::Hybrid;
+        state.show_outline = false;
+    }
+    state
+}
+
 struct TableEditorState {
     snapshot: DocumentSnapshot,
     table: MarkdownTable,
@@ -216,21 +231,7 @@ impl RuporaApp {
     ) -> Self {
         install_fonts(&creation_context.egui_ctx);
         egui_extras::install_image_loaders(&creation_context.egui_ctx);
-        let mut state: PersistedState = creation_context
-            .storage
-            .and_then(|storage| eframe::get_value(storage, APP_STATE_KEY))
-            .unwrap_or_default();
-        let ui_experience = creation_context
-            .storage
-            .and_then(|storage| eframe::get_value::<u32>(storage, UI_EXPERIENCE_KEY))
-            .unwrap_or_default();
-        if ui_experience < CURRENT_UI_EXPERIENCE {
-            state.view_mode = ViewMode::Hybrid;
-            state.show_outline = false;
-        }
-        if matches!(state.view_mode, ViewMode::Split | ViewMode::Preview) {
-            state.view_mode = ViewMode::Hybrid;
-        }
+        let state = restore_persisted_state(creation_context.storage);
         apply_theme(&creation_context.egui_ctx, state.dark);
         let recovery_store = RecoveryStore::for_app("RUPORA");
         let recovered_entries = recovery_store.load();
