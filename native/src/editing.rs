@@ -517,7 +517,7 @@ fn toggle_markdown_emphasis(
     selection: Range<usize>,
     marker: &str,
 ) -> Range<usize> {
-    if selection.is_empty() {
+    if selection.is_empty() && marker != "~~" {
         return toggle_wrap(text, selection, marker, marker);
     }
     if let Some(next) = toggle_paragraph_emphasis(text, selection.clone(), marker) {
@@ -591,30 +591,111 @@ fn content_without_emphasis<'a>(
     )
 }
 
+/// Check the entire inline event sequence except for the requested pair.
+/// Tildes in code fences and escaped or adjacent runs are not wrappers.
+fn toggle_single_line_strikethrough(
+    text: &mut String,
+    selection: Range<usize>,
+    mut body: Range<usize>,
+) -> Range<usize> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd, TextMergeStream};
+
+    let surrounded = text[..body.start].ends_with("~~") && text[body.end..].starts_with("~~");
+    let selected = &text[body.clone()];
+    // Selecting a complete wrapper should remove it just like selecting its body.
+    if !surrounded && selected.len() > 4 && selected.starts_with("~~") && selected.ends_with("~~") {
+        body = body.start + 2..body.end - 2;
+    }
+    let mut candidate = text.clone();
+    let next = toggle_wrap(
+        &mut candidate,
+        byte_range_to_char_range(text, body.clone()),
+        "~~",
+        "~~",
+    );
+    let (plain, formatted, syntax) = if candidate.len() < text.len() {
+        (&candidate, &*text, body.start - 2..body.end + 2)
+    } else {
+        (&*text, &candidate, body.start..body.end + 4)
+    };
+    let events = |source| {
+        crate::inline_format::events(
+            source,
+            Parser::new_ext(source, crate::markdown::parser_options()).into_offset_iter(),
+        )
+    };
+    if body.is_empty()
+        && (plain[..syntax.start].ends_with('~')
+            || plain[syntax.start..].starts_with('~')
+            || has_odd_trailing_backslashes(&plain[..syntax.start]))
+    {
+        return selection;
+    }
+    let mut found = false;
+    let mut in_code = false;
+    let stripped = events(formatted).filter_map(|(event, range)| match event {
+        Event::Start(Tag::CodeBlock(_)) => {
+            in_code = range.contains(&syntax.start);
+            Some(event)
+        }
+        // An empty pair is literal text until the user types. Remove only
+        // those four bytes from the matching source-backed text event, then
+        // check the surrounding Markdown just as for a nonempty selection.
+        Event::Text(value)
+            if body.is_empty()
+                && !in_code
+                && range.start <= syntax.start
+                && syntax.end <= range.end
+                && value.as_ref() == &formatted[range.clone()] =>
+        {
+            found = true;
+            let mut content = value.into_string();
+            content.replace_range(syntax.start - range.start..syntax.end - range.start, "");
+            // At line end the parser omits spaces that became visible only
+            // because the user invoked the command after typing a space.
+            if syntax.end == formatted.len() || formatted[syntax.end..].starts_with(['\r', '\n']) {
+                content.truncate(content.trim_end_matches([' ', '\t']).len());
+            }
+            (!content.is_empty()).then(|| Event::Text(content.into()))
+        }
+        Event::Start(Tag::Strikethrough) if range == syntax => {
+            found = true;
+            None
+        }
+        Event::End(TagEnd::Strikethrough) if range == syntax => None,
+        _ => Some(event),
+    });
+    // Adding delimiters can split one text event into several pieces.
+    let unchanged = TextMergeStream::new(stripped)
+        .eq(TextMergeStream::new(events(plain).map(|(event, _)| event)));
+    if !found || !unchanged {
+        return selection;
+    }
+    *text = candidate;
+    next
+}
+
 fn toggle_paragraph_emphasis(
     text: &mut String,
     selection: Range<usize>,
     marker: &str,
 ) -> Option<Range<usize>> {
     let selected = char_to_byte(text, selection.start)..char_to_byte(text, selection.end);
-    let multiline = text[selected.clone()].contains(['\r', '\n']);
-    if !multiline {
+    let body = &text[selected.clone()];
+    if !body.contains(['\r', '\n']) {
         if marker != "~~" {
             return None;
         }
-        let body = &text[selected.clone()];
-        let trimmed = body.trim();
         let start = selected.start + body.len() - body.trim_start().len();
-        let end = start + trimmed.len();
-        // Adding two tildes beside a literal tilde may open fenced code even
-        // on one line. Validate that collision, but keep ordinary single-line
-        // toggles (including headings) and removal of existing markers intact.
-        if trimmed.is_empty()
-            || (!trimmed.starts_with('~') && !text[..start].ends_with('~'))
-            || (text[..start].ends_with(marker) && text[end..].starts_with(marker))
-        {
-            return None;
+        let end = start + body.trim().len();
+        if start == end && !selection.is_empty() {
+            return Some(selection);
         }
+        return Some(toggle_single_line_strikethrough(
+            text,
+            selection,
+            start..end,
+        ));
     }
     let Some((output, next)) = paragraph_emphasis_candidate(text, selected, marker) else {
         return Some(selection);
@@ -627,16 +708,11 @@ fn toggle_paragraph_emphasis(
     let reversible = if output[next_bytes.clone()].contains(['\r', '\n']) {
         paragraph_emphasis_candidate(&output, next_bytes, marker)
             .is_some_and(|(restored, _)| restored == *text)
-    } else if multiline {
-        // A trimmed selection now uses the single-line command. Its only
-        // route back here is the non-recursive tilde collision case.
+    } else {
+        // Trimming may leave only a single line. Check its actual command.
         let mut restored = output.clone();
         toggle_emphasis(&mut restored, next.clone(), marker);
         restored == *text
-    } else {
-        // A single-line tilde collision only adds markers. Its inverse
-        // removes the surrounding pair directly.
-        true
     };
     if !reversible {
         return Some(selection);
@@ -1792,6 +1868,93 @@ mod tests {
         let selection = apply_markdown_command(&mut text, selection, MarkdownCommand::Bold);
         assert_eq!(text, "你好 world");
         assert_eq!(selection, 0..2);
+    }
+
+    #[test]
+    fn single_line_strikethrough_preserves_fences_literal_runs_and_inline_objects() {
+        for (original, selection) in [
+            ("~~~~a~~~~", 2..7),
+            ("~~~~中🙂~~~~", 2..8),
+            ("x~~~~a~~~~", 3..8),
+            ("~~~a~~~", 3..4),
+            ("~~~~a~~~~\ncode\n~~~~", 2..7),
+            ("~~~~\ncode\n~~~~", 2..2),
+            ("~~~~\ncode\n~~~~", 12..12),
+            ("~~~~\n~~a~~\n~~~~", 7..8),
+            ("a~", 0..1),
+            ("a~", 0..2),
+            ("\\~~a~~", 3..4),
+            ("<strong>b</strong>", 0..9),
+            ("a <strong>b c</strong> d", 12..22),
+            ("![b](url)", 0..1),
+        ] {
+            let mut text = original.to_owned();
+            let next = apply_markdown_command(
+                &mut text,
+                selection.clone(),
+                MarkdownCommand::Strikethrough,
+            );
+            assert_eq!(
+                crate::markdown::render_html_fragment(&text),
+                crate::markdown::render_html_fragment(original),
+                "{original:?} -> {text:?}"
+            );
+            assert_eq!(text, original);
+            assert_eq!(next, selection);
+        }
+    }
+
+    #[test]
+    fn single_line_strikethrough_keeps_cursor_edits_out_of_syntax() {
+        for (original, cursor) in [
+            ("", 0),
+            ("正文", 0),
+            ("前文\n下一段", 3),
+            ("# 标题", 1),
+            (r"\~~~~y", 3),
+            (r"\*文字", 1),
+            ("![b](url)", 1),
+            ("[b](url)", 3),
+            ("[b](url)", 5),
+            ("<strong>b</strong>", 3),
+            ("`code`", 2),
+            ("```rust\ncode\n```", 1),
+            ("```rust\ncode\n```", 9),
+            ("x~y", 1),
+            ("x~y", 2),
+        ] {
+            let mut text = original.to_owned();
+            let next =
+                apply_markdown_command(&mut text, cursor..cursor, MarkdownCommand::Strikethrough);
+            assert_eq!(text, original, "{original:?} at {cursor}");
+            assert_eq!(next, cursor..cursor);
+        }
+    }
+
+    #[test]
+    fn single_line_strikethrough_handles_complete_wrappers_and_cursor_placeholders() {
+        for (original, selection, expected, next) in [
+            ("~~a~~", 0..5, "a", 0..1),
+            ("~~中🙂~~", 0..6, "中🙂", 0..2),
+            ("~~*a*~~", 0..7, "*a*", 0..3),
+            ("\\~~~a~~", 4..5, "\\~a", 2..3),
+            ("<strong>b</strong>", 0..18, "~~<strong>b</strong>~~", 2..20),
+            ("正文", 1..1, "正~~~~文", 3..3),
+            ("正文🙂", 3..3, "正文🙂~~~~", 5..5),
+            ("hello ", 6..6, "hello ~~~~", 8..8),
+            ("正文 \n后文", 3..3, "正文 ~~~~\n后文", 5..5),
+            ("[正文](url)", 2..2, "[正~~~~文](url)", 4..4),
+            ("<em>正文</em>", 5..5, "<em>正~~~~文</em>", 7..7),
+            ("a~~~~bcd", 7..7, "a~~~~bc~~~~d", 9..9),
+        ] {
+            let mut text = original.to_owned();
+            let actual =
+                apply_markdown_command(&mut text, selection, MarkdownCommand::Strikethrough);
+            assert_eq!(text, expected);
+            assert_eq!(actual, next);
+            apply_markdown_command(&mut text, actual, MarkdownCommand::Strikethrough);
+            assert_eq!(text, original);
+        }
     }
 
     #[test]
