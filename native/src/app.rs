@@ -46,6 +46,7 @@ use std::{
 mod find;
 mod library;
 mod location;
+mod opening;
 mod outline;
 mod palette;
 mod quick_open;
@@ -300,6 +301,7 @@ pub struct RuporaApp {
     find_focus_requested: Option<FindField>,
     workspace: Option<Workspace>,
     library: library::Library,
+    opening: opening::Opening,
     outline_state: outline::OutlineState,
     external_changes: ExternalChanges,
     command_palette_open: bool,
@@ -422,39 +424,7 @@ impl RuporaApp {
         if !startup_files.is_empty() {
             app.open_paths(startup_files);
         } else {
-            let recovered_active = app.session.active_id();
-            let session_files = app
-                .session
-                .restorable_files(app.state.session_files.iter().cloned());
-            if !session_files.is_empty() {
-                let documents_before = app.session.documents().len();
-                app.open_paths(session_files);
-                if let Some(active_path) = app.state.active_session_file.as_ref()
-                    && let Some(index) = app
-                        .session
-                        .documents()
-                        .iter()
-                        .position(|document| document.path.as_ref() == Some(active_path))
-                {
-                    app.activate_document(index);
-                } else if let Some(recovered_active) = recovered_active
-                    && let Some(index) = app.session.index_of(recovered_active)
-                {
-                    app.activate_document(index);
-                }
-                let reopened = app
-                    .session
-                    .documents()
-                    .len()
-                    .saturating_sub(documents_before);
-                app.status = if recovered_count > 0 {
-                    format!(
-                        "已恢复 {recovered_count} 个未保存文档，并重新打开 {reopened} 个会话文档"
-                    )
-                } else {
-                    format!("已恢复上次会话（{reopened} 个文档）")
-                };
-            }
+            app.restore_session(recovered_count);
         }
         if app.session.documents().is_empty() {
             app.new_document();
@@ -495,6 +465,7 @@ impl RuporaApp {
             find_focus_requested: None,
             workspace,
             library: library::Library::default(),
+            opening: opening::Opening::default(),
             outline_state: outline::OutlineState::default(),
             external_changes: ExternalChanges::new(Instant::now()),
             command_palette_open: false,
@@ -619,45 +590,17 @@ impl RuporaApp {
         }
     }
 
-    fn open_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        for path in paths {
-            if !is_markdown_path(&path) {
-                self.status = format!("已忽略非 Markdown 文件：{}", path.display());
-                continue;
-            }
-
-            if let Some(id) = self.session.document_id_for_path(&path) {
-                self.select_document(self.session.index_of(id).expect("session document exists"));
-                continue;
-            }
-
-            match Document::open(&path) {
-                Ok(document) => {
-                    self.status =
-                        format!("已打开：{} · {}", path.display(), document.encoding.label());
-                    // Match the path stored in the session, including relative opens.
-                    let recent = document.path.clone().unwrap_or(path);
-                    self.remove_initial_placeholder();
-                    self.store_active_view_state();
-                    self.session.insert(document);
-                    self.restore_active_view_state();
-                    self.remember_recent(recent);
-                }
-                Err(error) => self.show_error("打开失败", &error),
-            }
-        }
+    fn initial_placeholder(&self) -> bool {
+        self.session.documents().len() == 1
+            && self.session[0].path.is_none()
+            && !self.session[0].dirty
+            && self.session[0].content.is_empty()
     }
 
     fn remove_initial_placeholder(&mut self) {
-        if self.ordered_input_pass.is_some() {
-            return;
-        }
-        if self.session.documents().len() == 1 {
-            let document = &self.session[0];
-            if document.path.is_none() && !document.dirty && document.content.is_empty() {
-                self.editor_surface.forget(self.session[0].id());
-                self.session.remove(self.session[0].id());
-            }
+        if self.ordered_input_pass.is_none() && self.initial_placeholder() {
+            self.editor_surface.forget(self.session[0].id());
+            self.session.remove(self.session[0].id());
         }
     }
 
@@ -915,7 +858,8 @@ impl RuporaApp {
                     // Escape there would immediately deactivate its block.
                     let keep_native_escape = matches!(action, InputShortcut::Escape)
                         && !self.find_open
-                        && !self.command_palette_open;
+                        && !self.command_palette_open
+                        && (!self.opening.busy() || self.dialog_open());
                     actions.push(action);
                     keep_native_escape
                 } else {
@@ -1060,6 +1004,8 @@ impl RuporaApp {
                     self.close_command_palette();
                 } else if self.find_open {
                     self.close_find();
+                } else if self.opening.busy() && !self.dialog_open() {
+                    self.cancel_open();
                 }
             }
             InputShortcut::FindNext(forward) => self.find_match(forward),
@@ -1555,7 +1501,11 @@ impl RuporaApp {
             if let Some(root) = &dropped_root {
                 self.open_workspace(root.clone());
             }
-            self.open_paths(documents);
+            if resources.is_empty() {
+                self.open_paths(documents);
+            } else if !documents.is_empty() && !self.open_paths_now(documents) {
+                return;
+            }
             for path in resources {
                 self.insert_resource(path, dropped_root.as_deref());
             }
@@ -2067,8 +2017,12 @@ impl RuporaApp {
             self.status = format!("已阻止打开工作区之外的本地路径：{}", resolved.display());
         } else if is_markdown_path(&resolved) {
             let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
-            self.open_paths([resolved]);
-            if let Some(fragment) = fragment
+            if fragment.is_none() {
+                self.open_paths([resolved]);
+                return;
+            }
+            if self.open_paths_now([resolved])
+                && let Some(fragment) = fragment
                 && let Some(target_index) = self.session.documents().iter().position(|document| {
                     document.path.as_ref().is_some_and(|path| {
                         path.canonicalize().unwrap_or_else(|_| path.clone()) == canonical
@@ -2106,6 +2060,7 @@ impl eframe::App for RuporaApp {
         self.restore_ordered_input_budget(ctx);
         self.replayed_close = false;
         self.replaying_input = false;
+        let cancel_open = self.opening.take_cancel(raw);
         // eframe skips App::ui while minimized or occluded. A hidden pass
         // also drops egui's widget hit-test map. Paint once on return before
         // dispatching a queued click, or Enter on a previously focused row.
@@ -2144,7 +2099,13 @@ impl eframe::App for RuporaApp {
             if close_requested {
                 defer_close(ctx);
             }
-            if self.ordered_input_pass.is_some() || self.ordered_shell_pending {
+            if cancel_open {
+                self.cancel_open();
+            }
+            if self.ordered_input_pass.is_some()
+                || self.ordered_shell_pending
+                || self.opening.waiting_for_editor
+            {
                 raw.events.clear();
                 raw.dropped_files.clear();
                 raw.hovered_files.clear();
@@ -2289,7 +2250,7 @@ impl eframe::App for RuporaApp {
                 defer_close(ctx);
             }
         }
-        if visible && !self.ordered_raw_input.is_empty() {
+        if visible && !self.ordered_raw_input.is_empty() && !self.opening.waiting_for_editor {
             ctx.request_repaint();
         }
         let command_count = if self.ordered_input_pass.is_some()
@@ -2329,6 +2290,7 @@ impl eframe::App for RuporaApp {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
         }
+        self.poll_open(ctx);
         // A later open request must not change which document receives a
         // queued edit or save, even on the last packet of the batch.
         if !self.replaying_input && self.ordered_raw_input.is_empty() {
@@ -2383,6 +2345,7 @@ impl eframe::App for RuporaApp {
         self.status_bar(ui);
         self.outline(ui);
         self.editor(ui);
+        self.launch_open(ui.ctx());
         if completing_shell_barrier {
             self.ordered_shell_pending = false;
             self.restore_ordered_input_budget(ui.ctx());
@@ -2415,6 +2378,7 @@ impl eframe::App for RuporaApp {
             .session
             .active()
             .and_then(|document| document.path.clone());
+        self.opening.preserve_pending_session(&mut self.state);
         eframe::set_value(storage, APP_STATE_KEY, &self.state);
         eframe::set_value(storage, UI_EXPERIENCE_KEY, &CURRENT_UI_EXPERIENCE);
         self.save_recovery_snapshot();

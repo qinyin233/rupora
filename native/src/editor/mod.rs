@@ -212,6 +212,10 @@ impl EditorSurface {
         self.editor_cursor = None;
         self.cancel_focus_request();
     }
+    pub(crate) fn composing(&self) -> bool {
+        self.source_ime_session.is_some() || self.hybrid_ime_session.is_some()
+    }
+
     pub(crate) fn cursor(&self) -> Option<CCursorRange> {
         self.editor_cursor
     }

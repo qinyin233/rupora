@@ -942,7 +942,13 @@ impl RuporaApp {
                                     .unwrap_or_else(|| "草稿恢复记录已更新".to_owned());
                             }
                             ui.add_space(12.0);
-                        } else if let Some(doc) = self.session.active() {
+                        }
+                        if self.opening_status(ui, palette) {
+                            return;
+                        }
+                        if self.recovery_error.is_none()
+                            && let Some(doc) = self.session.active()
+                        {
                             let a = &doc.analysis;
                             let info = format!(
                                 "{} 字符    {} 行    {}    {}",

@@ -1,0 +1,478 @@
+//! Route slow opens through one worker. The document visible while loading
+//! remains editable. A later result never takes focus back from that work.
+use super::*;
+use crate::document::{
+    SnapshotToken,
+    loader::{DocumentLoader, OpenResult},
+};
+
+#[derive(Default)]
+pub(super) struct Opening {
+    loader: DocumentLoader,
+    follow: bool,
+    pub(super) waiting_for_editor: bool,
+    cancel_target: Option<(egui::Id, egui::Rect)>,
+    origin: Option<SnapshotToken>,
+    failures: VecDeque<(PathBuf, String)>,
+    restore: Option<Restore>,
+}
+
+struct Restore {
+    remaining: usize,
+    wanted: Option<PathBuf>,
+    recovered_active: Option<u64>,
+    recovered_count: usize,
+    select: bool,
+}
+
+impl Opening {
+    /// While an immediate typing packet is held for its new editor, the
+    /// cancel button must still work. Do not replay its click over the tab
+    /// or status control that will replace it once the file is open.
+    pub(super) fn take_cancel(&self, raw: &mut egui::RawInput) -> bool {
+        if !self.waiting_for_editor {
+            return false;
+        }
+        let mut cancel = raw.viewport().close_requested();
+        raw.events.retain(|event| {
+            let hit = match event {
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } => true,
+                egui::Event::AccessKitActionRequest(req)
+                    if req.action == egui::accesskit::Action::Click =>
+                {
+                    self.cancel_target
+                        .is_some_and(|(id, _)| id.accesskit_id() == req.target_node)
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => self
+                    .cancel_target
+                    .is_some_and(|(_, rect)| rect.contains(*pos)),
+                _ => false,
+            };
+            cancel |= hit;
+            !hit
+        });
+        cancel
+    }
+
+    /// eframe may persist the session before the worker has reopened all
+    /// the tabs. Preserve only the unprocessed portion, never closed tabs.
+    pub(super) fn preserve_pending_session(&self, state: &mut PersistedState) {
+        let Some(plan) = &self.restore else { return };
+        state
+            .session_files
+            .extend(self.loader.remaining_paths().take(plan.remaining).cloned());
+        if self.follow
+            && plan.select
+            && let Some(wanted) = &plan.wanted
+            && state.session_files.contains(wanted)
+        {
+            state.active_session_file = Some(wanted.clone());
+        }
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.loader.progress().is_some()
+    }
+}
+
+fn should_queue(paths: &[PathBuf]) -> bool {
+    // A single small local note should be available in the triggering frame.
+    // Bound both synchronous metadata lookups and the sum of file sizes.
+    let mut bytes = 0_u64;
+    paths.len() > 4
+        || paths.iter().any(|path| {
+            let Ok(info) = path.metadata() else {
+                return true;
+            };
+            bytes = bytes.saturating_add(info.len());
+            bytes >= 256 * 1024
+        })
+}
+
+impl RuporaApp {
+    /// Restoring a large session should not delay the first paint. Keep
+    /// recovered drafts available and restore the saved selection once.
+    pub(super) fn restore_session(&mut self, recovered_count: usize) {
+        let paths = self.session.restorable_files(
+            self.state
+                .session_files
+                .iter()
+                .filter(|path| is_markdown_path(path))
+                .cloned(),
+        );
+        if paths.is_empty() {
+            return;
+        }
+        let plan = Restore {
+            remaining: paths.len(),
+            recovered_count,
+            recovered_active: self.session.active_id(),
+            wanted: self.state.active_session_file.clone(),
+            select: true,
+        };
+        if should_queue(&paths) {
+            self.start_open(paths);
+            self.opening.restore = Some(plan);
+        } else {
+            self.open_paths_now(paths);
+            self.finish_restore(plan);
+        }
+    }
+
+    fn finish_restore(&mut self, plan: Restore) {
+        let docs = self.session.documents();
+        let reopened = docs.len().saturating_sub(plan.recovered_count);
+        let reopened = if docs.len() == 1 && docs[0].path.is_none() {
+            0
+        } else {
+            reopened
+        };
+        let target = plan
+            .wanted
+            .as_ref()
+            .and_then(|path| docs.iter().position(|doc| doc.path.as_ref() == Some(path)))
+            .or_else(|| {
+                plan.recovered_active
+                    .and_then(|id| self.session.index_of(id))
+            })
+            .or_else(|| docs.iter().rposition(|doc| doc.path.is_some()));
+        if let Some(index) = target {
+            self.activate_document(index);
+        }
+        self.status = if plan.recovered_count > 0 {
+            format!(
+                "已恢复 {} 个未保存文档，并重新打开 {} 个会话文档",
+                plan.recovered_count, reopened
+            )
+        } else {
+            format!("已恢复上次会话（{reopened} 个文档）")
+        };
+    }
+
+    pub(super) fn open_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let paths: Vec<_> = paths
+            .into_iter()
+            .filter(|path| {
+                if is_markdown_path(path) {
+                    true
+                } else {
+                    self.status = format!("已忽略非 Markdown 文件：{}", path.display());
+                    false
+                }
+            })
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        // Text after a quick-open confirmation in the same event batch must
+        // see the new editor before its packet replays.
+        let immediate_input = self
+            .ordered_raw_input
+            .iter()
+            .take_while(|raw| !has_pointer_gesture(raw))
+            .any(|raw| {
+                raw.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Copy
+                            | egui::Event::Ime(_)
+                            | egui::Event::Key { pressed: true, .. }
+                    )
+                })
+            });
+        if !self.opening.loader.pending() && !should_queue(&paths) {
+            if !self.open_paths_now(paths) && immediate_input {
+                self.preserve_open_input();
+            }
+        } else {
+            self.start_open(paths);
+            self.opening.waiting_for_editor = immediate_input;
+        }
+    }
+
+    pub(super) fn start_open(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        if self.session.active_id().is_none() {
+            self.new_document();
+        }
+        self.opening.origin = self.session.active().map(Document::snapshot_token);
+        self.opening.follow = true;
+        if let Some(plan) = &mut self.opening.restore {
+            plan.select = false;
+        }
+        self.opening.loader.enqueue(paths);
+    }
+
+    /// Returns whether the requested final target is active. A mixed drop
+    /// must never attach its resources to the previous tab on failure.
+    pub(super) fn open_paths_now(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> bool {
+        let mut selected = false;
+        for path in paths {
+            selected = self.install_open(OpenResult::read(path), true);
+        }
+        selected
+    }
+
+    fn install_open(&mut self, opened: OpenResult, foreground: bool) -> bool {
+        let OpenResult { path, document } = opened;
+        self.opening.failures.retain(|(failed, _)| failed != &path);
+        // Re-check after I/O. An alias may be the document already holding
+        // the lock, or Save As may have claimed it while we were waiting.
+        if let Some(index) = self
+            .session
+            .documents()
+            .iter()
+            .position(|d| d.path.as_ref() == Some(&path))
+        {
+            if foreground {
+                self.select_document(index);
+            }
+            return foreground;
+        }
+        let document = match document {
+            Ok(document) => document,
+            Err(error) => {
+                self.opening.failures.push_back((path, error));
+                return false;
+            }
+        };
+        if foreground {
+            self.status = format!("已打开：{} · {}", path.display(), document.encoding.label());
+            self.remove_initial_placeholder();
+            self.store_active_view_state();
+            self.session.insert(document);
+            self.restore_active_view_state();
+        } else {
+            self.status = format!("已在后台打开：{}", document.title());
+            self.session.insert_background(document);
+        }
+        self.remember_recent(path);
+        foreground
+    }
+
+    pub(super) fn cancel_open(&mut self) {
+        self.opening.restore = None;
+        self.opening.loader.cancel();
+        self.status = "已取消打开".into();
+        self.resume_open_input(false);
+        if !self.dialog_open() && !self.find_open {
+            self.refocus_editor();
+        }
+    }
+
+    fn resume_open_input(&mut self, selected: bool) {
+        if !std::mem::take(&mut self.opening.waiting_for_editor) {
+            return;
+        }
+        // Paint the target once with its own focus before replaying native
+        // packets. On failure, commands cannot safely act on another tab.
+        self.ordered_shell_pending = true;
+        if !selected {
+            self.preserve_open_input();
+        }
+    }
+
+    fn preserve_open_input(&mut self) {
+        let mut input = String::new();
+        for packet in &mut self.ordered_raw_input {
+            if has_pointer_gesture(packet) {
+                break;
+            }
+            packet.events.retain(|event| match event {
+                egui::Event::Text(text)
+                | egui::Event::Paste(text)
+                | egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    input.push_str(text);
+                    false
+                }
+                egui::Event::Key { .. }
+                | egui::Event::Cut
+                | egui::Event::Copy
+                | egui::Event::Ime(_) => false,
+                _ => true,
+            });
+        }
+        if !input.is_empty() {
+            self.new_document();
+            self.insert_text(
+                &crate::document::normalize_line_endings(&input),
+                EditKind::Other,
+            );
+            self.status = "文件未打开，输入内容已保留在新草稿中".into();
+        }
+    }
+
+    pub(super) fn launch_open(&mut self, ctx: &Context) {
+        if self.opening.busy() {
+            let wake = ctx.clone();
+            if let Some(error) = self
+                .opening
+                .loader
+                .start_next(move || wake.request_repaint())
+            {
+                self.finish_open(error);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub(super) fn poll_open(&mut self, ctx: &Context) {
+        if !self.opening.loader.pending() {
+            return;
+        }
+        let interacting = ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                        | egui::Event::Ime(
+                            egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_)
+                        )
+                        | egui::Event::PointerButton { pressed: true, .. }
+                        | egui::Event::MouseWheel { .. }
+                        | egui::Event::AccessKitActionRequest(_)
+                )
+            })
+        });
+        if self.dialog_open()
+            || self.editor_surface.composing()
+            || interacting
+            || self.session.active().map(Document::snapshot_token) != self.opening.origin
+        {
+            self.opening.follow = false;
+        }
+        if !self.replaying_input
+            && (self.ordered_raw_input.is_empty() || self.opening.waiting_for_editor)
+            && !interacting
+            && let Some(opened) = self.opening.loader.poll()
+        {
+            self.finish_open(opened);
+            ctx.request_repaint();
+        }
+        if self.opening.loader.pending() {
+            // A disconnected worker cannot send its completion notification.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn finish_open(&mut self, opened: OpenResult) {
+        // Avoid laying out every restored tab. The first result can replace
+        // a startup placeholder, then the chosen tab is shown once at the end.
+        let foreground = self.session.active_id().is_none()
+            || (self.opening.follow
+                && (self.initial_placeholder()
+                    || (self.opening.restore.is_none() && !self.opening.busy())));
+        let selected = self.install_open(opened, foreground);
+        if selected {
+            self.refocus_editor();
+        }
+        if let Some(plan) = &mut self.opening.restore {
+            plan.remaining -= 1;
+            if plan.remaining == 0
+                && let Some(plan) = self.opening.restore.take()
+                && plan.select
+                && self.opening.follow
+            {
+                self.finish_restore(plan);
+                self.refocus_editor();
+            }
+        }
+        self.opening.origin = self.session.active().map(Document::snapshot_token);
+        if !self.opening.busy() {
+            self.resume_open_input(selected);
+        }
+    }
+
+    /// Occupy the existing status area without moving the writing surface.
+    pub(super) fn opening_status(&mut self, ui: &mut Ui, palette: AppPalette) -> bool {
+        let control = |ui: &mut Ui, icon, label: &str, tip: &str| {
+            let response = app_icon_button(ui, icon, false, tip, palette);
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_label(label));
+            response
+        };
+        let title = |path: &Path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        };
+        if let Some((path, n, total)) = self.opening.loader.progress() {
+            let label = if total > 1 {
+                format!("正在打开 {n}/{total} · {}", title(path))
+            } else {
+                format!("正在打开 {}", title(path))
+            };
+            let hint = if self.opening.waiting_for_editor {
+                "输入将在打开后写入文稿。按 Esc 取消并保留已输入的文字。"
+            } else {
+                "继续编辑时，文稿将在后台打开。按 Esc 取消。"
+            };
+            let detail = format!("{}\n{hint}", path.display());
+            let cancel = control(ui, AppIcon::Close, "取消打开文稿", "取消打开文稿  Esc");
+            self.opening.cancel_target = Some((cancel.id, cancel.interact_rect));
+            ui.add(egui::Spinner::new().size(15.).color(palette.accent));
+            let compact = if total > 1 {
+                format!("{n}/{total}")
+            } else {
+                "打开中".to_owned()
+            };
+            progress_label(ui, &label, &compact, &detail, palette.secondary);
+            if cancel.command_clicked() {
+                self.cancel_open();
+            }
+            return true;
+        }
+        self.opening.cancel_target = None;
+        let Some((path, error)) = self.opening.failures.front() else {
+            return false;
+        };
+        let count = self.opening.failures.len();
+        let label = if count == 1 {
+            format!("打开失败 · {}", title(path))
+        } else {
+            format!("{count} 项打开失败 · {}", title(path))
+        };
+        let detail = format!("{}\n{error}", path.display());
+        let dismiss = control(ui, AppIcon::Close, "忽略打开错误", "忽略本条错误").command_clicked();
+        let retry = control(ui, AppIcon::Refresh, "重试打开文稿", "重试打开文稿").command_clicked();
+        progress_label(ui, &label, "失败", &detail, palette.accent);
+        if (retry || dismiss)
+            && let Some((path, _)) = self.opening.failures.pop_front()
+            && retry
+        {
+            self.start_open([path]);
+        }
+        true
+    }
+}
+
+fn progress_label(ui: &mut Ui, label: &str, compact: &str, detail: &str, color: egui::Color32) {
+    let shown = if ui.available_width() < 122. {
+        compact
+    } else {
+        label
+    };
+    let status = ui.add(egui::Label::new(RichText::new(shown).size(13.).color(color)).truncate());
+    ui.ctx().accesskit_node_builder(status.id, |node| {
+        node.set_role(egui::accesskit::Role::Status);
+        node.set_live(egui::accesskit::Live::Polite);
+        node.set_label(label);
+        node.set_description(detail);
+    });
+    status.on_hover_text(detail);
+}

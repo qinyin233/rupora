@@ -19,6 +19,8 @@ use crate::{
     merge,
 };
 
+pub(crate) mod loader;
+
 const MAX_HISTORY_ENTRIES: usize = 256;
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const TYPING_COALESCE_WINDOW: Duration = Duration::from_millis(900);
@@ -202,9 +204,12 @@ impl Document {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
-        let path = canonical_document_path(path.as_ref())?;
-        let lock = DocumentLock::acquire(&path)?;
-        Self::open_with_lock(&path, Some(lock))
+        Self::open_canonical(&canonical_document_path(path.as_ref())?)
+    }
+
+    fn open_canonical(path: &Path) -> Result<Self, String> {
+        let lock = DocumentLock::acquire(path)?;
+        Self::open_with_lock(path, Some(lock))
     }
 
     fn open_unlocked(path: impl AsRef<Path>) -> Result<Self, String> {

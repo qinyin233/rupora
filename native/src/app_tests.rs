@@ -3,6 +3,8 @@
 mod library_tests;
 #[path = "app/location_tests.rs"]
 mod location_tests;
+#[path = "app/opening_tests.rs"]
+mod opening_tests;
 #[path = "app/outline_tests.rs"]
 mod outline_tests;
 #[path = "app/panel_input.rs"]

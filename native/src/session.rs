@@ -96,6 +96,16 @@ impl DocumentSession {
             .position(|document| document.id() == id)
     }
 
+    /// A file that finishes opening after the user resumed editing must not
+    /// end their typing group, move the caret, or become the save target.
+    pub(crate) fn insert_background(&mut self, document: Document) {
+        if self.active_id.is_none() {
+            self.insert(document);
+        } else {
+            self.documents.push(document);
+        }
+    }
+
     /// Inserts an already opened or recovered document and makes it active.
     pub(crate) fn insert(&mut self, document: Document) -> u64 {
         let id = document.id();
