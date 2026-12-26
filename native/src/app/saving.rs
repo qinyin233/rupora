@@ -98,6 +98,9 @@ impl RuporaApp {
         index: usize,
         confirm: impl FnOnce(&Path, bool) -> bool,
     ) -> Result<bool, String> {
+        if let Some(path) = &self.session[index].path {
+            self.exporting.check_save_path(path)?;
+        }
         let document = &mut self.session[index];
         let id = document.id();
         document.save_with_conflict_check(document.encoding.clone(), |path, exists| {
@@ -114,6 +117,7 @@ impl RuporaApp {
     ) -> Result<(), String> {
         // The native save dialog confirms replacement of an existing file.
         // An absent target must still reject a creator racing the actual write.
+        self.exporting.check_save_path(&path)?;
         let overwrite_existing = path
             .try_exists()
             .map_err(|error| format!("无法检查保存目标 {}：{error}", path.display()))?;
@@ -217,7 +221,14 @@ impl RuporaApp {
 
     /// Returns whether this call already sent an explicit Close command.
     pub(super) fn confirm_application_close(&mut self, ctx: &Context) -> bool {
-        if self.allow_close || !ctx.input(|input| input.viewport().close_requested()) {
+        let deferred = self.exporting.take_exit();
+        if self.allow_close || !(deferred || ctx.input(|input| input.viewport().close_requested()))
+        {
+            return false;
+        }
+        if self.exporting.defer_exit() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.request_repaint();
             return false;
         }
         // The document can still be clean while the table window contains
@@ -233,7 +244,10 @@ impl RuporaApp {
         }
         if !self.session.documents().iter().any(|doc| doc.dirty) {
             self.allow_close = true;
-            return false;
+            if deferred {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            return deferred;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         self.resume_application_close(ctx)

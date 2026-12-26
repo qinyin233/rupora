@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     process::Command,
@@ -14,12 +14,19 @@ use printpdf::{
     Base64OrRaw, GeneratePdfOptions, PdfDocument, PdfParseErrorSeverity, PdfParseOptions,
     PdfSaveOptions, PdfToSvgOptions, PdfWarnMsg,
 };
-use tempfile::{Builder as TempFileBuilder, NamedTempFile};
+#[cfg(test)]
+use std::fs::File;
+use tempfile::Builder as TempFileBuilder;
 
-use crate::markdown;
+use crate::{
+    document::{open_readonly_bounded, sync_parent_directory},
+    markdown,
+};
 
+pub(crate) mod background;
 mod pdf_html;
 mod pdf_images;
+mod target;
 
 const MAX_LOCAL_IMAGES: usize = 32;
 const MAX_LOCAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -488,7 +495,7 @@ fn validate_image_dimensions(path: &Path, width: u32, height: u32) -> Result<(),
 }
 
 fn read_local_image(path: &Path) -> Result<Vec<u8>, String> {
-    let mut file = open_local_image(path)
+    let mut file = open_readonly_bounded(path)
         .map_err(|error| format!("无法打开图片 {}：{error}", path.display()))?;
     let metadata = file
         .metadata()
@@ -513,21 +520,6 @@ fn read_local_image(path: &Path) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(bytes)
-}
-
-#[cfg(unix)]
-fn open_local_image(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_local_image(path: &Path) -> std::io::Result<File> {
-    File::open(path)
 }
 
 pub fn embed_local_images(html: &str, images: &LocalImages) -> Result<String, String> {
@@ -716,8 +708,9 @@ fn rewrite_image_sources(html: &str, replacements: &BTreeMap<String, String>) ->
 }
 
 pub fn write_pdf(path: &Path, html: &str, images: &LocalImages) -> Result<(), String> {
+    let file = target::OutputFile::capture(path)?;
     let bytes = render_pdf_with_images(html, images)?;
-    write_bytes_atomically(path, &bytes)
+    file.write(&bytes)
 }
 
 pub fn write_html(path: &Path, html: &str) -> Result<(), String> {
@@ -727,33 +720,40 @@ pub fn write_html(path: &Path, html: &str) -> Result<(), String> {
             MAX_HTML_EXPORT_BYTES / 1024 / 1024
         ));
     }
-    write_bytes_atomically(path, html.as_bytes())
+    target::OutputFile::capture(path)?.write(html.as_bytes())
 }
 
 pub fn print_html(html: &str, images: &LocalImages) -> Result<PathBuf, String> {
+    submit_print(&render_pdf_with_images(html, images)?)
+}
+
+fn submit_print(bytes: &[u8]) -> Result<PathBuf, String> {
     let directory = eframe::storage_dir("RUPORA")
         .unwrap_or_else(std::env::temp_dir)
         .join("print-jobs");
     fs::create_dir_all(&directory)
         .map_err(|error| format!("无法创建打印目录 {}：{error}", directory.display()))?;
     let _ = cleanup_print_jobs(&directory, SystemTime::now());
-    let bytes = render_pdf_with_images(html, images)?;
     let mut temporary = TempFileBuilder::new()
         .prefix("rupora-print-")
         .suffix(".pdf")
         .tempfile_in(&directory)
         .map_err(|error| format!("无法创建唯一打印文件：{error}"))?;
     temporary
-        .write_all(&bytes)
+        .write_all(bytes)
         .and_then(|()| temporary.as_file_mut().sync_all())
         .map_err(|error| format!("无法写入打印文件：{error}"))?;
     let (_, path) = temporary
         .keep()
         .map_err(|error| format!("无法保留打印文件：{}", error.error))?;
     sync_parent_directory(&directory)?;
-    if let Err(error) = send_pdf_to_printer(&path) {
-        let _ = fs::remove_file(&path);
-        return Err(error);
+    match send_pdf_to_printer(&path) {
+        Ok(()) => {}
+        Err(PrintFailure::Rejected(error)) => {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        Err(PrintFailure::Unconfirmed(error)) => return Err(error),
     }
     let _ = cleanup_print_jobs(&directory, SystemTime::now());
     Ok(path)
@@ -794,49 +794,6 @@ fn cleanup_print_jobs(directory: &Path, now: SystemTime) -> Result<usize, String
     Ok(removed)
 }
 
-fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let target = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => path
-            .canonicalize()
-            .map_err(|error| format!("无法解析导出符号链接 {}：{error}", path.display()))?,
-        Ok(_) => path.to_path_buf(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
-        Err(error) => return Err(format!("无法检查导出目标 {}：{error}", path.display())),
-    };
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temporary = NamedTempFile::new_in(parent)
-        .map_err(|error| format!("无法在 {} 创建导出临时文件：{error}", parent.display()))?;
-    if let Ok(metadata) = fs::metadata(&target) {
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(|error| format!("无法继承 {} 的权限：{error}", target.display()))?;
-    }
-    temporary
-        .write_all(bytes)
-        .and_then(|()| temporary.as_file_mut().sync_all())
-        .map_err(|error| format!("无法写入导出目标 {}：{error}", target.display()))?;
-    temporary
-        .persist(&target)
-        .map_err(|error| format!("无法提交导出目标 {}：{}", target.display(), error.error))?;
-    sync_parent_directory(parent)
-}
-
-#[cfg(unix)]
-fn sync_parent_directory(parent: &Path) -> Result<(), String> {
-    fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| format!("无法同步导出目录 {}：{error}", parent.display()))
-}
-
-#[cfg(not(unix))]
-fn sync_parent_directory(_parent: &Path) -> Result<(), String> {
-    Ok(())
-}
-
 #[cfg(target_os = "windows")]
 fn windows_print_command(path: &Path) -> Command {
     use std::os::windows::process::CommandExt as _;
@@ -855,29 +812,53 @@ fn windows_print_command(path: &Path) -> Command {
     command
 }
 
-#[cfg(target_os = "windows")]
-fn send_pdf_to_printer(path: &Path) -> Result<(), String> {
-    let status = windows_print_command(path)
-        .status()
-        .map_err(|error| format!("无法调用系统打印服务：{error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("系统打印命令失败，退出码：{status}"))
-    }
+enum PrintFailure {
+    Rejected(String),
+    Unconfirmed(String),
 }
 
-#[cfg(not(target_os = "windows"))]
-fn send_pdf_to_printer(path: &Path) -> Result<(), String> {
-    let status = Command::new("lp")
-        .arg(path)
-        .status()
-        .map_err(|error| format!("无法调用 lp 打印服务：{error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("系统打印命令失败，退出码：{status}"))
+fn send_pdf_to_printer(path: &Path) -> Result<(), PrintFailure> {
+    #[cfg(target_os = "windows")]
+    let command = windows_print_command(path);
+    #[cfg(not(target_os = "windows"))]
+    let command = {
+        let mut command = Command::new("lp");
+        command.arg(path);
+        command
+    };
+    run_print_command(command, Duration::from_secs(120))
+}
+
+fn run_print_command(mut command: Command, timeout: Duration) -> Result<(), PrintFailure> {
+    use std::{process::Stdio, time::Instant};
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| PrintFailure::Rejected(format!("无法调用系统打印服务：{error}")))?;
+    let started = Instant::now();
+    let reason = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(PrintFailure::Rejected(format!(
+                    "系统打印命令失败，退出码：{status}"
+                )));
+            }
+            Ok(None) if started.elapsed() >= timeout => break "提交打印超时".to_owned(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => break format!("无法确定打印结果：{error}"),
+        }
+    };
+    // End only the helper we started. A downstream spooler may already
+    // have accepted the document. Keep its PDF and never submit again.
+    if child.kill().is_ok() {
+        let _ = child.wait();
     }
+    Err(PrintFailure::Unconfirmed(format!(
+        "{reason}。任务可能已提交，请先检查系统打印队列，避免重复打印。"
+    )))
 }
 
 fn system_cjk_font() -> Option<Vec<u8>> {
@@ -910,6 +891,32 @@ pub fn cjk_font_candidates() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn print_handoff_timeout_never_claims_the_job_was_rejected() {
+        const MARKER: &str = "RUPORA_TEST_PRINT_HELPER";
+        if std::env::var_os(MARKER).is_some() {
+            std::thread::sleep(Duration::from_secs(5));
+            return;
+        }
+        // Exercise the real process boundary with this test binary only.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "export::tests::print_handoff_timeout_never_claims_the_job_was_rejected",
+            ])
+            .env(MARKER, "1");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(0x0800_0000);
+        }
+        let result = run_print_command(command, Duration::from_millis(80));
+        assert!(
+            matches!(result,Err(PrintFailure::Unconfirmed(message)) if message.contains("检查系统打印队列"))
+        );
+    }
 
     #[test]
     fn audit_embeds_unicode_and_unescaped_space_image_paths_in_html() {

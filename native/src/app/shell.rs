@@ -335,6 +335,10 @@ impl RuporaApp {
                 }
                 ui.menu_button("导出", |ui| {
                     Self::compact_menu_contents(ui, "export-menu-scroll", |ui| {
+                        if self.exporting.busy() {
+                            ui.label("导出或打印进行中");
+                            return;
+                        }
                         if ui.button("HTML…").command_clicked() {
                             self.execute(AppCommand::ExportHtml);
                             ui.close();
@@ -948,7 +952,9 @@ impl RuporaApp {
                             }
                             ui.add_space(12.0);
                         }
-                        if self.opening_status(ui, palette) {
+                        if self.exporting.show(ui, palette, &mut self.status)
+                            || self.opening_status(ui, palette)
+                        {
                             return;
                         }
                         if self.recovery_error.is_none()

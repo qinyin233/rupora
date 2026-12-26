@@ -43,6 +43,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod exporting;
 mod find;
 mod library;
 mod location;
@@ -302,6 +303,7 @@ pub struct RuporaApp {
     workspace: Option<Workspace>,
     library: library::Library,
     opening: opening::Opening,
+    exporting: exporting::Exports,
     outline_state: outline::OutlineState,
     external_changes: ExternalChanges,
     command_palette_open: bool,
@@ -466,6 +468,7 @@ impl RuporaApp {
             workspace,
             library: library::Library::default(),
             opening: opening::Opening::default(),
+            exporting: exporting::Exports::default(),
             outline_state: outline::OutlineState::default(),
             external_changes: ExternalChanges::new(Instant::now()),
             command_palette_open: false,
@@ -608,103 +611,6 @@ impl RuporaApp {
         self.state.recent_files.retain(|existing| existing != &path);
         self.state.recent_files.insert(0, path);
         self.state.recent_files.truncate(12);
-    }
-
-    fn export_html(&mut self) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
-        let document = &self.session[index];
-        let default_name = document
-            .title()
-            .trim_end_matches(".markdown")
-            .trim_end_matches(".md")
-            .to_owned()
-            + ".html";
-        let Some(path) = FileDialog::new()
-            .add_filter("HTML", &["html", "htm"])
-            .set_file_name(default_name)
-            .save_file()
-        else {
-            return;
-        };
-
-        let output =
-            markdown::render_html_document(&document.content, &document.title(), self.state.dark);
-        let resource_base = self.preview_base_path(index);
-        let images = match export::load_local_images(&document.content, Some(&resource_base)) {
-            Ok(images) => images,
-            Err(error) => {
-                self.show_error("导出失败", &error);
-                return;
-            }
-        };
-        let output = match export::embed_local_images(&output, &images) {
-            Ok(output) => output,
-            Err(error) => {
-                self.show_error("导出失败", &error);
-                return;
-            }
-        };
-        match export::write_html(&path, &output) {
-            Ok(()) => self.status = format!("已导出 HTML：{}", path.display()),
-            Err(error) => self.show_error("导出失败", &error),
-        }
-    }
-
-    fn export_pdf(&mut self) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
-        let document = &self.session[index];
-        let default_name = document
-            .title()
-            .trim_end_matches(".markdown")
-            .trim_end_matches(".md")
-            .to_owned()
-            + ".pdf";
-        let Some(path) = FileDialog::new()
-            .add_filter("PDF", &["pdf"])
-            .set_file_name(default_name)
-            .save_file()
-        else {
-            return;
-        };
-        let html =
-            markdown::render_html_document(&document.content, &document.title(), self.state.dark);
-        let resource_base = self.preview_base_path(index);
-        let images = match export::load_local_images(&document.content, Some(&resource_base)) {
-            Ok(images) => images,
-            Err(error) => {
-                self.show_error("PDF 导出失败", &error);
-                return;
-            }
-        };
-        match export::write_pdf(&path, &html, &images) {
-            Ok(()) => self.status = format!("已导出 PDF：{}", path.display()),
-            Err(error) => self.show_error("PDF 导出失败", &error),
-        }
-    }
-
-    fn print_active(&mut self) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
-        let document = &self.session[index];
-        // A dark editing theme should not fill the paper with ink.
-        let html = markdown::render_html_document(&document.content, &document.title(), false);
-        let resource_base = self.preview_base_path(index);
-        let images = match export::load_local_images(&document.content, Some(&resource_base)) {
-            Ok(images) => images,
-            Err(error) => {
-                self.show_error("打印失败", &error);
-                return;
-            }
-        };
-        match export::print_html(&html, &images) {
-            Ok(path) => self.status = format!("已提交系统打印任务：{}", path.display()),
-            Err(error) => self.show_error("打印失败", &error),
-        }
     }
 
     fn insert_text(&mut self, text: &str, kind: EditKind) {
@@ -1227,9 +1133,9 @@ impl RuporaApp {
             }
             AppCommand::Undo => self.undo_active(),
             AppCommand::Redo => self.redo_active(),
-            AppCommand::ExportHtml => self.export_html(),
-            AppCommand::ExportPdf => self.export_pdf(),
-            AppCommand::Print => self.print_active(),
+            AppCommand::ExportHtml | AppCommand::ExportPdf | AppCommand::Print => {
+                self.request_export(command)
+            }
             AppCommand::EditTable => self.open_table_editor(),
             AppCommand::InsertToc => self.insert_text("[TOC]\n", EditKind::Format),
             AppCommand::InsertFootnote => self.insert_footnote(),
@@ -2379,6 +2285,7 @@ impl eframe::App for RuporaApp {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
         }
+        self.poll_export(ctx);
         self.poll_open(ctx);
         // A later open request must not change which document receives a
         // queued edit or save, even on the last packet of the batch.
@@ -2481,6 +2388,8 @@ impl eframe::App for RuporaApp {
         if self.finish_recovery_on_exit().is_err() {
             diagnostics::append_event("WARN", "Could not finalize draft recovery on exit").ok();
         }
+        // Window managers can bypass the ordinary close event.
+        self.finish_export();
         diagnostics::append_event("INFO", "RUPORA exited normally").ok();
     }
 }

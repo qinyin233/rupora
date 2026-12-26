@@ -800,12 +800,12 @@ impl Document {
 }
 
 #[derive(Debug)]
-struct DocumentLock {
+pub(crate) struct DocumentLock {
     file: File,
 }
 
 impl DocumentLock {
-    fn acquire(path: &Path) -> Result<Self, String> {
+    pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
         let lock_directory = eframe::storage_dir("RUPORA")
             .map(|directory| directory.join("document-locks"))
             .unwrap_or_else(|| std::env::temp_dir().join("rupora-document-locks"));
@@ -867,7 +867,7 @@ pub(crate) fn canonical_document_path(path: &Path) -> Result<PathBuf, String> {
     Ok(normalize_windows_verbatim_path(canonical))
 }
 
-fn canonical_save_target(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn canonical_save_target(path: &Path) -> Result<PathBuf, String> {
     #[cfg(windows)]
     let absolute = std::path::absolute(path)
         .map_err(|error| format!("无法解析文档路径 {}：{error}", path.display()))?;
@@ -993,7 +993,7 @@ fn path_identity_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().into_owned().into_bytes()
 }
 
-fn absolute_path_identity(path: &Path) -> PathBuf {
+pub(crate) fn absolute_path_identity(path: &Path) -> PathBuf {
     // Resolve existing parent aliases even before the file exists so creating
     // the document cannot change its lock identity.
     let absolute = canonical_save_target(path).unwrap_or_else(|_| {
@@ -1318,7 +1318,7 @@ fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<Option<BoundedFi
 }
 
 #[cfg(unix)]
-fn open_readonly_bounded(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_readonly_bounded(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     OpenOptions::new()
@@ -1328,7 +1328,7 @@ fn open_readonly_bounded(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_readonly_bounded(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_readonly_bounded(path: &Path) -> std::io::Result<File> {
     File::open(path)
 }
 
@@ -1376,6 +1376,25 @@ fn write_atomically(
     bytes: &[u8],
     expected: &Option<FileFingerprint>,
 ) -> Result<(), String> {
+    write_verified(path, bytes, expected.is_some(), || {
+        if &fingerprint(path)? != expected {
+            return Err(format!(
+                "文件在保存期间发生变化：{}。已保留磁盘版本，请重新检查后再保存。",
+                path.display()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Write and sync before checking that the original target is still current.
+/// A missing destination must stay missing all the way through the rename.
+pub(crate) fn write_verified(
+    path: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+    verify: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -1417,13 +1436,8 @@ fn write_atomically(
     // this write.
     // This is not a filesystem compare-and-swap: an existing target can still
     // change between this check and rename. New targets use an atomic no-clobber.
-    if &fingerprint(path)? != expected {
-        return Err(format!(
-            "文件在保存期间发生变化：{}。已保留磁盘版本，请重新检查后再保存。",
-            path.display()
-        ));
-    }
-    if expected.is_some() {
+    verify()?;
+    if overwrite {
         temporary
             .persist(path)
             .map_err(|error| format!("无法替换 {}：{}", path.display(), error.error))?;
@@ -1445,14 +1459,14 @@ fn write_atomically(
 }
 
 #[cfg(unix)]
-fn sync_parent_directory(parent: &Path) -> Result<(), String> {
+pub(crate) fn sync_parent_directory(parent: &Path) -> Result<(), String> {
     fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("无法同步目录 {}：{error}", parent.display()))
 }
 
 #[cfg(not(unix))]
-fn sync_parent_directory(_parent: &Path) -> Result<(), String> {
+pub(crate) fn sync_parent_directory(_parent: &Path) -> Result<(), String> {
     Ok(())
 }
 
