@@ -215,13 +215,11 @@ impl Document {
     fn open_with_lock(path: &Path, lock: Option<DocumentLock>) -> Result<Self, String> {
         let bounded = read_regular_file_bounded(path, MAX_DOCUMENT_BYTES)?
             .ok_or_else(|| format!("文档不存在：{}", path.display()))?;
-        let bytes = bounded.bytes;
-        let decoded = decode_bytes(&bytes)
+        let file_fingerprint = fingerprint_from_metadata(&bounded.metadata, &bounded.bytes);
+        let decoded = decode_bytes(bounded.bytes)
             .map_err(|error| format!("无法安全解码 {}：{error}", path.display()))?;
-        let line_ending = detect_line_ending(&decoded.text);
-        let content = normalize_line_endings(&decoded.text);
+        let (content, line_ending) = normalize_document(Cow::Owned(decoded.text));
         let (block_index, analysis) = BlockIndex::for_document(&content);
-        let file_fingerprint = fingerprint_from_metadata(&bounded.metadata, &bytes);
         Ok(Self {
             id: next_document_id(),
             revision: 0,
@@ -1048,11 +1046,13 @@ struct DecodedText {
     encoding: TextEncoding,
 }
 
-fn decode_bytes(bytes: &[u8]) -> Result<DecodedText, String> {
-    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+fn decode_bytes(bytes: Vec<u8>) -> Result<DecodedText, String> {
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        let mut text =
+            String::from_utf8(bytes).map_err(|_| "UTF-8 BOM 文件包含无效 UTF-8 字节".to_owned())?;
+        text.drain(..3);
         return Ok(DecodedText {
-            text: String::from_utf8(rest.to_vec())
-                .map_err(|_| "UTF-8 BOM 文件包含无效 UTF-8 字节".to_owned())?,
+            text,
             encoding: TextEncoding::Utf8Bom,
         });
     }
@@ -1071,12 +1071,16 @@ fn decode_bytes(bytes: &[u8]) -> Result<DecodedText, String> {
         });
     }
 
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return Ok(DecodedText {
-            text: text.to_owned(),
-            encoding: TextEncoding::Utf8,
-        });
-    }
+    let invalid = match String::from_utf8(bytes) {
+        Ok(text) => {
+            return Ok(DecodedText {
+                text,
+                encoding: TextEncoding::Utf8,
+            });
+        }
+        Err(error) => error,
+    };
+    let bytes = invalid.as_bytes();
 
     let mut detector = chardetng::EncodingDetector::new();
     detector.feed(bytes, true);
@@ -1206,32 +1210,41 @@ fn encode_text(text: &str, encoding: &TextEncoding) -> Result<Vec<u8>, String> {
     }
 }
 
-fn detect_line_ending(text: &str) -> LineEnding {
-    let crlf = text.match_indices("\r\n").count();
-    let cr = text
-        .as_bytes()
-        .iter()
-        .filter(|&&byte| byte == b'\r')
-        .count()
-        - crlf;
-    let lf = text
-        .as_bytes()
-        .iter()
-        .filter(|&&byte| byte == b'\n')
-        .count()
-        - crlf;
-
-    if crlf >= cr && crlf >= lf && crlf > 0 {
+/// Reuse LF input, including the file's original UTF-8 allocation. If CR
+/// occurs, count bare CRs and pairs while emitting normalized line endings.
+fn normalize_document(text: Cow<'_, str>) -> (String, LineEnding) {
+    if !text.contains('\r') {
+        return (text.into_owned(), LineEnding::Lf);
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut previous = 0;
+    let (mut crlf, mut cr) = (0, 0);
+    for (at, _) in text.match_indices('\r') {
+        normalized.push_str(&text[previous..at]);
+        normalized.push('\n');
+        previous = at + 1;
+        if text.as_bytes().get(previous) == Some(&b'\n') {
+            crlf += 1;
+            previous += 1;
+        } else {
+            cr += 1;
+        }
+    }
+    normalized.push_str(&text[previous..]);
+    let lf = text.bytes().filter(|&b| b == b'\n').count() - crlf;
+    // Keep the existing tie order CRLF, LF, CR, including mixed documents.
+    let ending = if crlf >= cr && crlf >= lf {
         LineEnding::CrLf
-    } else if cr > lf && cr > 0 {
+    } else if cr > lf {
         LineEnding::Cr
     } else {
         LineEnding::Lf
-    }
+    };
+    (normalized, ending)
 }
 
 pub(crate) fn normalize_line_endings(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    normalize_document(Cow::Borrowed(text)).0
 }
 
 struct BoundedFile {
@@ -2051,9 +2064,54 @@ mod tests {
     }
 
     #[test]
+    fn mixed_line_endings_keep_content_and_the_original_majority_rules() {
+        let pieces = ["\r", "\n", "\r\n", "好🙂", "\t"];
+        for mut pattern in 0..5usize.pow(6) {
+            let mut original = String::new();
+            for _ in 0..6 {
+                original.push_str(pieces[pattern % 5]);
+                pattern /= 5;
+            }
+            let pairs = original.matches("\r\n").count();
+            let cr = original.matches('\r').count() - pairs;
+            let lf = original.matches('\n').count() - pairs;
+            let expected = if pairs > 0 && pairs >= cr && pairs >= lf {
+                LineEnding::CrLf
+            } else if cr > lf {
+                LineEnding::Cr
+            } else {
+                LineEnding::Lf
+            };
+            let (text, ending) = normalize_document(Cow::Owned(original.clone()));
+            assert_eq!(ending, expected, "{original:?}");
+            assert_eq!(text, original.replace("\r\n", "\n").replace('\r', "\n"));
+            assert_eq!(text, normalize_line_endings(&original));
+        }
+    }
+
+    #[test]
+    fn utf8_input_reuses_its_storage_and_strips_only_the_leading_bom() {
+        for (source, encoding) in [
+            ("甲\n乙🙂\n", TextEncoding::Utf8),
+            ("\u{feff}\u{feff}字\n", TextEncoding::Utf8Bom),
+        ] {
+            let bytes = source.as_bytes().to_vec();
+            let buffer = bytes.as_ptr();
+            let decoded = decode_bytes(bytes).unwrap();
+            assert_eq!(decoded.encoding, encoding);
+            let (text, ending) = normalize_document(Cow::Owned(decoded.text));
+            assert_eq!(text.as_ptr(), buffer);
+            assert_eq!(text, source.strip_prefix('\u{feff}').unwrap_or(source));
+            assert_eq!(ending, LineEnding::Lf);
+            assert_eq!(encode_text(&text, &encoding).unwrap(), source.as_bytes());
+        }
+        assert!(decode_bytes(vec![0xef, 0xbb, 0xbf, 0xfe]).is_err());
+    }
+
+    #[test]
     fn detects_and_normalizes_crlf() {
         let text = "one\r\ntwo\r\n";
-        assert_eq!(detect_line_ending(text), LineEnding::CrLf);
+        assert_eq!(normalize_document(Cow::Borrowed(text)).1, LineEnding::CrLf);
         assert_eq!(normalize_line_endings(text), "one\ntwo\n");
     }
 
@@ -2062,7 +2120,7 @@ mod tests {
         let original = "你好, RUPORA\n";
         for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
             let bytes = encode_text(original, &encoding).unwrap();
-            let decoded = decode_bytes(&bytes).unwrap();
+            let decoded = decode_bytes(bytes).unwrap();
             assert_eq!(decoded.text, original);
             assert_eq!(decoded.encoding, encoding);
         }
@@ -2084,7 +2142,7 @@ mod tests {
         let (bytes, _, had_errors) = GB18030.encode(original);
         assert!(!had_errors);
 
-        let decoded = decode_bytes(&bytes).unwrap();
+        let decoded = decode_bytes(bytes.into_owned()).unwrap();
         assert_eq!(decoded.text, original);
         assert_eq!(decoded.encoding, TextEncoding::Legacy(GBK));
     }
@@ -2095,7 +2153,7 @@ mod tests {
         let (bytes, _, had_errors) = GB18030.encode(original);
         assert!(!had_errors);
 
-        let decoded = decode_bytes(&bytes).unwrap();
+        let decoded = decode_bytes(bytes.into_owned()).unwrap();
         assert_eq!(decoded.text, original);
         assert_eq!(decoded.encoding, TextEncoding::Legacy(GB18030));
     }
@@ -2120,7 +2178,7 @@ mod tests {
 
         let bytes = fs::read(path).unwrap();
         assert!(bytes.starts_with(&[0xff, 0xfe]));
-        let decoded = decode_bytes(&bytes).unwrap();
+        let decoded = decode_bytes(bytes).unwrap();
         assert!(decoded.text.contains("正文\r\n结尾\r\n"));
     }
 
