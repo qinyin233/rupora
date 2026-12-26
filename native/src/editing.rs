@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+pub(crate) mod location;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkdownCommand {
     Bold,
@@ -164,15 +166,8 @@ pub fn selection_matches(text: &str, range: Range<usize>, query: &str, match_cas
 }
 
 pub fn char_index_for_line(text: &str, one_based_line: usize) -> usize {
-    if one_based_line <= 1 {
-        return 0;
-    }
-    text.match_indices('\n')
-        .nth(one_based_line - 2)
-        .map_or_else(
-            || text.chars().count(),
-            |(byte_index, _)| text[..=byte_index].chars().count(),
-        )
+    let start = location::line_start_byte(text, one_based_line.max(1)).unwrap_or(text.len());
+    text[..start].chars().count()
 }
 
 pub fn continue_markdown_line(text: &mut String, cursor: usize) -> Option<Range<usize>> {

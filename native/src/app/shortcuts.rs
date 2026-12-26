@@ -110,7 +110,7 @@ pub(super) fn parse_shortcut(specification: &str) -> Option<egui::KeyboardShortc
     })
 }
 
-fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 17] {
+fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 18] {
     [
         ("新建", &mut keys.new_document),
         ("关闭当前文稿", &mut keys.close_document),
@@ -119,6 +119,7 @@ fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 17] {
         ("打开", &mut keys.open_file),
         ("打开工作区", &mut keys.open_folder),
         ("快速打开", &mut keys.quick_open),
+        ("转到行", &mut keys.go_to_line),
         ("保存", &mut keys.save),
         ("另存为", &mut keys.save_as),
         ("撤销", &mut keys.undo),
@@ -132,31 +133,37 @@ fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 17] {
     ]
 }
 
-/// A saved configuration from before Quick Open may already use Ctrl+P.
+/// Older profiles may already assign a new default to an existing command.
 pub(super) fn preserve_existing_bindings(keys: &mut KeyBindings) {
-    if keys.quick_open != "Ctrl+P" {
-        return;
-    }
-    let bindings: Vec<_> = shortcut_rows(keys)
+    let mut bindings: Vec<_> = shortcut_rows(keys)
         .into_iter()
         .filter_map(|(_, value)| parse_shortcut(value))
         .collect();
-    let default = parse_shortcut("Ctrl+P").unwrap();
-    if bindings
-        .iter()
-        .filter(|shortcut| **shortcut == default)
-        .count()
-        < 2
-    {
-        return;
-    }
-    // There are fewer configurable commands than available Shift bindings.
-    if let Some(free) = ('A'..='Z')
-        .filter(|c| !matches!(c, 'C' | 'V' | 'X'))
-        .map(|letter| format!("Ctrl+Shift+{letter}"))
-        .find(|binding| !bindings.contains(&parse_shortcut(binding).unwrap()))
-    {
-        keys.quick_open = free;
+    for (value, default) in [
+        (&mut keys.quick_open, "Ctrl+P"),
+        (&mut keys.go_to_line, "Ctrl+G"),
+    ] {
+        if value != default {
+            continue;
+        }
+        let shortcut = parse_shortcut(default).unwrap();
+        if bindings
+            .iter()
+            .filter(|candidate| **candidate == shortcut)
+            .count()
+            < 2
+        {
+            continue;
+        }
+        // There are fewer configurable commands than available Shift bindings.
+        if let Some(free) = ('A'..='Z')
+            .filter(|c| !matches!(c, 'C' | 'V' | 'X'))
+            .map(|letter| format!("Ctrl+Shift+{letter}"))
+            .find(|binding| !bindings.contains(&parse_shortcut(binding).unwrap()))
+        {
+            bindings.push(parse_shortcut(&free).unwrap());
+            *value = free;
+        }
     }
 }
 

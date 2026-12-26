@@ -529,6 +529,18 @@ impl RuporaApp {
                     self.open_find(FindField::Query);
                 }
                 if ui
+                    .add_enabled(
+                        self.session.active_id().is_some(),
+                        Button::new("转到行…").shortcut_text(shortcuts::display_shortcut(
+                            ui,
+                            &self.state.key_bindings.go_to_line,
+                        )),
+                    )
+                    .command_clicked()
+                {
+                    self.execute(AppCommand::GoToLine);
+                }
+                if ui
                     .button("命令")
                     .on_hover_text(shortcuts::display_shortcut(
                         ui,
@@ -951,6 +963,33 @@ impl RuporaApp {
                                 )
                                 .on_hover_text(format!("{} 词    {info}", a.words));
                                 ui.add_space(16.0);
+                            }
+                            if matches!(self.state.view_mode, ViewMode::Edit | ViewMode::Split)
+                                && ui.available_width() >= 144.
+                            {
+                                let position = self.editor_surface.source_location(doc);
+                                let label =
+                                    format!("行 {}  ·  列 {}", position.line, position.column);
+                                let jump = ui
+                                    .add(Button::new(caption(&label)).frame(false).truncate())
+                                    .on_hover_text(format!(
+                                        "转到行  {}",
+                                        shortcuts::display_shortcut(
+                                            ui,
+                                            &self.state.key_bindings.go_to_line
+                                        )
+                                    ));
+                                ui.ctx().accesskit_node_builder(jump.id, |node| {
+                                    node.set_label("转到行");
+                                    node.set_description(format!(
+                                        "当前第 {} 行，第 {} 列",
+                                        position.line, position.column
+                                    ));
+                                });
+                                ui.add_space(12.);
+                                if jump.command_clicked() {
+                                    self.execute(AppCommand::GoToLine);
+                                }
                             }
                         }
                         ui.add(egui::Label::new(caption(&self.status)).truncate())

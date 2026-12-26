@@ -1,6 +1,8 @@
 //! Shell integration regressions: menus, file lifecycle and editor wiring.
 #[path = "app/library_tests.rs"]
 mod library_tests;
+#[path = "app/location_tests.rs"]
+mod location_tests;
 #[path = "app/outline_tests.rs"]
 mod outline_tests;
 #[path = "app/panel_input.rs"]
@@ -5751,6 +5753,8 @@ fn local_path_policy_blocks_workspace_escape() {
 #[test]
 fn heading_line_navigation_handles_unicode_and_out_of_range_lines() {
     let source = "标题\r\n第二行\nthird";
+    let line_start_byte =
+        |text: &str, line| char_to_byte(text, editing::char_index_for_line(text, line));
     assert_eq!(line_start_byte(source, 1), 0);
     assert_eq!(&source[line_start_byte(source, 2)..], "第二行\nthird");
     assert_eq!(&source[line_start_byte(source, 3)..], "third");

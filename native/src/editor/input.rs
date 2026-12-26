@@ -2,6 +2,30 @@
 use super::*;
 
 impl EditorSurface {
+    /// A source jump must not place the caret at the end of a neighboring
+    /// paragraph or in a grid editor that interprets column offsets locally.
+    pub(crate) fn jump_needs_source(document: &mut Document, at: usize) -> bool {
+        if document.content.is_empty() {
+            return false;
+        }
+        let view = document.render_view();
+        let block = block_for_char_index(view.source, view.blocks, at);
+        let pos = char_to_byte(view.source, at);
+        if block.range.is_empty() || pos < block.range.start || pos > block.range.end {
+            return true;
+        }
+        let source = &view.source[block.range.clone()];
+        if is_fenced_code_block(source) {
+            // Document line endings are normalized to LF. Only the body is
+            // addressable in writing mode, including its last insertion point.
+            let local = pos - block.range.start;
+            let start = source.find('\n').map_or(source.len() + 1, |n| n + 1);
+            return local < start
+                || fenced_code_content(source).is_some_and(|s| local > start + s.len());
+        }
+        crate::table::starts_with_table(source)
+    }
+
     /// Apply only the leading run of unmodified Tab/Shift+Tab events. Each
     /// command uses the updated full source selection before widgets can replace
     /// it with a literal tab. Other input and IME events retain their order.

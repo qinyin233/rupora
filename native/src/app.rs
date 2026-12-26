@@ -45,6 +45,7 @@ use std::{
 
 mod find;
 mod library;
+mod location;
 mod outline;
 mod palette;
 mod quick_open;
@@ -303,6 +304,7 @@ pub struct RuporaApp {
     external_changes: ExternalChanges,
     command_palette_open: bool,
     quick_open: Option<quick_open::QuickOpen>,
+    line_jump: Option<location::LineJump>,
     command_query: String,
     command_selected: Option<usize>,
     command_focus_requested: bool,
@@ -497,6 +499,7 @@ impl RuporaApp {
             external_changes: ExternalChanges::new(Instant::now()),
             command_palette_open: false,
             quick_open: None,
+            line_jump: None,
             command_query: String::new(),
             command_selected: None,
             command_focus_requested: false,
@@ -1007,6 +1010,7 @@ impl RuporaApp {
             (&bindings.previous_document, AppCommand::PreviousDocument),
             (&bindings.next_document, AppCommand::NextDocument),
             (&bindings.quick_open, AppCommand::QuickOpen),
+            (&bindings.go_to_line, AppCommand::GoToLine),
         ]
         .into_iter()
         .find_map(|(binding, action)| {
@@ -1262,6 +1266,7 @@ impl RuporaApp {
             AppCommand::Replace => self.open_find(FindField::Replacement),
             AppCommand::Palette => self.open_command_palette(),
             AppCommand::QuickOpen => self.open_quick_open(),
+            AppCommand::GoToLine => self.open_line_jump(),
             AppCommand::ShortcutSettings => {
                 self.editor_surface.cancel_focus_request();
                 self.shortcut_draft = Some(self.state.key_bindings.clone());
@@ -2083,10 +2088,7 @@ impl RuporaApp {
             .find(|heading| heading.id == anchor);
         if let Some(target) = target {
             self.activate_document(index);
-            let source = &self.session[index].content;
-            let byte = line_start_byte(source, target.heading.line);
-            let cursor = source[..byte].chars().count();
-            self.queue_editor_selection(cursor..cursor);
+            self.jump_to_line(target.heading.line);
             self.status = format!("已定位到：{}", target.heading.text);
         } else {
             self.status = format!("找不到文档内锚点：#{anchor}");
@@ -2179,6 +2181,7 @@ impl eframe::App for RuporaApp {
                 && focused.is_some_and(|id| {
                     id == palette::query_id()
                         || id == quick_open::query_id()
+                        || id == location::query_id()
                         || id == FindField::Query.id()
                         || id == FindField::Replacement.id()
                         || self
@@ -2517,22 +2520,6 @@ fn prompt_to_save(title: &str) -> MessageDialogResult {
         ))
         .set_buttons(MessageButtons::YesNoCancel)
         .show()
-}
-
-fn line_start_byte(text: &str, one_based_line: usize) -> usize {
-    if one_based_line <= 1 {
-        return 0;
-    }
-    let mut line = 1usize;
-    for (index, byte) in text.bytes().enumerate() {
-        if byte == b'\n' {
-            line += 1;
-            if line == one_based_line {
-                return index + 1;
-            }
-        }
-    }
-    text.len()
 }
 
 fn next_footnote_number(source: &str) -> usize {

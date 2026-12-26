@@ -223,6 +223,16 @@ impl SourceLayout {
         output
     }
 
+    pub(super) fn position(&self, cursor: usize) -> Option<editing::location::Position> {
+        let state = self.state.as_ref()?;
+        let i = state.at(cursor);
+        let line = &state.lines[i];
+        Some(editing::location::Position {
+            line: i + 1,
+            column: (cursor - line.position).min(line.chars) + 1,
+        })
+    }
+
     fn needs_measurement(&self, top: f32, height: f32) -> bool {
         self.state
             .as_ref()
@@ -408,6 +418,15 @@ mod tests {
                             (line.byte, line.position, line.chars, line.height)
                         );
                         assert_eq!(incremental.text(i), expected.text(i));
+                    }
+                    let layout = SourceLayout {
+                        state: Some(incremental),
+                    };
+                    for at in [after[..a].chars().count(), after.chars().count()] {
+                        assert_eq!(
+                            layout.position(at),
+                            Some(editing::location::Position::at(&after, at))
+                        );
                     }
                 }
             }

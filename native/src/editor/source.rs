@@ -19,6 +19,19 @@ pub(super) struct SourcePosition {
 }
 
 impl EditorSurface {
+    pub(crate) fn source_location(&self, document: &Document) -> editing::location::Position {
+        let cursor = self.editor_cursor.map_or(0, |range| range.primary.index.0);
+        if self
+            .source_position
+            .as_ref()
+            .is_some_and(|p| p.token == document.snapshot_token())
+            && let Some(position) = self.source_layout.position(cursor)
+        {
+            return position;
+        }
+        editing::location::Position::at(&document.content, cursor)
+    }
+
     fn track_source_position(
         &mut self,
         ui: &Ui,
