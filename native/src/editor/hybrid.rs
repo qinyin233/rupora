@@ -823,7 +823,7 @@ impl EditorSurface {
                                                 ));
                                                 state.store(ui.ctx(), editor_id);
                                             }
-                                            if pending_local_cursor.is_some() {
+                                            if pending_local_cursor.is_some() && !options.keep_selection_visible {
                                                 ui.memory_mut(|memory| {
                                                     memory.request_focus(editor_id)
                                                 });
@@ -968,6 +968,9 @@ impl EditorSurface {
                                                         &runs,
                                                         palette,
                                                     );
+                                                }
+                                                if options.keep_selection_visible {
+                                                    paint_inactive_selection(ui, &output);
                                                 }
                                                 if output.response.has_focus() {
                                                     let accessible_remainder =

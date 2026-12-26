@@ -87,8 +87,11 @@ impl RuporaApp {
                             )
                             .command_clicked()
                         {
-                            self.find_open = !self.find_open;
-                            self.find_focus_requested = self.find_open;
+                            if self.find_open {
+                                self.close_find();
+                            } else {
+                                self.open_find(FindField::Query);
+                            }
                         }
                         let tooltip = format!("保存  {}", self.state.key_bindings.save);
                         let save = if width >= 640.0 {
@@ -457,8 +460,7 @@ impl RuporaApp {
                     .on_hover_text(&self.state.key_bindings.find)
                     .command_clicked()
                 {
-                    self.find_open = true;
-                    self.find_focus_requested = true;
+                    self.open_find(FindField::Query);
                 }
                 if ui
                     .button("命令")
@@ -509,6 +511,61 @@ impl RuporaApp {
             .inner
     }
 
+    fn find_field(&mut self, ui: &mut Ui, field: FindField, width: f32) -> egui::Response {
+        let (value, hint) = match field {
+            FindField::Query => (&mut self.find_query, "查找内容"),
+            FindField::Replacement => (&mut self.replace_query, "替换为"),
+        };
+        let response = ui.add_sized(
+            [width, 30.0],
+            TextEdit::singleline(value)
+                .id(field.id())
+                .hint_text(hint)
+                .return_key(None),
+        );
+        crate::editor_buffer::set_accessible_label(ui.ctx(), field.id(), hint);
+        if self.find_focus_requested == Some(field) {
+            self.find_focus_requested = None;
+            response.request_focus();
+            let mut state = TextEdit::load_state(ui.ctx(), field.id()).unwrap_or_default();
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(0),
+                CCursor::new(value.chars().count()),
+            )));
+            state.store(ui.ctx(), field.id());
+        }
+        // Keep the text field focused. Forwarding Enter to the newly selected
+        // document range would replace a match with a newline.
+        if response.has_focus()
+            && let Some((modifiers, repeat)) = ui.input_mut(|input| {
+                let (modifiers, repeat) = input.events.iter().find_map(|event| match event {
+                    egui::Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        repeat,
+                        ..
+                    } => Some((*modifiers, *repeat)),
+                    _ => None,
+                })?;
+                input.consume_key(modifiers, Key::Enter);
+                Some((modifiers, repeat))
+            })
+            && !modifiers.command
+            && !modifiers.ctrl
+            && !modifiers.alt
+        {
+            if field == FindField::Replacement && !modifiers.shift {
+                if !repeat {
+                    self.replace_current();
+                }
+            } else {
+                self.find_match(!modifiers.shift);
+            }
+        }
+        response
+    }
+
     pub(super) fn find_bar(&mut self, root: &mut Ui) {
         if !self.find_open {
             return;
@@ -524,20 +581,7 @@ impl RuporaApp {
                 let field_width = (ui.available_width() - 278.0).clamp(110.0, 360.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("查找").size(13.0));
-                    let response = ui.add_sized(
-                        [field_width, 30.0],
-                        TextEdit::singleline(&mut self.find_query).hint_text("查找内容"),
-                    );
-                    if self.find_focus_requested {
-                        self.editor_surface.cancel_focus_request();
-                        response.request_focus();
-                        self.find_focus_requested = false;
-                    }
-                    if response.lost_focus()
-                        && ui.input_mut(|input| input.consume_key(input.modifiers, Key::Enter))
-                    {
-                        self.find_match(!ui.input(|input| input.modifiers.shift));
-                    }
+                    let query = self.find_field(ui, FindField::Query, field_width);
                     for (icon, forward, label) in [
                         (AppIcon::ArrowUp, false, "上一个匹配项 · Shift+Enter"),
                         (AppIcon::ArrowDown, true, "下一个匹配项 · Enter"),
@@ -551,21 +595,19 @@ impl RuporaApp {
                             .command_clicked()
                         {
                             self.find_match(forward);
+                            query.request_focus();
                         }
                     }
                     ui.checkbox(&mut self.find_match_case, "区分大小写");
                     if app_icon_button(ui, AppIcon::Close, false, "关闭查找", palette)
                         .command_clicked()
                     {
-                        self.find_open = false;
+                        self.close_find();
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("替换").size(13.0));
-                    ui.add_sized(
-                        [field_width, 30.0],
-                        TextEdit::singleline(&mut self.replace_query).hint_text("替换为"),
-                    );
+                    let replacement = self.find_field(ui, FindField::Replacement, field_width);
                     let can_replace = !self.find_query.is_empty();
                     if ui
                         .add_enabled(
@@ -575,6 +617,7 @@ impl RuporaApp {
                         .command_clicked()
                     {
                         self.replace_current();
+                        replacement.request_focus();
                     }
                     if ui
                         .add_enabled(
@@ -584,6 +627,7 @@ impl RuporaApp {
                         .command_clicked()
                     {
                         self.replace_all_matches();
+                        replacement.request_focus();
                     }
                 });
             });

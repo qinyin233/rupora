@@ -1420,6 +1420,161 @@ fn mixed_order_drop_opens_file_after_typing_once() {
 }
 
 #[test]
+fn repeated_find_navigation_keeps_keyboard_input_out_of_the_document_until_escape() {
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        app.session[0].content = "🙂甲乙\n\n甲乙".into();
+        app.session[0].update_after_edit();
+        let original = app.session[0].snapshot();
+        app.queue_editor_selection(0..0);
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let send = |app: &mut RuporaApp, events| {
+            shortcut_editor_frame(app, &ctx, events);
+            drain_ordered_input(app, &ctx);
+        };
+        send(&mut app, vec![]);
+        send(&mut app, vec![command_key(Key::F)]);
+        let field = ctx.memory(|mem| mem.focused()).expect("find field");
+        send(&mut app, vec![egui::Event::Text("甲乙".into())]);
+        for (trigger, expected) in [
+            (key(Key::Enter, egui::Modifiers::NONE), 1..3),
+            (key(Key::Enter, egui::Modifiers::NONE), 5..7),
+            (key(Key::Enter, egui::Modifiers::SHIFT), 1..3),
+            (key(Key::F3, egui::Modifiers::SHIFT), 5..7),
+        ] {
+            send(&mut app, vec![trigger]);
+            assert_eq!(app.session[0].snapshot(), original, "{mode:?}");
+            assert_eq!(app.active_selection(0), expected, "{mode:?}");
+            assert_eq!(ctx.memory(|mem| mem.focused()), Some(field), "{mode:?}");
+        }
+        send(&mut app, vec![command_key(Key::H)]);
+        send(&mut app, vec![egui::Event::Text("替换词".into())]);
+        assert_eq!(app.replace_query, "替换词");
+        assert_eq!(app.find_query, "甲乙");
+        assert_eq!(app.session[0].snapshot(), original);
+        send(&mut app, vec![key(Key::Escape, egui::Modifiers::NONE)]);
+        assert!(!app.find_open);
+        assert_eq!(
+            ctx.memory(|mem| mem.focused()),
+            app.editor_surface.widget_id()
+        );
+        assert_eq!(app.active_selection(0), 5..7);
+        send(&mut app, vec![egui::Event::Text("新".into())]);
+        assert_eq!(app.session[0].content, "🙂甲乙\n\n新", "{mode:?}");
+        app.undo_active();
+        assert_eq!(app.session[0].content, original.text());
+        assert!(!app.session[0].can_undo());
+    }
+}
+
+#[test]
+fn enter_in_replace_field_does_one_edit_per_press_and_preserves_feedback() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.session[0].content = "书店🙂书店".into();
+    app.session[0].update_after_edit();
+    app.find_query = "书店".to_owned();
+    app.replace_query = "书屋".to_owned();
+    app.queue_editor_selection(0..2);
+    app.open_find(FindField::Replacement);
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    for repeat in [false, true] {
+        let enter = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            modifiers: egui::Modifiers::NONE,
+            pressed: true,
+            repeat,
+        };
+        shortcut_editor_frame(&mut app, &ctx, vec![enter]);
+        drain_ordered_input(&mut app, &ctx);
+        assert_eq!(app.session[0].content, "书屋🙂书店");
+        assert_eq!(app.active_selection(0), 3..5);
+        assert_eq!(app.status, "已替换 1 处");
+        assert!(ctx.memory(|mem| mem.has_focus(FindField::Replacement.id())));
+    }
+    app.undo_active();
+    assert_eq!(app.session[0].content, "书店🙂书店");
+    assert!(!app.session[0].can_undo());
+}
+
+#[test]
+fn find_controls_fit_the_minimum_window_beside_a_wide_library() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.open_find(FindField::Query);
+    app.find_query = "很长的查找词🙂".repeat(40);
+    app.replace_query = "替换".repeat(40);
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    for dark in [false, true] {
+        app.state.dark = dark;
+        apply_theme(&ctx, dark);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                Panel::left("wide-library")
+                    .exact_size(320.0)
+                    .show(ui, |_| {});
+                app.find_bar(ui);
+            },
+        );
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let mut bounds = Vec::new();
+        for name in [
+            "查找内容",
+            "替换为",
+            "上一个匹配项",
+            "下一个匹配项",
+            "区分大小写",
+            "关闭",
+            "替换",
+            "全部替换",
+        ] {
+            let node = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(name)
+                        && (name != "替换" || node.role() == egui::accesskit::Role::Button)
+                })
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let rect = node.1.bounds().unwrap();
+            assert!(rect.x0 >= 320.0 && rect.x1 <= 820.0, "{name}: {rect:?}");
+            for previous in &bounds {
+                assert!(
+                    rect.intersect(*previous).area() <= 0.0,
+                    "{name}: {rect:?} {previous:?}"
+                );
+            }
+            bounds.push(rect);
+        }
+    }
+}
+
+#[test]
 fn mixed_order_find_query_and_enter_do_not_replace_a_match() {
     for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
         let directory = tempfile::tempdir().unwrap();
@@ -2235,8 +2390,7 @@ fn middle_format_shortcut_keeps_window_and_pointer_events_on_the_original_route(
         match scenario {
             "popup" => egui::Popup::open_id(&ctx, egui::Id::new("existing-menu")),
             "find" => {
-                app.find_open = true;
-                app.find_focus_requested = true;
+                app.open_find(FindField::Query);
             }
             "pointer" => input
                 .events
@@ -3981,8 +4135,7 @@ fn source_audit_find_enter_does_not_replace_the_match_with_a_newline() {
     app.editor_surface
         .select_cursor(CCursorRange::one(CCursor::new(0)));
     app.state.view_mode = ViewMode::Edit;
-    app.find_open = true;
-    app.find_focus_requested = true;
+    app.open_find(FindField::Query);
     app.find_query = "EP".to_owned();
     let context = Context::default();
     install_fonts(&context);

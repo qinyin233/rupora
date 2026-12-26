@@ -180,8 +180,10 @@ RUPORA 原生编辑与布局 ── 可逆视觉投影 ── Markdown 源码
 | `Ctrl + Home` / `Ctrl + End` | 写作模式定位全文首尾；加 `Shift` 扩展选区 |
 | `PageUp` / `PageDown` | 写作模式跨段翻页；加 `Shift` 扩展选区 |
 | `Ctrl/Cmd + Shift + Z` / `Ctrl/Cmd + Y` | 重做 |
-| `Ctrl/Cmd + F` | 查找 |
-| `Ctrl/Cmd + H` | 查找与替换 |
+| `Ctrl/Cmd + F` | 打开查找并选中原有查找词 |
+| `Ctrl/Cmd + H` | 已有查找词时进入替换框，否则先输入查找词 |
+| `Enter` / `Shift + Enter` | 查找框中跳到下一处 / 上一处。替换框中按回车替换当前匹配并继续查找 |
+| `Esc` | 关闭查找并回到当前选区 |
 | `F3` / `Shift + F3` | 下一个 / 上一个匹配 |
 | `Ctrl/Cmd + B` | 粗体 |
 | `Ctrl/Cmd + I` | 斜体 |

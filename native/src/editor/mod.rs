@@ -38,6 +38,36 @@ pub(crate) struct EditorOptions<'a> {
     pub mode: ViewMode,
     pub dark: bool,
     pub base_path: &'a Path,
+    /// A find field owns keyboard input while the document reveals the match.
+    pub keep_selection_visible: bool,
+}
+
+fn paint_inactive_selection(ui: &Ui, output: &egui::text_edit::TextEditOutput) {
+    let Some(cursor) = text_edit_cursor_after_input(output) else {
+        return;
+    };
+    if output.response.has_focus() || cursor.is_empty() {
+        return;
+    }
+    let galley = &output.galley;
+    let [start, end] = cursor
+        .sorted_cursors()
+        .map(|c| galley.layout_from_cursor(c));
+    let color = ui.visuals().selection.stroke.color.gamma_multiply(0.25);
+    let painter = ui.painter().with_clip_rect(output.text_clip_rect);
+    for index in start.row..=end.row {
+        let row = &galley.rows[index];
+        let mut rect = row.rect().translate(output.galley_pos.to_vec2());
+        if index == end.row {
+            rect.max.x = rect.min.x + row.x_offset(end.column);
+        }
+        if index == start.row {
+            rect.min.x += row.x_offset(start.column);
+        }
+        if rect.is_positive() {
+            painter.rect_filled(rect, 2.0, color);
+        }
+    }
 }
 
 pub(crate) enum EditorCommand {

@@ -79,6 +79,21 @@ enum InputShortcut {
     FindNext(bool),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindField {
+    Query,
+    Replacement,
+}
+
+impl FindField {
+    fn id(self) -> egui::Id {
+        egui::Id::new(match self {
+            Self::Query => "find-query",
+            Self::Replacement => "replace-query",
+        })
+    }
+}
+
 struct OrderedInputStage {
     events: Vec<egui::Event>,
     command: Option<InputShortcut>,
@@ -271,7 +286,7 @@ pub struct RuporaApp {
     find_query: String,
     replace_query: String,
     find_match_case: bool,
-    find_focus_requested: bool,
+    find_focus_requested: Option<FindField>,
     workspace: Option<Workspace>,
     external_changes: ExternalChanges,
     command_palette_open: bool,
@@ -453,7 +468,7 @@ impl RuporaApp {
             find_query: String::new(),
             replace_query: String::new(),
             find_match_case: false,
-            find_focus_requested: false,
+            find_focus_requested: None,
             workspace,
             external_changes: ExternalChanges::new(Instant::now()),
             command_palette_open: false,
@@ -989,7 +1004,10 @@ impl RuporaApp {
             let mut actions = Vec::new();
             input.events.retain(|event| {
                 if let Some(action) = self.input_shortcut_action(event, document_editing) {
-                    let keep_native_escape = matches!(action, InputShortcut::Escape);
+                    // Closing find returns focus to the active editor. A second
+                    // Escape there would immediately deactivate its block.
+                    let keep_native_escape =
+                        matches!(action, InputShortcut::Escape) && !self.find_open;
                     actions.push(action);
                     keep_native_escape
                 } else {
@@ -1011,7 +1029,7 @@ impl RuporaApp {
                 .editor_surface
                 .widget_id()
                 .is_some_and(|id| ctx.memory(|memory| memory.focused()) == Some(id))
-            && !(self.find_open && self.find_focus_requested)
+            && self.find_focus_requested.is_none()
             && !self.command_palette_open
             && !self.shortcut_settings_open
             && self.external_diff_view.is_none()
@@ -1115,7 +1133,7 @@ impl RuporaApp {
                 if self.command_palette_open {
                     self.command_palette_open = false;
                 } else if self.find_open {
-                    self.find_open = false;
+                    self.close_find();
                 }
                 return;
             }
@@ -1127,10 +1145,8 @@ impl RuporaApp {
         };
         match action {
             ShortcutAction::Command(command) => self.execute(command),
-            ShortcutAction::Find | ShortcutAction::Replace => {
-                self.find_open = true;
-                self.find_focus_requested = true;
-            }
+            ShortcutAction::Find => self.open_find(FindField::Query),
+            ShortcutAction::Replace => self.open_find(FindField::Replacement),
             ShortcutAction::Palette => {
                 self.command_palette_open = true;
                 self.command_focus_requested = true;
@@ -1576,6 +1592,27 @@ impl RuporaApp {
         self.status = format!("已跳转到第 {one_based_line} 行");
     }
 
+    fn open_find(&mut self, field: FindField) {
+        self.find_open = true;
+        self.find_focus_requested = Some(if self.find_query.is_empty() {
+            FindField::Query
+        } else {
+            field
+        });
+    }
+
+    fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_focus_requested = None;
+        if self.state.view_mode != ViewMode::Preview && self.session.active_id().is_some() {
+            let cursor = self
+                .editor_surface
+                .cursor()
+                .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+            self.editor_surface.select_cursor(cursor);
+        }
+    }
+
     fn find_match(&mut self, forward: bool) {
         let Some(index) = self.session.active_index() else {
             return;
@@ -1617,21 +1654,28 @@ impl RuporaApp {
             return;
         };
         let selection = self.active_selection(index);
-        if editing::selection_matches(
+        if !editing::selection_matches(
             &self.session[index].content,
             selection.clone(),
             &self.find_query,
             self.find_match_case,
         ) {
-            let mut cursor = selection.clone();
+            self.find_match(true);
+            return;
+        }
+        let mut cursor = selection.clone();
+        let changed =
             self.session[index].edit(EditKind::Replace, Some(selection.clone()), |content| {
                 cursor = editing::replace_range(content, selection, &self.replace_query);
                 Some(cursor.clone())
             });
-            self.finish_document_edit(self.session[index].id(), Some(cursor));
-            self.status = "已替换 1 处".to_owned();
-        }
+        self.finish_document_edit(self.session[index].id(), Some(cursor));
         self.find_match(true);
+        self.status = if changed {
+            "已替换 1 处".to_owned()
+        } else {
+            "替换内容相同，文稿未变化".to_owned()
+        };
     }
 
     fn replace_all_matches(&mut self) {
@@ -2396,6 +2440,11 @@ impl RuporaApp {
                 mode,
                 dark: self.state.dark,
                 base_path: &base_path,
+                keep_selection_visible: self.find_open
+                    && ui.memory(|memory| {
+                        memory.has_focus(FindField::Query.id())
+                            || memory.has_focus(FindField::Replacement.id())
+                    }),
             },
         );
         let document_id = self.session[index].id();

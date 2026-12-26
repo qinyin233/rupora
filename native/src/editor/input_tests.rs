@@ -28,6 +28,7 @@ fn reference_link_previews_expose_resolved_accessible_text() {
                     EditorOptions {
                         mode,
                         dark: false,
+                        keep_selection_visible: false,
                         base_path: Path::new("."),
                     },
                 );
@@ -75,6 +76,7 @@ fn cross_block_ime_commit_keeps_following_text_and_history() {
                     EditorOptions {
                         mode: ViewMode::Hybrid,
                         dark: false,
+                        keep_selection_visible: false,
                         base_path: Path::new("."),
                     },
                 );

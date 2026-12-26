@@ -67,6 +67,7 @@ fn frame(
                 EditorOptions {
                     mode,
                     dark: false,
+                    keep_selection_visible: false,
                     base_path: Path::new("."),
                 },
             );

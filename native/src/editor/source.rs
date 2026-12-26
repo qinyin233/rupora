@@ -78,7 +78,9 @@ impl EditorSurface {
                             };
                             state.cursor.set_char_range(Some(cursor_range));
                             state.store(ui.ctx(), editor_id);
-                            ui.memory_mut(|memory| memory.request_focus(editor_id));
+                            if !options.keep_selection_visible {
+                                ui.memory_mut(|memory| memory.request_focus(editor_id));
+                            }
                             self.editor_cursor = Some(cursor_range);
                         }
                         let input_action = editor_input_action(ui);
@@ -135,6 +137,9 @@ impl EditorSurface {
                             ui.scroll_to_rect(caret, None);
                         }
                         set_accessible_label(ui.ctx(), editor_id, "Markdown 源码编辑区");
+                        if options.keep_selection_visible {
+                            paint_inactive_selection(ui, &output);
+                        }
                         let mut before_content = editor_buffer.take_before();
                         drop(editor_buffer);
                         output.response.context_menu(|ui| {
