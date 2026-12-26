@@ -10,19 +10,21 @@ impl EditorSurface {
         effects: &mut EditorOutput,
         scroll_offset: Option<f32>,
     ) -> PaneScroll {
+        self.render_cache.begin_frame();
         let viewport_height = ui.available_height();
         let document_id = document.id();
         let view = document.render_view();
         let source = view.source;
         let references = view.references;
         let blocks = view.blocks;
-        let scroll_to_block = if options.mode == ViewMode::Preview {
-            self.pending_editor_cursor
-                .take()
-                .map(|cursor| block_for_char_index(source, blocks, cursor.primary.index.0).id)
+        let split = options.mode == ViewMode::Split;
+        let requested = if split {
+            self.split_preview_cursor.take()
         } else {
-            None
+            self.pending_editor_cursor.take()
         };
+        let scroll_to_block =
+            requested.map(|cursor| block_for_char_index(source, blocks, cursor.primary.index.0).id);
         let base_path = options.base_path;
         let prepared_document =
             self.render_cache
@@ -31,7 +33,11 @@ impl EditorSurface {
         let palette = app_palette(options.dark);
         let mut task_toggle = None;
         let mut clicked_destination = None;
-        let mut scroll_area = ScrollArea::vertical().id_salt(("preview-scroll", document_id));
+        let mut scroll_area = ScrollArea::vertical()
+            .id_salt(("preview-scroll", document_id))
+            // A resize correction must use the same frame's measured offset.
+            // Smooth wheel deltas continue to come from egui input.
+            .animated(false);
         if let Some(offset) = scroll_offset {
             scroll_area = scroll_area.vertical_scroll_offset(offset);
         }
@@ -44,15 +50,20 @@ impl EditorSurface {
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.set_width(page_layout.content_width);
                         ui.set_min_height(page_layout.min_content_height);
-                        for block in blocks {
+                        let mut viewport = prepared_document.viewport(
+                            ui,
+                            viewport_height,
+                            BlockPane::Preview,
+                            scroll_to_block,
+                            dark,
+                            base_path,
+                        );
+                        if scroll_to_block.is_some() || scroll_offset.is_some() {
+                            viewport.cancel_restore();
+                        }
+                        while let Some((_, block, prepared)) = viewport.next(ui) {
+                            let start = ui.next_widget_position().y;
                             let source_block = &source[block.range.clone()];
-                            let prepared = prepared_document.block(
-                                ui.ctx(),
-                                block,
-                                ui.available_width(),
-                                dark,
-                                base_path,
-                            );
                             let preview_source = prepared.preview_source();
                             let code = fenced_code_content(source_block);
                             let preview = prepared.show(ui);
@@ -72,8 +83,45 @@ impl EditorSurface {
                                     &references,
                                 );
                             }
-                            if scroll_to_block == Some(block.id) {
-                                ui.scroll_to_rect(preview.rect, Some(Align::Min));
+                            if let Some(cursor) = requested
+                                && scroll_to_block == Some(block.id)
+                            {
+                                // A tall code block or paragraph can span many screens.
+                                // Follow the projected row containing the source cursor.
+                                let clip = ui.clip_rect();
+                                let target = if preview.rect.height() >= clip.height()
+                                    && !prepared.is_generated()
+                                    && let NativePointerMapping::Text(text) = &preview.mapping
+                                {
+                                    let start = source[..block.range.start].chars().count();
+                                    text.caret_rect(
+                                        source_block,
+                                        cursor.primary.index.0.saturating_sub(start),
+                                    )
+                                } else {
+                                    preview.rect
+                                };
+                                let visible = target.top() >= clip.top() - 1.0
+                                    && (target.bottom() <= clip.bottom() + 1.0
+                                        || target.height() >= clip.height()
+                                            && target.top() < clip.bottom());
+                                if !split || !visible {
+                                    let align = if split && target.height() < clip.height() {
+                                        Align::Center
+                                    } else {
+                                        Align::Min
+                                    };
+                                    ui.scroll_to_rect(target, Some(align));
+                                }
+                                // Measuring nearby paragraphs may shift a distant jump.
+                                // Retry against the new positions until the target is visible.
+                                if !visible && clip.height() > 0.0 {
+                                    if split {
+                                        self.split_preview_cursor = requested;
+                                    } else {
+                                        self.pending_editor_cursor = requested;
+                                    }
+                                }
                             }
                             if response.clicked()
                                 && let Some(position) = response.interact_pointer_pos()
@@ -110,6 +158,7 @@ impl EditorSurface {
                                 );
                             }
                             ui.add_space(12.0);
+                            viewport.finish_block(ui, start, Some(&prepared));
                         }
                         ui.add_space(60.0);
                     });

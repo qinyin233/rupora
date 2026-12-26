@@ -665,7 +665,6 @@ impl EditorSurface {
             self.render_cache
                 .prepare_document(document_id, source, blocks, references.clone());
         let dark = options.dark;
-        let screen_reader = ui.ctx().options(|options| options.screen_reader);
 
         let mut pending_source_cursor = self.pending_editor_cursor.take();
         if let Some(cursor_range) = pending_source_cursor {
@@ -704,6 +703,7 @@ impl EditorSurface {
 
         ScrollArea::vertical()
             .id_salt(("hybrid-scroll", document_id))
+            .animated(false)
             .show(ui, |ui| {
                 let page_layout = document_page_layout(ui.available_width(), viewport_height);
                 ui.add_space(page_layout.top_margin);
@@ -715,28 +715,22 @@ impl EditorSurface {
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                 ui.set_width(page_layout.content_width);
                                 ui.set_min_height(page_layout.min_content_height);
-                                for (block_index, block) in blocks.iter().enumerate() {
+                                let mut viewport = prepared_document.viewport(
+                                    ui,
+                                    viewport_height,
+                                    BlockPane::Writing,
+                                    active_id,
+                                    dark,
+                                    base_path,
+                                );
+                                if pending_source_cursor.is_some() {
+                                    viewport.cancel_restore();
+                                }
+                                while let Some((block_index, block, prepared_block)) = viewport.next(ui) {
                                     let source_block = &source[block.range.clone()];
                                     let code_content = fenced_code_content(source_block);
                                     let block_is_code = code_content.is_some();
                                     let block_layout_start = ui.next_widget_position().y;
-                                    let prepared_block = prepared_document.block(ui.ctx(), block, ui.available_width(), dark, base_path);
-                                    let block_height = prepared_block.estimated_height();
-                                    let predicted_rect = egui::Rect::from_min_size(
-                                        egui::pos2(ui.min_rect().left(), block_layout_start),
-                                        egui::vec2(ui.available_width(), block_height),
-                                    );
-                                    let prefetch_rect = ui
-                                        .clip_rect()
-                                        .expand2(egui::vec2(0.0, viewport_height.max(200.0)));
-                                    if !screen_reader
-                                        && Some(block.id) != active_id
-                                        && !prefetch_rect.intersects(predicted_rect)
-                                    {
-                                        ui.add_space(block_height);
-                                        continue;
-                                    }
-
                                     let generated_preview = prepared_block.is_generated();
                                     let preview_range = block.range.clone();
                                     let preview_source = prepared_block.preview_source();
@@ -985,11 +979,17 @@ impl EditorSurface {
                                                 if options.keep_selection_visible {
                                                     paint_inactive_selection(ui, &output);
                                                 }
-                                                if output.response.has_focus() {
+                                                let accessible = set_accessible_label(
+                                                    ui.ctx(),
+                                                    editor_id,
+                                                    format!(
+                                                        "从第 {} 行开始的所见即所得编辑块",
+                                                        block.line
+                                                    ),
+                                                );
+                                                if accessible && output.response.has_focus() {
                                                     let accessible_remainder =
-                                                        accessible_document_remainder(
-                                                            source, blocks, block.id, &references,
-                                                        );
+                                                        prepared_document.accessible_remainder(block.id);
                                                     append_accessible_text_runs(
                                                         ui,
                                                         editor_id,
@@ -998,14 +998,6 @@ impl EditorSurface {
                                                         output.response.rect,
                                                     );
                                                 }
-                                                set_accessible_label(
-                                                    ui.ctx(),
-                                                    editor_id,
-                                                    format!(
-                                                        "从第 {} 行开始的所见即所得编辑块",
-                                                        block.line
-                                                    ),
-                                                );
                                                 let visual_cursor_after =
                                                     text_edit_cursor_after_input(&output);
                                                 if pending_local_cursor.is_some()
@@ -1421,7 +1413,7 @@ impl EditorSurface {
                                             active_editor_rect = Some(editor_frame.response.rect);
                                             if pending_local_cursor.is_some() {
                                                 let target = pending_scroll_rect.unwrap_or(editor_frame.response.rect);
-                                                ui.scroll_to_rect(target, None);
+                                                reveal_caret(ui, target);
                                                 // Nearby virtualized blocks gain their measured
                                                 // heights during the jump. Keep following the caret
                                                 // until it is actually inside the viewport.
@@ -1572,13 +1564,11 @@ impl EditorSurface {
                                     } else {
                                         ui.add_space(8.0);
                                     }
-                                    let measured_height =
-                                        (ui.next_widget_position().y - block_layout_start).max(1.0);
-                                    // Editing reveals cursor-dependent Markdown markers. Its
-                                    // measured height is not an inactive preview measurement.
-                                    if Some(block.id) != active_id {
-                                        prepared_block.remember_height(measured_height);
-                                    }
+                                    viewport.finish_block(
+                                        ui,
+                                        block_layout_start,
+                                        (Some(block.id) != active_id).then_some(&prepared_block),
+                                    );
                                 }
                                 ui.add_space(60.0);
                             });

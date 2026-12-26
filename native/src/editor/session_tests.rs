@@ -50,13 +50,28 @@ fn frame(
     mode: ViewMode,
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, EditorOutput) {
+    frame_at_size(
+        surface,
+        document,
+        ctx,
+        mode,
+        events,
+        egui::vec2(WIDTH, 800.0),
+    )
+}
+
+fn frame_at_size(
+    surface: &mut EditorSurface,
+    document: &mut Document,
+    ctx: &Context,
+    mode: ViewMode,
+    events: Vec<egui::Event>,
+    size: egui::Vec2,
+) -> (egui::FullOutput, EditorOutput) {
     let mut effects = EditorOutput::default();
     let output = ctx.run_ui(
         egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(WIDTH, 800.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
             ..Default::default()
         },
@@ -652,4 +667,366 @@ fn split_preview_observes_same_frame_input_and_deferred_history_in_order() {
     assert_eq!(document.content, "BASEY");
     assert_eq!(effects.notice, "没有可重做的操作");
     assert_split_preview(&output, "BASEY");
+}
+
+/// Inspect the actual line inside the clip. The source widget paints one
+/// galley containing the entire document, including all offscreen text.
+fn visible_text_position(
+    output: &egui::FullOutput,
+    target: &str,
+    x: Range<f32>,
+) -> Option<egui::Pos2> {
+    fn position(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        target: &str,
+        x: &Range<f32>,
+    ) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) => {
+                let source = &text.galley.job.text;
+                let offset = source[..source.find(target)?].chars().count();
+                let rect = text
+                    .galley
+                    .pos_from_cursor(CCursor::new(offset))
+                    .translate(text.pos.to_vec2());
+                (x.contains(&rect.center().x) && clip.contains(rect.center()))
+                    .then_some(rect.center())
+            }
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .find_map(|item| position(item, clip, target, x)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| position(&shape.shape, shape.clip_rect, target, &x))
+}
+
+#[test]
+fn long_previews_reach_the_requested_paragraph_without_painting_the_whole_document() {
+    let source = (0..1200)
+        .map(|i| match i % 5 {
+            0 if i > 0 => format!("## Section {i}"),
+            1 => format!("{}\n\n~~~rust\nlet item = {i};\n~~~", "中文段落".repeat(70)),
+            2 => format!("| key | value |\n| --- | --- |\n| row | {i} |"),
+            _ => format!("Paragraph {i:04} and some **strong** text."),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut document = document(&source);
+    let mut surface = EditorSurface::default();
+    surface.bind_document(Some(&document), bookmark(0..0));
+    let ctx = context();
+    ctx.enable_accesskit();
+    for target in [
+        "Paragraph 0000",
+        "Paragraph 0789",
+        "Paragraph 1199",
+        "Paragraph 0003",
+    ] {
+        let at = source[..source.find(target).unwrap()].chars().count();
+        surface.queue_editor_selection(at..at);
+        for _ in 0..4 {
+            frame(&mut surface, &mut document, &ctx, ViewMode::Preview, vec![]);
+        }
+        let (output, _) = frame(&mut surface, &mut document, &ctx, ViewMode::Preview, vec![]);
+        let nodes = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .len();
+        assert!(
+            surface.pending_editor_cursor.is_none(),
+            "scroll kept following {target}"
+        );
+        assert!(nodes < 240, "built {nodes} nodes for a single screen");
+        assert!(output.shapes.len() < 240);
+        assert!(
+            visible_text_position(&output, target, 0.0..WIDTH).is_some(),
+            "missing {target} after navigation"
+        );
+    }
+    assert_eq!(document.content, source);
+}
+
+#[test]
+fn writing_accessibility_follows_focus_and_offscreen_edits_when_enabled_mid_session() {
+    let source = format!("First\n\n{}Last **paragraph**", "Middle\n\n".repeat(200));
+    let mut document = document(&source);
+    let mut surface = EditorSurface::default();
+    surface.bind_document(Some(&document), bookmark(0..0));
+    let ctx = context();
+    let (out, _) = frame(&mut surface, &mut document, &ctx, ViewMode::Hybrid, vec![]);
+    assert!(out.platform_output.accesskit_update.is_none());
+    ctx.enable_accesskit();
+    let read = |surface: &mut EditorSurface, document: &mut Document| {
+        let (out, _) = frame(surface, document, &ctx, ViewMode::Hybrid, vec![]);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        tree.nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::TextRun)
+            .filter_map(|(_, node)| node.value())
+            .collect::<String>()
+    };
+    assert!(read(&mut surface, &mut document).contains("Last paragraph"));
+    document.edit(EditKind::Replace, None, |source| {
+        source.push_str(" with an update");
+        None
+    });
+    let text = read(&mut surface, &mut document);
+    assert!(text.contains("Last paragraph with an update"));
+    let end = document.content.chars().count();
+    surface.queue_editor_selection(end..end);
+    assert!(read(&mut surface, &mut document).contains("First"));
+}
+
+#[test]
+fn preview_checkbox_after_a_distant_jump_changes_only_the_target_and_undo_restores_it() {
+    let source = format!(
+        "- [ ] First\n\n{}- [ ] Last task",
+        "Text paragraph\n\n".repeat(700)
+    );
+    let mut document = document(&source);
+    let mut surface = EditorSurface::default();
+    let at = source.chars().count();
+    surface.bind_document(Some(&document), bookmark(at..at));
+    let ctx = context();
+    for _ in 0..4 {
+        frame(&mut surface, &mut document, &ctx, ViewMode::Preview, vec![]);
+    }
+    let (out, _) = frame(&mut surface, &mut document, &ctx, ViewMode::Preview, vec![]);
+    let pos = out
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else {
+                return None;
+            };
+            if !text.galley.job.text.contains("Last task") {
+                return None;
+            }
+            let pos = text.pos
+                + text
+                    .galley
+                    .pos_from_cursor(CCursor::new(0))
+                    .center()
+                    .to_vec2()
+                + egui::vec2(3., 0.);
+            shape.clip_rect.contains(pos).then_some(pos)
+        })
+        .expect("last checkbox in the visible viewport");
+    for pressed in [true, false] {
+        frame(
+            &mut surface,
+            &mut document,
+            &ctx,
+            ViewMode::Preview,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(document.content, source.replace("[ ] Last", "[x] Last"));
+    document.undo().unwrap();
+    assert_eq!(document.content, source);
+}
+
+#[test]
+fn split_panes_follow_keyboard_jumps_with_the_pointer_parked_in_either_pane() {
+    let source = (0..440)
+        .map(|i| format!("Section {i:03} and some **long words** to wrap in a narrow view."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut doc = document(&source);
+    let mut surface = EditorSurface::default();
+    surface.bind_document(Some(&doc), bookmark(0..0));
+    let ctx = context();
+    let size = egui::vec2(820., 560.);
+    for (target, x) in [
+        ("Section 387", 720.),
+        ("Section 020", 150.),
+        ("Section 439", 720.),
+    ] {
+        let at = source.find(target).unwrap();
+        surface.queue_editor_selection(at..at);
+        let mut output = egui::FullOutput::default();
+        for _ in 0..6 {
+            (output, _) = frame_at_size(
+                &mut surface,
+                &mut doc,
+                &ctx,
+                ViewMode::Split,
+                vec![egui::Event::PointerMoved(egui::pos2(x, 140.))],
+                size,
+            );
+        }
+        for side in [0.0..410.0, 410.0..820.0] {
+            assert!(
+                visible_text_position(&output, target, side.clone()).is_some(),
+                "missed {target} on {side:?}"
+            );
+        }
+        assert!(surface.split_preview_cursor.is_none());
+    }
+    assert_eq!(source, doc.content);
+}
+
+#[test]
+fn resizing_a_pane_keeps_the_same_wrapped_passage_on_screen() {
+    let source = (0..420)
+        .map(|i| {
+            format!(
+                "Passage {i:03} {}",
+                "A line of prose with **emphasis**. ".repeat(4)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    for mode in [
+        ViewMode::Preview,
+        ViewMode::Hybrid,
+        ViewMode::Edit,
+        ViewMode::Split,
+    ] {
+        let mut doc = document(&source);
+        let mut surface = EditorSurface::default();
+        let ctx = context();
+        surface.bind_document(Some(&doc), bookmark(0..0));
+        let target = "Passage 340";
+        let at = source.find(target).unwrap();
+        surface.queue_editor_selection(at..at);
+        for width in [1000., 510., 940., 420., 1050.] {
+            let mut output = egui::FullOutput::default();
+            for _ in 0..7 {
+                (output, _) = frame_at_size(
+                    &mut surface,
+                    &mut doc,
+                    &ctx,
+                    mode,
+                    vec![],
+                    egui::vec2(width, 640.),
+                );
+            }
+            if mode == ViewMode::Split {
+                assert!(
+                    visible_text_position(&output, target, width / 2.0..width).is_some(),
+                    "lost split preview at {width}"
+                );
+            }
+            let right = if mode == ViewMode::Split {
+                width / 2.0
+            } else {
+                width
+            };
+            assert!(
+                visible_text_position(&output, target, 0.0..right).is_some(),
+                "lost {target} in {mode:?} at width {width}"
+            );
+        }
+        assert_eq!(doc.content, source);
+    }
+}
+
+#[test]
+fn split_wheel_scrolls_in_both_directions_then_yields_to_the_keyboard() {
+    let source = (0..200)
+        .map(|i| format!("Record {i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut doc = document(&source);
+    let mut surface = EditorSurface::default();
+    surface.bind_document(Some(&doc), bookmark(0..0));
+    let ctx = context();
+    for _ in 0..3 {
+        frame(&mut surface, &mut doc, &ctx, ViewMode::Split, vec![]);
+    }
+    for (x, delta, driver) in [
+        (200., -84., super::SplitScrollDriver::Editor),
+        (920., -74., super::SplitScrollDriver::Preview),
+    ] {
+        let from = surface.split_scroll_ratio;
+        let pos = egui::pos2(x, 240.);
+        frame(
+            &mut surface,
+            &mut doc,
+            &ctx,
+            ViewMode::Split,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        for _ in 0..9 {
+            frame(
+                &mut surface,
+                &mut doc,
+                &ctx,
+                ViewMode::Split,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., delta),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        for _ in 0..30 {
+            frame(&mut surface, &mut doc, &ctx, ViewMode::Split, vec![]);
+        }
+        assert_eq!(surface.split_scroll_driver, driver);
+        assert!(surface.split_scroll_ratio > from + 0.04);
+    }
+    let at = source.find("Record 183").unwrap();
+    surface.queue_editor_selection(at..at);
+    let mut output = egui::FullOutput::default();
+    for _ in 0..7 {
+        (output, _) = frame(&mut surface, &mut doc, &ctx, ViewMode::Split, vec![]);
+    }
+    for side in [0.0..WIDTH / 2., WIDTH / 2.0..WIDTH] {
+        assert!(visible_text_position(&output, "Record 183", side).is_some());
+    }
+    assert_eq!(doc.content, source);
+}
+
+#[test]
+fn preview_reveals_the_requested_line_of_a_code_block_taller_than_the_window() {
+    let mut source = String::from("开头 🙂\n\n~~~text\n");
+    for i in 0..320 {
+        source.push_str(&format!("Line {i:03}\n"));
+    }
+    source.push_str("~~~\n\nend");
+    for mode in [ViewMode::Split, ViewMode::Preview] {
+        let mut doc = document(&source);
+        let mut surface = EditorSurface::default();
+        let ctx = context();
+        surface.bind_document(Some(&doc), bookmark(0..0));
+        for target in ["Line 230", "Line 012", "Line 319"] {
+            let at = source[..source.find(target).unwrap()].chars().count();
+            surface.queue_editor_selection(at..at);
+            let mut output = egui::FullOutput::default();
+            for _ in 0..5 {
+                (output, _) = frame(&mut surface, &mut doc, &ctx, mode, vec![]);
+            }
+            let start = if mode == ViewMode::Split {
+                WIDTH / 2.0
+            } else {
+                0.0
+            };
+            assert!(
+                visible_text_position(&output, target, start..WIDTH).is_some(),
+                "lost {target} in {mode:?}"
+            );
+            assert!(
+                surface.pending_editor_cursor.is_none() && surface.split_preview_cursor.is_none()
+            );
+        }
+    }
 }

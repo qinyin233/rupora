@@ -1,0 +1,293 @@
+//! Skip offscreen paragraphs without parsing them or allocating egui widgets.
+//! Keep just the most recent arrangement of heights for each document revision.
+use super::*;
+use std::{cell::Cell, path::PathBuf};
+
+pub(super) struct PageMeasurements {
+    layout: PageLayoutKey,
+    base_directory: PathBuf,
+    heights: Vec<Cell<f32>>,
+    first_visible: Cell<Option<ReadingPosition>>,
+    restore: Cell<Option<(ReadingPosition, u8)>>,
+}
+
+// The index is valid for this document context only. A resize changes the
+// heights but preserves block order, unlike a change to the Markdown.
+#[derive(Clone, Copy)]
+struct ReadingPosition {
+    index: usize,
+    fraction: f32,
+    inset: f32,
+}
+
+pub(crate) struct BlockViewport<'view, 'a> {
+    document: &'view PreparedDocument<'a, 'view>,
+    base_directory: &'a Path,
+    page: Rc<PageMeasurements>,
+    pinned: Option<BlockId>,
+    clip: egui::Rect,
+    index: usize,
+}
+
+impl<'a> PreparedDocument<'a, '_> {
+    pub(crate) fn viewport(
+        &self,
+        ui: &Ui,
+        viewport_height: f32,
+        pane: BlockPane,
+        pinned: Option<BlockId>,
+        dark: bool,
+        base_directory: &'a Path,
+    ) -> BlockViewport<'_, 'a> {
+        let layout = PageLayoutKey {
+            width: ui.available_width().to_bits(),
+            pixels_per_point: ui.ctx().pixels_per_point().to_bits(),
+            dark,
+            pane,
+        };
+        let mut current = self.context.measurements.borrow_mut();
+        let page = if let Some(page) = current.as_ref()
+            && page.layout == layout
+            && page.base_directory == base_directory
+        {
+            page.clone()
+        } else {
+            let heights = self
+                .blocks
+                .iter()
+                .map(|block| {
+                    let key = BlockLayoutKey {
+                        document_id: self.document_id,
+                        block_id: block.id,
+                        page: layout,
+                    };
+                    // Revalidate actual measurements against the full rendering
+                    // dependencies. Unvisited blocks need only a rough extent.
+                    let height = if self.cache.state.borrow().block_heights.contains_key(&key) {
+                        self.prepare_block(ui.ctx(), block, key, base_directory)
+                            .estimated_height()
+                    } else {
+                        let source = &self.source[block.range.clone()];
+                        estimated_hybrid_block_height(
+                            source,
+                            f32::from_bits(layout.width),
+                            is_fenced_code_block(source),
+                        )
+                    };
+                    Cell::new(height)
+                })
+                .collect();
+            let position = current
+                .as_ref()
+                .filter(|old| old.layout.pane == pane)
+                .and_then(|old| {
+                    old.restore
+                        .get()
+                        .map(|(at, _)| at)
+                        .or(old.first_visible.get())
+                });
+            let page = Rc::new(PageMeasurements {
+                layout,
+                base_directory: base_directory.to_owned(),
+                heights,
+                first_visible: Cell::new(None),
+                restore: Cell::new(position.map(|at| (at, 4))),
+            });
+            *current = Some(page.clone());
+            page
+        };
+        page.first_visible.set(None);
+        if ui.input(|input| input.smooth_scroll_delta().y != 0.0) {
+            page.restore.set(None);
+        }
+        let clip = if ui.ctx().options(|options| options.screen_reader) {
+            egui::Rect::EVERYTHING
+        } else {
+            ui.clip_rect()
+                .expand2(egui::vec2(0.0, viewport_height.max(200.0)))
+        };
+        BlockViewport {
+            document: self,
+            base_directory,
+            page,
+            pinned,
+            clip,
+            index: 0,
+        }
+    }
+}
+
+impl<'view, 'a> BlockViewport<'view, 'a> {
+    /// An explicit navigation request takes precedence over resize recovery.
+    pub(crate) fn cancel_restore(&self) {
+        self.page.restore.set(None);
+    }
+
+    /// Account for skipped space in one step. Re-read the actual position after
+    /// each painted block, whose height may differ from the initial estimate.
+    pub(crate) fn next(
+        &mut self,
+        ui: &mut Ui,
+    ) -> Option<(usize, &'view markdown::MarkdownBlock, PreparedBlock<'a>)> {
+        let start = f64::from(ui.next_widget_position().y);
+        let mut y = start;
+        while let Some(block) = self.document.blocks.get(self.index) {
+            let height = f64::from(self.page.heights[self.index].get());
+            if Some(block.id) == self.pinned
+                || self
+                    .page
+                    .restore
+                    .get()
+                    .is_some_and(|(at, _)| at.index == self.index)
+                || (y + height >= f64::from(self.clip.top()) && y <= f64::from(self.clip.bottom()))
+            {
+                break;
+            }
+            y += height;
+            self.index += 1;
+        }
+        if y > start {
+            ui.add_space((y - start) as f32);
+        }
+        let index = self.index;
+        let block = self.document.blocks.get(index)?;
+        self.index += 1;
+        let key = BlockLayoutKey {
+            document_id: self.document.document_id,
+            block_id: block.id,
+            page: self.page.layout,
+        };
+        let prepared = self
+            .document
+            .prepare_block(ui.ctx(), block, key, self.base_directory);
+        Some((index, block, prepared))
+    }
+
+    /// An active editor reveals Markdown markers, so it can anchor a resize
+    /// but its height cannot be cached as a reading-mode measurement.
+    pub(crate) fn finish_block(&self, ui: &Ui, top: f32, inactive: Option<&PreparedBlock<'_>>) {
+        let index = self.index - 1;
+        let bottom = ui.next_widget_position().y;
+        let height = (bottom - top).max(1.0);
+        if let Some(prepared) = inactive {
+            prepared.remember_height(height);
+            self.page.heights[index].set(height);
+        }
+        let clip = ui.clip_rect();
+        if self.page.first_visible.get().is_none() && bottom > clip.top() && top < clip.bottom() {
+            self.page.first_visible.set(Some(ReadingPosition {
+                index,
+                fraction: ((clip.top() - top) / height).clamp(0.0, 1.0),
+                inset: (top - clip.top()).max(0.0),
+            }));
+        }
+        if let Some((at, attempts)) = self.page.restore.get()
+            && at.index == index
+        {
+            let delta = clip.top() + at.inset - (top + at.fraction * height);
+            self.page.restore.set(None);
+            if delta.abs() > 1.0 {
+                ui.scroll_with_delta_animation(
+                    egui::vec2(0.0, delta),
+                    egui::style::ScrollAnimation::none(),
+                );
+                // Neighbors acquire measured heights on the next pass. Stop
+                // retrying near the end, where the offset can be clamped.
+                if attempts > 1 {
+                    self.page.restore.set(Some((at, attempts - 1)));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_unvisited_blocks_keeps_the_active_editor_and_exposes_all_to_screen_readers() {
+        let source = (0..2_000)
+            .map(|i| format!("Paragraph {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let index = markdown::BlockIndex::new(&source);
+        let cache = RenderCache::default();
+        let document = cache.prepare_document(1, &source, index.blocks(), index.references());
+        let ctx = egui::Context::default();
+        let pinned = index.blocks()[1800].id;
+        for accessible in [false, true] {
+            ctx.options_mut(|options| options.screen_reader = accessible);
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(740., 400.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let start = ui.next_widget_position().y;
+                    let mut viewport = document.viewport(
+                        ui,
+                        400.0,
+                        BlockPane::Writing,
+                        Some(pinned),
+                        false,
+                        Path::new("."),
+                    );
+                    let mut visited = Vec::new();
+                    while let Some((i, _, block)) = viewport.next(ui) {
+                        visited.push(i);
+                        ui.add_space(block.estimated_height());
+                    }
+                    let extent = ui.next_widget_position().y - start;
+                    let expected =
+                        estimated_hybrid_block_height("Paragraph 0", ui.available_width(), false)
+                            * 2_000.0;
+                    assert!((extent - expected).abs() < 1.0, "{extent} vs {expected}");
+                    assert!(visited.contains(&1800));
+                    if accessible {
+                        assert_eq!(visited.len(), 2000);
+                    } else {
+                        assert!(visited.len() < 80);
+                        assert_eq!(
+                            cache.state.borrow().documents[&1].blocks.len(),
+                            visited.len()
+                        );
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn separates_writing_and_preview_heights_and_reuses_them_after_a_resize() {
+        let source = "~~~rust\nlet x = 1;\n~~~";
+        let index = markdown::BlockIndex::new(source);
+        let cache = RenderCache::default();
+        let document = cache.prepare_document(1, source, index.blocks(), index.references());
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut measure = |pane, width, height| {
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let mut viewport =
+                    document.viewport(&child, 400., pane, None, false, Path::new("."));
+                let initial = viewport.page.heights[0].get();
+                let (_, _, block) = viewport.next(&mut child).unwrap();
+                let top = child.next_widget_position().y;
+                child.add_space(height);
+                viewport.finish_block(&child, top, Some(&block));
+                assert_eq!(viewport.page.heights[0].get(), height);
+                initial
+            };
+            measure(BlockPane::Writing, 400.0, 111.);
+            assert_ne!(measure(BlockPane::Preview, 400., 71.), 111.);
+            assert_eq!(measure(BlockPane::Preview, 400., 75.), 71.);
+            assert_ne!(measure(BlockPane::Preview, 500., 90.), 75.);
+            assert_eq!(measure(BlockPane::Writing, 400., 120.), 111.);
+            assert_eq!(measure(BlockPane::Preview, 400., 79.), 75.);
+        });
+    }
+}

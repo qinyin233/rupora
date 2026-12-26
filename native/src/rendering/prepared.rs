@@ -4,6 +4,9 @@
 use super::*;
 use std::{cell::OnceCell, collections::HashSet};
 
+mod viewport;
+use viewport::PageMeasurements;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct RenderingDependencies {
     source: u64,
@@ -30,12 +33,21 @@ pub(super) struct PreparedDocumentState {
     blocks: HashMap<BlockId, Rc<PreparedBlockData>>,
 }
 
+/// At most one full reading order is retained, for the most recent focus.
+pub(super) struct AccessibleRemainder {
+    pub(super) document_id: u64,
+    active: BlockId,
+    context: std::rc::Weak<DocumentContext>,
+    text: Rc<str>,
+}
+
 struct DocumentContext {
     source_hash: u64,
     references_revision: u64,
     references: Arc<markdown::ReferenceDefinitions>,
     front_matter: Option<markdown::FrontMatter>,
     toc: OnceCell<Arc<str>>,
+    measurements: RefCell<Option<Rc<PageMeasurements>>>,
 }
 
 struct PreparedBlockData {
@@ -51,17 +63,18 @@ struct PreparedBlockData {
 
 /// One immutable semantic context for a document layout pass. Preparing an
 /// unchanged document reuses its context and the prepared data of every block.
-pub(crate) struct PreparedDocument<'a> {
+pub(crate) struct PreparedDocument<'a, 'blocks> {
     cache: RenderCache,
     document_id: u64,
     source: &'a str,
+    blocks: &'blocks [markdown::MarkdownBlock],
     context: Rc<DocumentContext>,
 }
 
 /// The exact input used to estimate, paint and remember one block's height.
 pub(crate) struct PreparedBlock<'a> {
     cache: RenderCache,
-    key: HybridBlockLayoutKey,
+    key: BlockLayoutKey,
     source: &'a str,
     data: Rc<PreparedBlockData>,
     references: Arc<markdown::ReferenceDefinitions>,
@@ -73,13 +86,13 @@ pub(crate) struct PreparedBlock<'a> {
 }
 
 impl RenderCache {
-    pub(crate) fn prepare_document<'a>(
+    pub(crate) fn prepare_document<'a, 'blocks>(
         &self,
         document_id: u64,
         source: &'a str,
-        blocks: &[markdown::MarkdownBlock],
+        blocks: &'blocks [markdown::MarkdownBlock],
         references: Arc<markdown::ReferenceDefinitions>,
-    ) -> PreparedDocument<'a> {
+    ) -> PreparedDocument<'a, 'blocks> {
         let source_hash = block_source_hash(source);
         let mut state = self.state.borrow_mut();
         let previous = state.documents.get(&document_id);
@@ -102,6 +115,7 @@ impl RenderCache {
                 references,
                 front_matter: markdown::parse_front_matter(source),
                 toc: OnceCell::new(),
+                measurements: RefCell::default(),
             });
             let mut prepared_blocks = state
                 .documents
@@ -133,18 +147,56 @@ impl RenderCache {
             cache: self.clone(),
             document_id,
             source,
+            blocks,
             context,
         }
     }
 }
 
-impl<'a> PreparedDocument<'a> {
+impl<'a> PreparedDocument<'a, '_> {
+    pub(crate) fn accessible_remainder(&self, active: BlockId) -> Rc<str> {
+        let mut state = self.cache.state.borrow_mut();
+        if let Some(entry) = &state.accessible
+            && entry.active == active
+            && entry.context.ptr_eq(&Rc::downgrade(&self.context))
+        {
+            return entry.text.clone();
+        }
+        let text: Rc<str> = accessible_document_remainder(
+            self.source,
+            self.blocks,
+            active,
+            &self.context.references,
+        )
+        .into();
+        state.accessible = Some(AccessibleRemainder {
+            document_id: self.document_id,
+            active,
+            context: Rc::downgrade(&self.context),
+            text: text.clone(),
+        });
+        text
+    }
+
+    #[cfg(test)]
     pub(crate) fn block(
         &self,
         context: &egui::Context,
         block: &markdown::MarkdownBlock,
         width: f32,
         dark: bool,
+        base_directory: &'a Path,
+    ) -> PreparedBlock<'a> {
+        let mut key = BlockLayoutKey::new(self.document_id, block.id, width, dark);
+        key.page.pixels_per_point = context.pixels_per_point().to_bits();
+        self.prepare_block(context, block, key, base_directory)
+    }
+
+    fn prepare_block(
+        &self,
+        context: &egui::Context,
+        block: &markdown::MarkdownBlock,
+        key: BlockLayoutKey,
         base_directory: &'a Path,
     ) -> PreparedBlock<'a> {
         let source = &self.source[block.range.clone()];
@@ -221,8 +273,6 @@ impl<'a> PreparedDocument<'a> {
             references: data.references_revision,
             resource: image.as_ref().map_or(0, |image| image.resource.revision),
         };
-        let mut key = HybridBlockLayoutKey::new(self.document_id, block.id, width, dark);
-        key.pixels_per_point = context.pixels_per_point().to_bits();
         PreparedBlock {
             cache: self.cache.clone(),
             key,
@@ -232,8 +282,8 @@ impl<'a> PreparedDocument<'a> {
             dependencies,
             image,
             base_directory,
-            width,
-            dark,
+            width: f32::from_bits(key.page.width),
+            dark: key.page.dark,
         }
     }
 }
@@ -294,6 +344,33 @@ impl PreparedBlock<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_reading_order_is_reused_only_for_the_same_document_context_and_block() {
+        let source = "first\n\nsecond";
+        let mut index = markdown::BlockIndex::new(source);
+        let cache = RenderCache::default();
+        let first = index.blocks()[0].id;
+        let second = index.blocks()[1].id;
+        let document = cache.prepare_document(1, source, index.blocks(), index.references());
+        assert!(cache.state.borrow().accessible.is_none());
+        let remainder = document.accessible_remainder(first);
+        assert_eq!(&*remainder, "\nsecond");
+        let next = cache.prepare_document(1, source, index.blocks(), index.references());
+        assert!(Rc::ptr_eq(&remainder, &next.accessible_remainder(first)));
+        assert_eq!(&*next.accessible_remainder(second), "\nfirst");
+
+        let updated = "updated\n\nsecond";
+        index.update(updated);
+        let changed = cache.prepare_document(1, updated, index.blocks(), index.references());
+        assert_eq!(&*changed.accessible_remainder(second), "\nupdated");
+        let other_index = markdown::BlockIndex::new(source);
+        let other =
+            cache.prepare_document(2, source, other_index.blocks(), other_index.references());
+        assert_eq!(&*other.accessible_remainder(second), "\nfirst");
+        cache.forget_document(2);
+        assert!(cache.state.borrow().accessible.is_none());
+    }
 
     #[test]
     fn unchanged_prepared_blocks_are_reused_and_removed_blocks_do_not_accumulate() {

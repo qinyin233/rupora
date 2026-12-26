@@ -38,7 +38,7 @@ use crate::{
 
 mod prepared;
 
-const MAX_HYBRID_BLOCK_HEIGHT_CACHE: usize = 65_536;
+const MAX_BLOCK_HEIGHT_CACHE: usize = 65_536;
 
 /// Owns the caches shared by reading and editing views. Clones share the same
 /// cache state; no caller needs to manage SVG storage or cache eviction.
@@ -50,8 +50,9 @@ pub(crate) struct RenderCache {
 #[derive(Default)]
 struct RenderCacheState {
     resources: RenderResources,
-    block_heights: HashMap<HybridBlockLayoutKey, CachedBlockHeight>,
+    block_heights: HashMap<BlockLayoutKey, CachedBlockHeight>,
     documents: HashMap<u64, prepared::PreparedDocumentState>,
+    accessible: Option<prepared::AccessibleRemainder>,
 }
 
 struct CachedBlockHeight {
@@ -86,11 +87,11 @@ fn block_source_hash(source: &str) -> u64 {
 }
 
 impl RenderCache {
-    /// Start a hybrid layout pass. Preserve the existing frame-level eviction
+    /// Start a layout pass. Preserve the existing frame-level eviction
     /// policy so a long pass does not discard heights partway through layout.
     pub(crate) fn begin_frame(&self) {
         let mut state = self.state.borrow_mut();
-        if state.block_heights.len() > MAX_HYBRID_BLOCK_HEIGHT_CACHE {
+        if state.block_heights.len() > MAX_BLOCK_HEIGHT_CACHE {
             state.block_heights.clear();
         }
     }
@@ -100,6 +101,13 @@ impl RenderCache {
     pub(crate) fn forget_document(&self, document_id: u64) {
         let mut state = self.state.borrow_mut();
         state.documents.remove(&document_id);
+        if state
+            .accessible
+            .as_ref()
+            .is_some_and(|item| item.document_id == document_id)
+        {
+            state.accessible = None;
+        }
         state.resources.local_images.forget_document(document_id);
         state
             .block_heights
@@ -112,7 +120,7 @@ impl RenderCache {
     #[cfg(test)]
     fn block_height(
         &self,
-        key: HybridBlockLayoutKey,
+        key: BlockLayoutKey,
         source: &str,
         width: f32,
         fenced_code: bool,
@@ -129,7 +137,7 @@ impl RenderCache {
     }
 
     #[cfg(test)]
-    fn remember_height(&self, key: HybridBlockLayoutKey, source: &str, height: f32) {
+    fn remember_height(&self, key: BlockLayoutKey, source: &str, height: f32) {
         self.state.borrow_mut().block_heights.insert(
             key,
             CachedBlockHeight {
@@ -271,6 +279,16 @@ pub(crate) struct TextProjectionPreview {
 }
 
 impl TextProjectionPreview {
+    pub(crate) fn caret_rect(&self, source: &str, local: usize) -> egui::Rect {
+        let visual = self
+            .projection
+            .visual_char_range(source, local..local)
+            .start;
+        self.galley
+            .pos_from_cursor(CCursor::new(visual))
+            .translate(self.galley_pos.to_vec2())
+    }
+
     fn source_byte_at_position(&self, source: &str, position: egui::Pos2) -> usize {
         let cursor = self
             .galley
@@ -322,22 +340,38 @@ pub(crate) struct NativeBlockPreview {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct HybridBlockLayoutKey {
-    document_id: u64,
-    block_id: BlockId,
+pub(crate) enum BlockPane {
+    Writing,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PageLayoutKey {
     width: u32,
     pixels_per_point: u32,
     dark: bool,
+    pane: BlockPane,
 }
 
-impl HybridBlockLayoutKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BlockLayoutKey {
+    document_id: u64,
+    block_id: BlockId,
+    page: PageLayoutKey,
+}
+
+#[cfg(test)]
+impl BlockLayoutKey {
     fn new(document_id: u64, block_id: BlockId, width: f32, dark: bool) -> Self {
         Self {
             document_id,
             block_id,
-            width: width.to_bits(),
-            pixels_per_point: 1.0_f32.to_bits(),
-            dark,
+            page: PageLayoutKey {
+                width: width.to_bits(),
+                pixels_per_point: 1.0_f32.to_bits(),
+                dark,
+                pane: BlockPane::Writing,
+            },
         }
     }
 }
@@ -1187,14 +1221,14 @@ mod tests {
         let block_id = markdown::blocks(source)[0].id;
         let cache = RenderCache::default();
         let view_cache = cache.clone();
-        let key = HybridBlockLayoutKey::new(1, block_id, 400.0, false);
+        let key = BlockLayoutKey::new(1, block_id, 400.0, false);
         cache.remember_height(key, source, 73.0);
 
         assert_eq!(view_cache.block_height(key, source, 400.0, false), 73.0);
         for other_key in [
-            HybridBlockLayoutKey::new(2, block_id, 400.0, false),
-            HybridBlockLayoutKey::new(1, block_id, 401.0, false),
-            HybridBlockLayoutKey::new(1, block_id, 400.0, true),
+            BlockLayoutKey::new(2, block_id, 400.0, false),
+            BlockLayoutKey::new(1, block_id, 401.0, false),
+            BlockLayoutKey::new(1, block_id, 400.0, true),
         ] {
             assert_eq!(
                 view_cache.block_height(other_key, source, 400.0, false),
@@ -1210,7 +1244,7 @@ mod tests {
         let multiline_change = "abcdefgh\nijklmnop";
         let mut index = markdown::BlockIndex::new(original);
         let block_id = index.blocks()[0].id;
-        let key = HybridBlockLayoutKey::new(1, block_id, 400.0, false);
+        let key = BlockLayoutKey::new(1, block_id, 400.0, false);
         let cache = RenderCache::default();
         cache.remember_height(key, original, 73.0);
         assert_eq!(cache.block_height(key, original, 400.0, false), 73.0);
@@ -1279,14 +1313,14 @@ mod tests {
         let cache = RenderCache::default();
         let view_cache = cache.clone();
         let layouts = [
-            (HybridBlockLayoutKey::new(1, block_id, 400.0, false), 400.0),
-            (HybridBlockLayoutKey::new(1, block_id, 401.0, false), 401.0),
-            (HybridBlockLayoutKey::new(1, block_id, 400.0, true), 400.0),
+            (BlockLayoutKey::new(1, block_id, 400.0, false), 400.0),
+            (BlockLayoutKey::new(1, block_id, 401.0, false), 401.0),
+            (BlockLayoutKey::new(1, block_id, 400.0, true), 400.0),
         ];
         for (key, _) in layouts {
             cache.remember_height(key, source, 73.0);
         }
-        let other_document = HybridBlockLayoutKey::new(2, block_id, 400.0, false);
+        let other_document = BlockLayoutKey::new(2, block_id, 400.0, false);
         cache.remember_height(other_document, source, 91.0);
 
         view_cache.forget_document(1);
@@ -1311,10 +1345,10 @@ mod tests {
         let source = "Paragraph";
         let block_id = markdown::blocks(source)[0].id;
         let cache = RenderCache::default();
-        let first_key = HybridBlockLayoutKey::new(0, block_id, 400.0, false);
-        for document_id in 0..MAX_HYBRID_BLOCK_HEIGHT_CACHE as u64 {
+        let first_key = BlockLayoutKey::new(0, block_id, 400.0, false);
+        for document_id in 0..MAX_BLOCK_HEIGHT_CACHE as u64 {
             cache.remember_height(
-                HybridBlockLayoutKey::new(document_id, block_id, 400.0, false),
+                BlockLayoutKey::new(document_id, block_id, 400.0, false),
                 source,
                 73.0,
             );
@@ -1323,7 +1357,7 @@ mod tests {
         assert_eq!(cache.block_height(first_key, source, 400.0, false), 73.0);
 
         cache.remember_height(
-            HybridBlockLayoutKey::new(MAX_HYBRID_BLOCK_HEIGHT_CACHE as u64, block_id, 400.0, false),
+            BlockLayoutKey::new(MAX_BLOCK_HEIGHT_CACHE as u64, block_id, 400.0, false),
             source,
             73.0,
         );

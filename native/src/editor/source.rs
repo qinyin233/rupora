@@ -1,7 +1,80 @@
 //! Source text editing and context commands.
 use super::*;
+use crate::document::SnapshotToken;
+
+/// A character and its on-screen position survive wrapping changes. Avoid
+/// retaining an old galley or walking its rows on unchanged frames.
+pub(super) struct SourcePosition {
+    token: SnapshotToken,
+    width: f32,
+    scale: f32,
+    origin: f32,
+    caret: Option<CCursor>,
+    anchor: CCursor,
+    y: f32,
+}
 
 impl EditorSurface {
+    fn track_source_position(
+        &mut self,
+        ui: &Ui,
+        output: &egui::text_edit::TextEditOutput,
+        token: SnapshotToken,
+        allow_restore: bool,
+    ) {
+        let width = output.galley.job.wrap.max_width;
+        let scale = ui.ctx().pixels_per_point();
+        let clip = ui.clip_rect();
+        let origin = output.galley_pos.y - clip.top();
+        let caret = text_edit_cursor_after_input(output).map(|range| range.primary);
+        let relative_y = |cursor| output.galley.pos_from_cursor(cursor).center().y + origin;
+        if let Some(old) = &self.source_position
+            && old.token == token
+        {
+            let resized = old.width != width || old.scale != scale;
+            if !resized && old.origin == origin && old.caret == caret {
+                return;
+            }
+            if resized
+                && allow_restore
+                && old.origin < 0.0
+                && ui.input(|input| input.smooth_scroll_delta().y == 0.0)
+            {
+                let desired = old.y.min(clip.height() * 0.95);
+                let delta = desired - relative_y(old.anchor);
+                ui.scroll_with_delta(egui::vec2(0.0, delta));
+                if self.split_scroll_driver == SplitScrollDriver::Caret && caret == Some(old.anchor)
+                {
+                    self.split_preview_cursor = self.editor_cursor;
+                }
+                // Resizing can continue on the next frame. Record the
+                // requested offset, not the old, pre-scroll visible line.
+                self.source_position = Some(SourcePosition {
+                    token,
+                    width,
+                    scale,
+                    origin: origin + delta,
+                    caret,
+                    anchor: old.anchor,
+                    y: desired,
+                });
+                return;
+            }
+        }
+        let anchor = caret
+            .filter(|cursor| (0.0..clip.height()).contains(&relative_y(*cursor)))
+            .unwrap_or_else(|| output.galley.cursor_from_pos(egui::vec2(0.0, -origin)));
+        self.source_position = Some(SourcePosition {
+            token,
+            width,
+            scale,
+            origin,
+            caret,
+            anchor,
+            y: relative_y(anchor),
+        });
+    }
+
     pub(super) fn edit_pane(
         &mut self,
         ui: &mut Ui,
@@ -45,7 +118,9 @@ impl EditorSurface {
         }
         let cursor_before = self.editor_cursor;
         let mut selection_before = cursor_before.map(cursor_range_to_char_range);
-        let mut scroll_area = ScrollArea::vertical().id_salt(("editor-scroll", document.id()));
+        let mut scroll_area = ScrollArea::vertical()
+            .id_salt(("editor-scroll", document.id()))
+            .animated(false);
         if let Some(offset) = scroll_offset {
             scroll_area = scroll_area.vertical_scroll_offset(offset);
         }
@@ -134,7 +209,7 @@ impl EditorSurface {
                                 .galley
                                 .pos_from_cursor(cursor.primary)
                                 .translate(output.galley_pos.to_vec2());
-                            ui.scroll_to_rect(caret, None);
+                            reveal_caret(ui, caret);
                         }
                         set_accessible_label(ui.ctx(), editor_id, "Markdown 源码编辑区");
                         if options.keep_selection_visible {
@@ -142,6 +217,16 @@ impl EditorSurface {
                         }
                         let mut before_content = editor_buffer.take_before();
                         drop(editor_buffer);
+                        if before_content.is_none() && composition.is_none() {
+                            self.track_source_position(
+                                ui,
+                                &output,
+                                document.snapshot_token(),
+                                requested_cursor.is_none() && scroll_offset.is_none(),
+                            );
+                        } else {
+                            self.source_position = None;
+                        }
                         output.response.context_menu(|ui| {
                             if ui.button("撤销").clicked() {
                                 context_command = Some(ContextCommand::Undo);

@@ -51,9 +51,11 @@ impl TextBuffer for TrackingTextBuffer<'_> {
     }
 }
 
-pub fn set_accessible_label(ctx: &egui::Context, id: egui::Id, label: impl Into<String>) {
-    let label = label.into();
-    ctx.accesskit_node_builder(id, |node| node.set_label(label));
+/// Returns whether AccessKit is building a tree for this frame. Callers can
+/// then skip expensive supplemental content when there is no consumer.
+pub fn set_accessible_label(ctx: &egui::Context, id: egui::Id, label: impl Into<String>) -> bool {
+    ctx.accesskit_node_builder(id, |node| node.set_label(label.into()))
+        .is_some()
 }
 
 #[cfg(test)]

@@ -98,6 +98,7 @@ pub(crate) struct EditorBookmark {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SplitScrollDriver {
     #[default]
+    Caret,
     Editor,
     Preview,
 }
@@ -107,6 +108,14 @@ struct PaneScroll {
     offset: f32,
     maximum: f32,
     hovered: bool,
+}
+
+fn reveal_caret(ui: &Ui, caret: egui::Rect) {
+    // Keep local typing steady, but leave context on both sides of a distant
+    // target reached through the outline, search or a view switch.
+    let clip = ui.clip_rect();
+    let nearby = clip.expand2(egui::vec2(0.0, clip.height() * 0.25));
+    ui.scroll_to_rect(caret, (!nearby.intersects(caret)).then_some(Align::Center));
 }
 
 #[derive(Clone, Copy)]
@@ -161,11 +170,13 @@ pub(crate) struct EditorSurface {
     hybrid_active: Option<(u64, BlockId)>,
     hybrid_ime_session: Option<HybridImeSession>,
     source_ime_session: Option<SourceImeSession>,
+    source_position: Option<source::SourcePosition>,
     ime_interrupted_frame: Option<u64>,
     hybrid_pointer_anchor: Option<HybridPointerAnchor>,
     hybrid_cross_selection: Option<HybridCrossSelection>,
     split_scroll_ratio: f32,
     split_scroll_driver: SplitScrollDriver,
+    split_preview_cursor: Option<CCursorRange>,
     split_editor_maximum: f32,
     split_preview_maximum: f32,
     render_cache: RenderCache,
@@ -174,10 +185,11 @@ pub(crate) struct EditorSurface {
 impl EditorSurface {
     pub(crate) fn cancel_focus_request(&mut self) {
         self.pending_editor_cursor = None;
+        self.split_preview_cursor = None;
     }
     pub(crate) fn clear_selection(&mut self) {
         self.editor_cursor = None;
-        self.pending_editor_cursor = None;
+        self.cancel_focus_request();
     }
     pub(crate) fn cursor(&self) -> Option<CCursorRange> {
         self.editor_cursor
@@ -216,12 +228,16 @@ impl EditorSurface {
     }
     pub(crate) fn change_mode(&mut self, mode: ViewMode) {
         self.pending_editor_cursor = self.editor_cursor;
+        self.split_preview_cursor = None;
+        self.source_position = None;
         self.source_ime_session = None;
         if mode != ViewMode::Hybrid {
             self.hybrid_ime_session = None;
         }
     }
     pub(crate) fn invalidate_content(&mut self) {
+        self.split_preview_cursor = None;
+        self.source_position = None;
         self.hybrid_active = None;
         self.hybrid_ime_session = None;
         self.source_ime_session = None;
@@ -266,7 +282,7 @@ impl EditorSurface {
         self.split_scroll_ratio = 0.0;
         self.split_editor_maximum = 0.0;
         self.split_preview_maximum = 0.0;
-        self.split_scroll_driver = SplitScrollDriver::Editor;
+        self.split_scroll_driver = SplitScrollDriver::Caret;
         let Some(document) = document else {
             return;
         };
@@ -362,10 +378,16 @@ impl EditorSurface {
             }
             ViewMode::Hybrid => self.hybrid_pane(ui, document, &options, &mut output),
             ViewMode::Split => {
+                let requested = self.pending_editor_cursor.is_some();
+                let before = self.editor_cursor;
+                let user_scroll = ui.input(|input| {
+                    input.smooth_scroll_delta().y != 0.0 || input.pointer.is_decidedly_dragging()
+                });
+                if requested {
+                    self.split_scroll_driver = SplitScrollDriver::Caret;
+                }
                 let editor_target = (self.split_scroll_driver == SplitScrollDriver::Preview)
                     .then_some(self.split_scroll_ratio * self.split_editor_maximum);
-                let preview_target = (self.split_scroll_driver == SplitScrollDriver::Editor)
-                    .then_some(self.split_scroll_ratio * self.split_preview_maximum);
                 let mut editor_scroll = PaneScroll::default();
                 let mut preview_scroll = PaneScroll::default();
                 let pane_bounds = ui.available_rect_before_wrap();
@@ -377,6 +399,14 @@ impl EditorSurface {
                         editor_scroll =
                             self.edit_pane(ui, document, &options, &mut output, editor_target);
                     });
+                    // A keyboard jump identifies an exact source block. A scroll
+                    // ratio can point to another section when wrapping differs.
+                    if requested || self.editor_cursor != before {
+                        self.split_scroll_driver = SplitScrollDriver::Caret;
+                        self.split_preview_cursor = self.editor_cursor;
+                    }
+                    let preview_target = (self.split_scroll_driver == SplitScrollDriver::Editor)
+                        .then_some(self.split_scroll_ratio * self.split_preview_maximum);
                     columns[1].push_id("preview-pane", |ui| {
                         preview_scroll =
                             self.preview_pane(ui, document, &options, &mut output, preview_target);
@@ -389,13 +419,17 @@ impl EditorSurface {
                 );
                 self.split_editor_maximum = editor_scroll.maximum;
                 self.split_preview_maximum = preview_scroll.maximum;
-                if editor_scroll.hovered {
+                if user_scroll && editor_scroll.hovered {
                     self.split_scroll_driver = SplitScrollDriver::Editor;
-                    self.split_scroll_ratio = scroll_ratio(editor_scroll);
-                } else if preview_scroll.hovered {
+                    self.split_preview_cursor = None;
+                } else if user_scroll && preview_scroll.hovered {
                     self.split_scroll_driver = SplitScrollDriver::Preview;
-                    self.split_scroll_ratio = scroll_ratio(preview_scroll);
+                    self.split_preview_cursor = None;
                 }
+                self.split_scroll_ratio = scroll_ratio(match self.split_scroll_driver {
+                    SplitScrollDriver::Preview => preview_scroll,
+                    _ => editor_scroll,
+                });
             }
         }
         if self
