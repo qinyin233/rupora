@@ -538,27 +538,20 @@ impl RuporaApp {
                     {
                         self.find_match(!ui.input(|input| input.modifiers.shift));
                     }
-                    if app_icon_button(
-                        ui,
-                        AppIcon::ArrowUp,
-                        false,
-                        "上一个匹配项 · Shift+Enter",
-                        palette,
-                    )
-                    .command_clicked()
-                    {
-                        self.find_match(false);
-                    }
-                    if app_icon_button(
-                        ui,
-                        AppIcon::ArrowDown,
-                        false,
-                        "下一个匹配项 · Enter",
-                        palette,
-                    )
-                    .command_clicked()
-                    {
-                        self.find_match(true);
+                    for (icon, forward, label) in [
+                        (AppIcon::ArrowUp, false, "上一个匹配项 · Shift+Enter"),
+                        (AppIcon::ArrowDown, true, "下一个匹配项 · Enter"),
+                    ] {
+                        if ui
+                            .add_enabled(
+                                !self.find_query.is_empty(),
+                                icon_button_widget(icon, false, palette),
+                            )
+                            .on_hover_text(label)
+                            .command_clicked()
+                        {
+                            self.find_match(forward);
+                        }
                     }
                     ui.checkbox(&mut self.find_match_case, "区分大小写");
                     if app_icon_button(ui, AppIcon::Close, false, "关闭查找", palette)
@@ -573,14 +566,21 @@ impl RuporaApp {
                         [field_width, 30.0],
                         TextEdit::singleline(&mut self.replace_query).hint_text("替换为"),
                     );
+                    let can_replace = !self.find_query.is_empty();
                     if ui
-                        .add_sized([64.0, 30.0], Button::new("替换"))
+                        .add_enabled(
+                            can_replace,
+                            Button::new("替换").min_size(Vec2::new(64.0, 30.0)),
+                        )
                         .command_clicked()
                     {
                         self.replace_current();
                     }
                     if ui
-                        .add_sized([88.0, 30.0], Button::new("全部替换"))
+                        .add_enabled(
+                            can_replace,
+                            Button::new("全部替换").min_size(Vec2::new(88.0, 30.0)),
+                        )
                         .command_clicked()
                     {
                         self.replace_all_matches();

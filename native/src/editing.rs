@@ -100,6 +100,9 @@ pub fn replace_all(text: &mut String, query: &str, replacement: &str, match_case
 }
 
 pub fn selection_matches(text: &str, range: Range<usize>, query: &str, match_case: bool) -> bool {
+    if query.is_empty() {
+        return false;
+    }
     let range = clamp_char_range(text, range);
     let selected = &text[char_to_byte(text, range.start)..char_to_byte(text, range.end)];
     if match_case {

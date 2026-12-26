@@ -708,6 +708,8 @@ impl RuporaApp {
                     self.remember_recent(path);
                 }
                 self.external_changes.forget(self.session[index].id());
+                // A crash before the next timer must not restore the pre-save draft.
+                self.save_recovery_snapshot();
             }
             Err(error) => self.show_error("保存失败", &error),
         }
@@ -1636,6 +1638,10 @@ impl RuporaApp {
         let Some(index) = self.session.active_index() else {
             return;
         };
+        if self.find_query.is_empty() {
+            self.status = "请输入查找内容".to_owned();
+            return;
+        }
         let selection_before = self.editor_surface.cursor().map(cursor_range_to_char_range);
         let mut count = 0;
         self.session[index].edit(EditKind::Replace, selection_before, |content| {

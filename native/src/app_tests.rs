@@ -3187,6 +3187,78 @@ fn tab_reveals_an_overflowed_close_button_before_enter_closes_its_document() {
 }
 
 #[test]
+fn successful_save_retires_the_old_checkpoint_before_the_next_timer() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("文稿.md");
+    fs::write(&path, "第一行\r\n第二行").unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.insert_text("继续保留🙂", EditKind::Typing);
+    app.open_paths([path.clone()]);
+    app.session[1].edit(EditKind::Typing, None, |text| {
+        text.push_str("初稿");
+        None
+    });
+    app.save_recovery_snapshot();
+    assert_eq!(app.recovery_store.load().unwrap().len(), 2);
+    app.session[1].edit(EditKind::Typing, None, |text| {
+        *text = "第一行\n定稿🙂".into();
+        None
+    });
+
+    app.save_active(false);
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "第一行\r\n定稿🙂");
+    assert!(!app.session[1].dirty);
+    let recovery = app.recovery_store.load().unwrap();
+    assert_eq!(recovery.len(), 1);
+    assert_eq!(recovery[0].content, "继续保留🙂");
+    assert!(recovery[0].path.is_none());
+}
+
+#[test]
+fn find_bar_disables_only_the_commands_that_need_a_query() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.find_open = true;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    for query in ["", " ", "🙂", ""] {
+        app.find_query = query.into();
+        let frame = shortcut_editor_frame(&mut app, &ctx, vec![]);
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        for label in ["上一个匹配项", "下一个匹配项", "替换", "全部替换"] {
+            let (_, button) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
+                })
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            assert_eq!(button.is_disabled(), query.is_empty(), "{label} {query:?}");
+        }
+    }
+}
+
+#[test]
+fn empty_find_query_never_inserts_replacement_text() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.insert_text("甲🙂乙", EditKind::Typing);
+    app.queue_editor_selection(2..2);
+    app.replace_query = "不要插入".into();
+    let before = app.session[0].snapshot();
+    app.replace_current();
+    assert_eq!(app.session[0].snapshot(), before);
+    assert_eq!(app.active_selection(0), 2..2);
+    app.replace_all_matches();
+    assert_eq!(app.session[0].snapshot(), before);
+    assert_eq!(app.status, "请输入查找内容");
+}
+
+#[test]
 fn full_audit_closing_a_saved_document_removes_its_old_recovery_entry() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());
@@ -4733,6 +4805,7 @@ fn selected_save_path_does_not_overwrite_a_concurrent_creator() {
         let snapshot = app.session[0].snapshot();
         let path = directory.path().join("new.md");
         assert!(!path.exists());
+        app.save_recovery_snapshot();
         crate::document::CREATE_TARGET_BEFORE_ATOMIC_PERSIST.with(|create| create.set(true));
 
         let result = app.save_to_selected_path(0, path.clone(), encoding);
@@ -4740,6 +4813,9 @@ fn selected_save_path_does_not_overwrite_a_concurrent_creator() {
         assert_eq!(fs::read_to_string(path).unwrap(), "concurrent creator");
         assert!(result.is_err());
         assert_eq!(app.session[0].snapshot(), snapshot);
+        let recovery = app.recovery_store.load().unwrap();
+        assert_eq!(recovery.len(), 1);
+        assert_eq!(recovery[0].content, app.session[0].content);
         // Opening resolves short paths and symlinks before saving starts.
         assert_eq!(app.session[0].path.as_deref(), snapshot.path());
         assert_eq!(app.session[0].encoding, TextEncoding::Utf16Le);
