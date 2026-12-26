@@ -39,17 +39,22 @@ fn persisted_ui_roundtrip_preserves_all_current_view_modes() {
             ExtensionRegistry::disabled(directory.path().join("extensions.json")),
             None,
         );
-        let path = directory.path().join("中文🙂.md");
+        // Exercise an alias even on runners whose temp directory is canonical.
+        let child = directory.path().join("child");
+        fs::create_dir(&child).unwrap();
+        let path = child.join("..").join("中文🙂.md");
         let source = "前🙂尾\n";
         fs::write(&path, source).unwrap();
         app.open_paths([path.clone()]);
+        let opened = app.session[0].path.clone().unwrap();
+        assert_eq!(opened.canonicalize().unwrap(), path.canonicalize().unwrap());
         app.execute(AppCommand::SetView(mode));
         let mut storage = TestAppStorage::default();
         eframe::App::save(&mut app, &mut storage);
         let restored = restore_persisted_state(Some(&storage));
         assert_eq!(restored.view_mode, mode, "saved mode {mode:?}");
-        assert_eq!(restored.session_files, std::slice::from_ref(&path));
-        assert_eq!(restored.active_session_file.as_ref(), Some(&path));
+        assert_eq!(restored.session_files, std::slice::from_ref(&opened));
+        assert_eq!(restored.active_session_file.as_ref(), Some(&opened));
         assert_eq!(
             serde_json::to_value(&restored).unwrap(),
             serde_json::to_value(&app.state).unwrap(),
