@@ -570,15 +570,35 @@ fn toggle_markdown_emphasis(
     toggle_wrap(text, start..end, marker, marker)
 }
 
+/// Formatting may split a text event, but must not change its visible text
+/// or turn an image, link, entity or other inline object into something else.
+/// Observe offsets before merging, so both checks share the same parser.
+fn content_without_emphasis<'a>(
+    source: &'a str,
+    observe: impl FnMut(&(pulldown_cmark::Event<'a>, Range<usize>)),
+) -> impl Iterator<Item = pulldown_cmark::Event<'a>> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd, TextMergeStream};
+
+    let events = Parser::new_ext(source, crate::markdown::parser_options())
+        .into_offset_iter()
+        .inspect(observe);
+    TextMergeStream::new(
+        crate::inline_format::events(source, events).filter_map(|(event, _)| match event {
+            Event::Start(Tag::Strong | Tag::Emphasis | Tag::Strikethrough)
+            | Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => None,
+            _ => Some(event),
+        }),
+    )
+}
+
 fn toggle_paragraph_emphasis(
     text: &mut String,
     selection: Range<usize>,
     marker: &str,
 ) -> Option<Range<usize>> {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-
     let selected = char_to_byte(text, selection.start)..char_to_byte(text, selection.end);
-    if !text[selected.clone()].contains(['\r', '\n']) {
+    let multiline = text[selected.clone()].contains(['\r', '\n']);
+    if !multiline {
         if marker != "~~" {
             return None;
         }
@@ -596,53 +616,84 @@ fn toggle_paragraph_emphasis(
             return None;
         }
     }
+    let Some((output, next)) = paragraph_emphasis_candidate(text, selected, marker) else {
+        return Some(selection);
+    };
+    // The next command acts on the returned selection, which may exclude
+    // outer markup, whitespace or even the last newline. Check the reverse
+    // edit before committing: adjacent stars alone cannot tell an escaped
+    // character from a second layer of the same format.
+    let next_bytes = char_to_byte(&output, next.start)..char_to_byte(&output, next.end);
+    let reversible = if output[next_bytes.clone()].contains(['\r', '\n']) {
+        paragraph_emphasis_candidate(&output, next_bytes, marker)
+            .is_some_and(|(restored, _)| restored == *text)
+    } else if multiline {
+        // A trimmed selection now uses the single-line command. Its only
+        // route back here is the non-recursive tilde collision case.
+        let mut restored = output.clone();
+        toggle_emphasis(&mut restored, next.clone(), marker);
+        restored == *text
+    } else {
+        // A single-line tilde collision only adds markers. Its inverse
+        // removes the surrounding pair directly.
+        true
+    };
+    if !reversible {
+        return Some(selection);
+    }
+    *text = output;
+    Some(next)
+}
+
+fn paragraph_emphasis_candidate(
+    text: &str,
+    selected: Range<usize>,
+    marker: &str,
+) -> Option<(String, Range<usize>)> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+
     struct Wrapper {
         range: Range<usize>,
         delimiter_len: usize,
-        requested: bool,
+        kind: TagEnd,
     }
+    let requested_kind = match marker {
+        "**" => TagEnd::Strong,
+        "*" => TagEnd::Emphasis,
+        _ => TagEnd::Strikethrough,
+    };
     let mut paragraphs = Vec::new();
     let mut paragraph = None;
-    for (event, range) in
-        Parser::new_ext(text, crate::markdown::parser_options()).into_offset_iter()
-    {
-        match event {
-            Event::Start(Tag::Paragraph) => {
-                paragraph = (range.start < selected.end && selected.start < range.end).then(|| {
-                    paragraphs.push((range, Vec::<Wrapper>::new(), Vec::new()));
-                    paragraphs.len() - 1
+    let original_content: Vec<_> = content_without_emphasis(text, |(event, range)| match event {
+        Event::Start(Tag::Paragraph) => {
+            paragraph = (range.start < selected.end && selected.start < range.end).then(|| {
+                paragraphs.push((range.clone(), Vec::<Wrapper>::new(), Vec::new()));
+                paragraphs.len() - 1
+            });
+        }
+        Event::End(TagEnd::Paragraph) => paragraph = None,
+        Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough)) => {
+            if let Some(index) = paragraph {
+                let delimiter_len = match tag {
+                    Tag::Strong => 2,
+                    Tag::Strikethrough if text[range.clone()].starts_with("~~") => 2,
+                    _ => 1,
+                };
+                paragraphs[index].1.push(Wrapper {
+                    range: range.clone(),
+                    delimiter_len,
+                    kind: tag.to_end(),
                 });
             }
-            Event::End(TagEnd::Paragraph) => paragraph = None,
-            Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough)) => {
-                if let Some(index) = paragraph {
-                    let delimiter_len = match tag {
-                        Tag::Strong => 2,
-                        Tag::Strikethrough if text[range.clone()].starts_with("~~") => 2,
-                        _ => 1,
-                    };
-                    let requested = matches!(
-                        (marker, tag),
-                        ("**", Tag::Strong) | ("*", Tag::Emphasis) | ("~~", Tag::Strikethrough)
-                    );
-                    paragraphs[index].1.push(Wrapper {
-                        range,
-                        delimiter_len,
-                        requested,
-                    });
-                }
-            }
-            Event::Code(_)
-            | Event::InlineHtml(_)
-            | Event::InlineMath(_)
-            | Event::DisplayMath(_) => {
-                if let Some(index) = paragraph {
-                    paragraphs[index].2.push(range);
-                }
-            }
-            _ => {}
         }
-    }
+        Event::Code(_) | Event::InlineHtml(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
+            if let Some(index) = paragraph {
+                paragraphs[index].2.push(range.clone());
+            }
+        }
+        _ => {}
+    })
+    .collect();
     if paragraphs.len() < 2 {
         // Wrapping across a block boundary can change how the next toggle
         // parses the document. Keep unsupported mixed-block selections intact.
@@ -655,7 +706,7 @@ fn toggle_paragraph_emphasis(
             .first()
             .is_some_and(|(paragraph, _, _)| paragraph.start <= start && end <= paragraph.end)
         {
-            return Some(selection);
+            return None;
         }
     }
     let mut ranges = Vec::new();
@@ -686,7 +737,7 @@ fn toggle_paragraph_emphasis(
         // formats and avoids interpreting one '*' from '**' as italic syntax.
         for wrapper in &wrappers {
             if wrapper.range.start <= range.start && range.end <= wrapper.range.end {
-                if wrapper.requested
+                if wrapper.kind == requested_kind
                     && wrapper.range.start + wrapper.delimiter_len == range.start
                     && wrapper.range.end.saturating_sub(wrapper.delimiter_len) == range.end
                 {
@@ -709,15 +760,15 @@ fn toggle_paragraph_emphasis(
             });
             let formatted = whole_wrapper_body
                 && wrappers.iter().any(|wrapper| {
-                    wrapper.requested
+                    wrapper.kind == requested_kind
                         && wrapper.range.start <= range.start
                         && range.end <= wrapper.range.end
                 });
-            ranges.push((range, formatted));
+            ranges.push((range, formatted, wrappers, scope));
         }
     }
     if ranges.is_empty() {
-        return Some(selection);
+        return None;
     }
     // Build once so formatting many paragraphs does not repeatedly shift or
     // scan the full document. Positions returned to the editor are characters.
@@ -726,18 +777,70 @@ fn toggle_paragraph_emphasis(
     let mut written_chars = 0;
     let mut result = None;
     let mut changed_bodies = Vec::new();
+    let mut changed_paragraphs = Vec::new();
     let mut added_wrappers = Vec::new();
-    for (range, formatted) in ranges {
+    let mut retained_wrappers = Vec::new();
+    let original_delimiters = EmphasisDelimiters::new(text);
+    for (range, formatted, wrappers, scope) in ranges {
         let remove = formatted
             && range.start >= marker.len()
             && text.get(range.start - marker.len()..range.start) == Some(marker)
             && text.get(range.end..range.end + marker.len()) == Some(marker);
         let start = range.start - if remove { marker.len() } else { 0 };
         let end = range.end + if remove { marker.len() } else { 0 };
+        // The preceding escape would consume the inserted opener. An
+        // adjacent literal star can then masquerade as the new delimiter.
+        if !remove && has_odd_trailing_backslashes(&text[..start]) {
+            return None;
+        }
         let gap = &text[read..start];
         output.push_str(gap);
         written_chars += gap.chars().count();
         let wrapper_start = output.len();
+        let mut removal_key =
+            remove.then(|| original_delimiters.key(start..end, marker.as_bytes()[0]));
+        let map_position = |position: usize, closing: bool| {
+            let shifted = if position >= start {
+                wrapper_start + (position - start)
+            } else {
+                wrapper_start - (start - position)
+            };
+            if remove {
+                shifted
+                    - position.saturating_sub(start).min(marker.len())
+                    - position.saturating_sub(range.end).min(marker.len())
+            } else {
+                let precedes = |boundary| {
+                    if closing {
+                        boundary < position
+                    } else {
+                        boundary <= position
+                    }
+                };
+                shifted
+                    + marker.len()
+                        * (usize::from(precedes(range.start)) + usize::from(precedes(range.end)))
+            }
+        };
+        changed_paragraphs.push(map_position(scope.start, true)..map_position(scope.end, false));
+        for wrapper in wrappers {
+            if removal_key.is_some()
+                && wrapper.kind == requested_kind
+                && Some(original_delimiters.key(wrapper.range.clone(), marker.as_bytes()[0]))
+                    == removal_key
+            {
+                removal_key = None;
+                continue;
+            }
+            retained_wrappers.push((
+                wrapper.kind,
+                map_position(wrapper.range.start, false)..map_position(wrapper.range.end, true),
+                text.as_bytes()[wrapper.range.start],
+            ));
+        }
+        if removal_key.is_some() {
+            return None;
+        }
         if !remove {
             output.push_str(marker);
             written_chars += marker.len();
@@ -761,54 +864,104 @@ fn toggle_paragraph_emphasis(
     // markers into literal text or change the block type. Commit only an
     // emphasis edit that the parser can render and subsequently toggle.
     let mut output_paragraphs = Vec::new();
-    let mut output_wrappers = std::collections::HashSet::new();
-    for (event, range) in
-        Parser::new_ext(&output, crate::markdown::parser_options()).into_offset_iter()
-    {
-        match event {
-            Event::Start(Tag::Paragraph) => output_paragraphs.push(range),
-            Event::Start(tag)
-                if matches!(
-                    (marker, &tag),
-                    ("**", Tag::Strong) | ("*", Tag::Emphasis) | ("~~", Tag::Strikethrough)
-                ) =>
-            {
-                output_wrappers.insert(emphasis_delimiter_key(&output, range, marker));
-            }
-            _ => {}
+    let mut output_wrappers = std::collections::HashMap::<_, usize>::new();
+    let output_delimiters = EmphasisDelimiters::new(&output);
+    let same_content = content_without_emphasis(&output, |(event, range)| match event {
+        Event::Start(Tag::Paragraph) => output_paragraphs.push(range.clone()),
+        Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough)) => {
+            let delimiter = output.as_bytes()[range.start];
+            *output_wrappers
+                .entry((
+                    tag.to_end(),
+                    output_delimiters.key(range.clone(), delimiter),
+                ))
+                .or_default() += 1;
         }
+        _ => {}
+    })
+    .eq(original_content);
+    if !same_content {
+        return None;
     }
+    let mut expected_wrappers = retained_wrappers
+        .into_iter()
+        .map(|(kind, range, delimiter)| (kind, output_delimiters.key(range, delimiter)))
+        .chain(added_wrappers.into_iter().map(|range| {
+            (
+                requested_kind,
+                output_delimiters.key(range, marker.as_bytes()[0]),
+            )
+        }));
     if changed_bodies.iter().any(|body| {
         let index = output_paragraphs.partition_point(|paragraph| paragraph.end <= body.start);
         !output_paragraphs
             .get(index)
             .is_some_and(|paragraph| paragraph.start <= body.start && body.end <= paragraph.end)
-    }) || added_wrappers
-        .into_iter()
-        .any(|wrapper| !output_wrappers.contains(&emphasis_delimiter_key(&output, wrapper, marker)))
-    {
-        return Some(selection);
+    }) || expected_wrappers.any(|key| match output_wrappers.get_mut(&key) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            false
+        }
+        _ => true,
+    }) || output_wrappers.into_iter().any(|((_, (range, _)), count)| {
+        // A new delimiter can also promote previously literal markers
+        // into an unrequested format outside the selection. Account for
+        // every style in each affected paragraph, including its suffix.
+        let index = changed_paragraphs.partition_point(|scope| scope.end <= range.start);
+        count > 0
+            && changed_paragraphs
+                .get(index)
+                .is_some_and(|scope| scope.start < range.end)
+    }) {
+        return None;
     }
-    *text = output;
-    result
+    Some((output, result?))
 }
 
-fn emphasis_delimiter_key(
-    text: &str,
-    mut range: Range<usize>,
-    marker: &str,
-) -> (Range<usize>, usize) {
-    // Nested *** syntax can assign the outer stars to either format. Accept
-    // symmetric nesting, but not an unmatched literal prefix/suffix of stars.
-    let center = range.start + range.end;
-    let delimiter = marker.as_bytes()[0];
-    while range.start > 0 && text.as_bytes()[range.start - 1] == delimiter {
-        range.start -= 1;
+struct EmphasisDelimiters(Vec<(u8, Range<usize>)>);
+
+impl EmphasisDelimiters {
+    fn new(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut runs = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let delimiter = bytes[offset];
+            let start = offset;
+            offset += 1;
+            if matches!(delimiter, b'*' | b'_' | b'~') {
+                while bytes.get(offset) == Some(&delimiter) {
+                    offset += 1;
+                }
+                runs.push((delimiter, start..offset));
+            }
+        }
+        Self(runs)
     }
-    while text.as_bytes().get(range.end) == Some(&delimiter) {
-        range.end += 1;
+
+    fn key(&self, mut range: Range<usize>, delimiter: u8) -> (Range<usize>, usize) {
+        // Nested *** can assign outer stars to either format. Keep the
+        // center, so only balanced shifts match. Adjacent literal stars
+        // need not be symmetric: the content comparison protects them.
+        let center = range.start + range.end;
+        let left = self.0.partition_point(|(_, run)| run.end < range.start);
+        if let Some((byte, run)) = self.0.get(left)
+            && *byte == delimiter
+            && run.start < range.start
+            && range.start <= run.end
+        {
+            range.start = run.start;
+        }
+        let right = self.0.partition_point(|(_, run)| run.end <= range.end);
+        if let Some((byte, run)) = self.0.get(right)
+            && *byte == delimiter
+            && run.start <= range.end
+            && range.end < run.end
+        {
+            range.end = run.end;
+        }
+        (range, center)
     }
-    (range, center)
 }
 
 fn toggle_wrap(
@@ -1807,11 +1960,28 @@ mod tests {
 
     #[test]
     fn strikethrough_around_multiline_emphasis_toggles_back() {
+        // The adjacent 'a' makes the original opening '*' literal. Adding
+        // strike markers would promote it to unrequested emphasis (#39).
         let original = "a*=\na*";
         let mut source = original.to_owned();
         let selected = apply_markdown_command(&mut source, 1..6, MarkdownCommand::Strikethrough);
-        assert_eq!(source, "a~~*=\na*~~");
-        assert_eq!(selected, 3..8);
+        assert_eq!(
+            crate::markdown::render_html_fragment(original),
+            "<p>a*=\na*</p>\n"
+        );
+        assert_eq!(source, original);
+        assert_eq!(selected, 1..6);
+        apply_markdown_command(&mut source, selected, MarkdownCommand::Strikethrough);
+        assert_eq!(source, original);
+
+        // A whitespace boundary recognizes the original emphasis. Keep both
+        // styles rendered and preserve the old format on the second toggle.
+        let original = "a *=\na*";
+        let mut source = original.to_owned();
+        let selected = apply_markdown_command(&mut source, 2..7, MarkdownCommand::Strikethrough);
+        assert_eq!(source, "a *~~=\na~~*");
+        assert_eq!(selected, 5..8);
+        assert!(crate::markdown::render_html_fragment(&source).contains("<em><del>"));
         apply_markdown_command(&mut source, selected, MarkdownCommand::Strikethrough);
         assert_eq!(source, original);
     }
