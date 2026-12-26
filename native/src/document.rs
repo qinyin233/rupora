@@ -417,7 +417,7 @@ impl Document {
 
     pub fn record_edit(
         &mut self,
-        before: String,
+        mut before: String,
         selection_before: Option<Range<usize>>,
         selection_after: Option<Range<usize>>,
         kind: EditKind,
@@ -429,41 +429,24 @@ impl Document {
         let now = Instant::now();
         let before_hash = text_hash(&before);
         let after_hash = text_hash(&self.content);
-        let can_coalesce = self.typing_group_open
+        // Reverse the previous change in the already owned buffer. A
+        // failed reversal leaves it intact for the separate undo step.
+        if self.typing_group_open
             && kind == EditKind::Typing
-            && self.undo_history.last().is_some_and(|previous| {
-                previous.kind == EditKind::Typing
-                    && previous.after_hash == before_hash
-                    && previous.selection_after == selection_before
-                    && now.duration_since(previous.created_at) <= TYPING_COALESCE_WINDOW
-            });
-
-        let mut coalesced = false;
-        if can_coalesce {
-            let mut original_before = before.clone();
-            let reversed = self
-                .undo_history
-                .last()
-                .expect("coalescing requires an existing transaction")
-                .patch
-                .apply_reverse(&mut original_before);
-            if reversed {
-                let patch = TextPatch::between(&original_before, &self.content);
-                let previous = self
-                    .undo_history
-                    .last_mut()
-                    .expect("coalescing requires an existing transaction");
-                previous.patch = patch;
-                previous.selection_after = selection_after.clone();
-                previous.created_at = now;
-                previous.after_hash = after_hash;
-                coalesced = true;
-            }
-        }
-        if !coalesced {
-            let patch = TextPatch::between(&before, &self.content);
+            && let Some(previous) = self.undo_history.last_mut()
+            && previous.kind == EditKind::Typing
+            && previous.after_hash == before_hash
+            && previous.selection_after == selection_before
+            && now.duration_since(previous.created_at) <= TYPING_COALESCE_WINDOW
+            && previous.patch.apply_reverse(&mut before)
+        {
+            previous.patch = TextPatch::between(&before, &self.content);
+            previous.selection_after = selection_after;
+            previous.created_at = now;
+            previous.after_hash = after_hash;
+        } else {
             self.undo_history.push(EditTransaction {
-                patch,
+                patch: TextPatch::between(&before, &self.content),
                 before_hash,
                 after_hash,
                 selection_before,
@@ -1478,29 +1461,8 @@ impl EditTransaction {
 
 impl TextPatch {
     fn between(before: &str, after: &str) -> Self {
-        let mut prefix = 0usize;
-        for (left, right) in before.chars().zip(after.chars()) {
-            if left != right {
-                break;
-            }
-            prefix += left.len_utf8();
-        }
-
-        let mut suffix = 0usize;
-        for (left, right) in before[prefix..]
-            .chars()
-            .rev()
-            .zip(after[prefix..].chars().rev())
-        {
-            if left != right
-                || prefix + suffix + left.len_utf8() > before.len()
-                || prefix + suffix + right.len_utf8() > after.len()
-            {
-                break;
-            }
-            suffix += left.len_utf8();
-        }
-
+        let prefix = crate::editing::shared_prefix_bytes(before, after);
+        let suffix = crate::editing::shared_suffix_bytes(&before[prefix..], &after[prefix..]);
         Self {
             start: prefix,
             removed: before[prefix..before.len() - suffix].to_owned(),
@@ -2732,6 +2694,35 @@ mod tests {
             assert_eq!(text, after);
             assert!(patch.apply_reverse(&mut text));
             assert_eq!(text, before);
+        }
+    }
+
+    #[test]
+    fn patch_boundaries_match_whole_scalars_across_shared_byte_runs() {
+        for padding in 0..=67 {
+            let prefix = format!("开{}", "a".repeat(padding));
+            let suffix = format!("{}尾", "b".repeat(67 - padding));
+            for (removed, inserted) in [
+                ("🙂", "🙃"), // Three matching leading bytes.
+                ("中", "乍"),
+                ("é", "Ω"), // Same final UTF-8 byte.
+                ("\u{800}", "\u{10000}"),
+                ("", "🦀"),
+                ("汉", ""),
+                ("京\u{301}", "🙂\u{341}"),
+            ] {
+                let before = format!("{prefix}{removed}{suffix}");
+                let after = format!("{prefix}{inserted}{suffix}");
+                let patch = TextPatch::between(&before, &after);
+                assert_eq!(patch.start, prefix.len());
+                assert_eq!(patch.removed, removed);
+                assert_eq!(patch.inserted, inserted);
+                let mut text = before.clone();
+                assert!(patch.apply_forward(&mut text));
+                assert_eq!(text, after);
+                assert!(patch.apply_reverse(&mut text));
+                assert_eq!(text, before);
+            }
         }
     }
 

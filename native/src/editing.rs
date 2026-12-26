@@ -1505,25 +1505,51 @@ fn selected_line_bytes(text: &str, selection: Range<usize>) -> Range<usize> {
     start..end
 }
 
-fn map_prefix_edit_cursor(original: &str, transformed: &str, original_byte_offset: usize) -> usize {
-    let original_offset = original[..original_byte_offset.min(original.len())]
-        .chars()
+// Compare long unchanged runs a block at a time. A mismatch may be
+// inside a multi-byte scalar, including at the edge of a block.
+const MATCH_BLOCK: usize = 32;
+
+pub(crate) fn shared_prefix_bytes(a: &str, b: &str) -> usize {
+    let (left, right) = (a.as_bytes(), b.as_bytes());
+    let equal = left
+        .chunks_exact(MATCH_BLOCK)
+        .zip(right.chunks_exact(MATCH_BLOCK))
+        .take_while(|(x, y)| x == y)
+        .count()
+        * MATCH_BLOCK;
+    let extra = left[equal..]
+        .iter()
+        .zip(&right[equal..])
+        .take_while(|(x, y)| x == y)
         .count();
-    let original_chars = original.chars().collect::<Vec<_>>();
-    let transformed_chars = transformed.chars().collect::<Vec<_>>();
-    let common_suffix = original_chars
+    a.floor_char_boundary(equal + extra)
+}
+
+pub(crate) fn shared_suffix_bytes(a: &str, b: &str) -> usize {
+    let (left, right) = (a.as_bytes(), b.as_bytes());
+    let equal = left
+        .rchunks_exact(MATCH_BLOCK)
+        .zip(right.rchunks_exact(MATCH_BLOCK))
+        .take_while(|(x, y)| x == y)
+        .count()
+        * MATCH_BLOCK;
+    let extra = left[..left.len() - equal]
         .iter()
         .rev()
-        .zip(transformed_chars.iter().rev())
-        .take_while(|(left, right)| left == right)
+        .zip(right[..right.len() - equal].iter().rev())
+        .take_while(|(x, y)| x == y)
         .count();
-    let original_prefix = original_chars.len().saturating_sub(common_suffix);
-    let transformed_prefix = transformed_chars.len().saturating_sub(common_suffix);
-    if original_offset <= original_prefix {
-        transformed_prefix
-    } else {
-        transformed_prefix + original_offset - original_prefix
-    }
+    a.len() - a.ceil_char_boundary(a.len() - equal - extra)
+}
+
+fn map_prefix_edit_cursor(original: &str, transformed: &str, original_byte_offset: usize) -> usize {
+    let suffix = shared_suffix_bytes(original, transformed);
+    let within = original_byte_offset
+        .saturating_sub(original.len() - suffix)
+        .min(suffix);
+    transformed[..transformed.len() - suffix + within]
+        .chars()
+        .count()
 }
 
 fn escape_link_label(label: &str) -> String {
@@ -1716,6 +1742,36 @@ fn byte_range_to_char_range(text: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_edits_preserve_unicode_cursor_positions_without_splitting_shared_bytes() {
+        for prefix in ["", "# ", "旧", "😄", "ä", "    "] {
+            for replacement in ["", "## ", "改", "😅", "δ", "  "] {
+                let tail = "树🌱e\u{301}".repeat(8);
+                let original = format!("{prefix}{tail}");
+                let transformed = format!("{replacement}{tail}");
+                let shared = original
+                    .chars()
+                    .rev()
+                    .zip(transformed.chars().rev())
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                let old_start = original.chars().count() - shared;
+                let new_start = transformed.chars().count() - shared;
+                for (i, at) in original
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(original.len()))
+                    .enumerate()
+                {
+                    assert_eq!(
+                        map_prefix_edit_cursor(&original, &transformed, at),
+                        new_start + i.saturating_sub(old_start)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn line_break_boundaries_preserve_unicode_and_all_supported_newlines() {
