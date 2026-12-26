@@ -189,6 +189,7 @@ pub(crate) struct EditorSurface {
     hybrid_ime_session: Option<HybridImeSession>,
     source_ime_session: Option<SourceImeSession>,
     source_position: Option<source::SourcePosition>,
+    source_layout: source::paged::SourceLayout,
     visible_line: Option<usize>,
     preview_jump: Option<BlockId>,
     ime_interrupted_frame: Option<u64>,
@@ -281,6 +282,7 @@ impl EditorSurface {
         self.pending_editor_cursor = self.editor_cursor;
         self.split_preview_cursor = None;
         self.source_position = None;
+        self.source_layout = Default::default();
         self.source_ime_session = None;
         if mode != ViewMode::Hybrid {
             self.hybrid_ime_session = None;
@@ -293,6 +295,7 @@ impl EditorSurface {
         self.preview_jump = None;
         self.split_preview_cursor = None;
         self.source_position = None;
+        self.source_layout = Default::default();
         self.hybrid_active = None;
         self.hybrid_ime_session = None;
         self.source_ime_session = None;

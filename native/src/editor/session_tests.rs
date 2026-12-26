@@ -12,6 +12,8 @@ use crate::{
 
 use super::{EditorBookmark, EditorOptions, EditorOutput, EditorSurface, ViewMode};
 
+mod large_source;
+
 const WIDTH: f32 = 1200.0;
 
 fn context() -> Context {

@@ -1,0 +1,416 @@
+//! Keep one native TextEdit and its full UTF-8 buffer while shaping source
+//! lines only near the viewport and the current selection.
+use super::*;
+use egui::{Color32, Galley, text::LayoutJob};
+
+const MIN_BYTES: usize = 128 * 1024;
+const SPACER_CHARS: usize = 128;
+
+#[derive(Default)]
+pub(in crate::editor) struct SourceLayout {
+    state: Option<State>,
+}
+
+struct State {
+    job: Arc<LayoutJob>,
+    scale: f32,
+    lines: Vec<Line>,
+    rendered: Option<Rendered>,
+}
+
+#[derive(Clone, Copy)]
+struct Line {
+    byte: usize,
+    position: usize,
+    chars: usize,
+    height: f32,
+}
+
+struct Rendered {
+    full: Arc<Galley>,
+    live: Vec<(usize, Arc<Galley>)>,
+    top: f32,
+    bottom: f32,
+    selection: [usize; 2],
+}
+
+fn job(text: &str, font: &FontId, color: Color32, width: f32) -> LayoutJob {
+    let mut job = LayoutJob::simple(text.to_owned(), font.clone(), color, width);
+    job.keep_trailing_whitespace = true;
+    job.sections[0].format.line_height = Some(line_height(font));
+    job
+}
+
+fn line_height(font: &FontId) -> f32 {
+    (font.size * 1.45).round()
+}
+
+fn source_style(ui: &Ui) -> (FontId, Color32) {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    (font, ui.visuals().text_color())
+}
+
+impl State {
+    fn text(&self, i: usize) -> &str {
+        let end = self
+            .lines
+            .get(i + 1)
+            .map_or(self.job.text.len(), |line| line.byte - 1);
+        &self.job.text[self.lines[i].byte..end]
+    }
+
+    fn new(
+        job: LayoutJob,
+        scale: f32,
+        standard: f32,
+        wide: f32,
+        row: f32,
+        old: Option<&Self>,
+    ) -> Self {
+        let width = job.wrap.max_width;
+        let mut byte = 0;
+        let mut position = 0;
+        let mut lines = Vec::new();
+        let mut end = job.text.len();
+        let mut tail = &[][..];
+        // Only reuse whole lines. Even a one-character edit can split or
+        // merge lines at either end of the changed range.
+        if let Some(old) = old {
+            let before = &old.job.text;
+            let after = &job.text;
+            let prefix = editing::shared_prefix_bytes(before, after);
+            let suffix = editing::shared_suffix_bytes(&before[prefix..], &after[prefix..]);
+            let start = old.lines.partition_point(|l| l.byte <= prefix) - 1;
+            let stop = old
+                .lines
+                .partition_point(|l| l.byte <= before.len() - suffix);
+            lines.reserve(old.lines.len());
+            lines.extend_from_slice(&old.lines[..start]);
+            byte = old.lines[start].byte;
+            position = old.lines[start].position;
+            tail = &old.lines[stop..];
+            if let Some(next) = tail.first() {
+                end = after.len() - (before.len() - next.byte) - 1;
+            }
+        }
+        for line in job.text[byte..end].split('\n') {
+            let chars = line.chars().count();
+            let other = ((line.len() - chars) / 2).min(chars);
+            let px = (chars - other) as f32 * standard + other as f32 * wide;
+            let height = (px / width).ceil().max(1.) * row;
+            lines.push(Line {
+                byte,
+                position,
+                chars,
+                height,
+            });
+            byte += line.len() + 1;
+            position += chars + 1;
+        }
+        if let Some(first) = tail.first() {
+            lines.extend(tail.iter().map(|line| Line {
+                byte: byte + (line.byte - first.byte),
+                position: position + (line.position - first.position),
+                ..*line
+            }));
+        }
+        Self {
+            job: Arc::new(job),
+            scale,
+            lines,
+            rendered: None,
+        }
+    }
+    // Shape enough context for vertical cursor movement and a subsequent
+    // reveal without decoding hundreds of long paragraphs around a hit.
+    fn around(&self, index: usize, reach: f32) -> std::ops::Range<usize> {
+        let mut first = index;
+        let mut last = index + 1;
+        let mut above = reach;
+        let mut below = reach;
+        while first > 0 && above > 0. {
+            first -= 1;
+            above -= self.lines[first].height;
+        }
+        while last < self.lines.len() && below > 0. {
+            below -= self.lines[last].height;
+            last += 1;
+        }
+        first..last
+    }
+    fn at(&self, character: usize) -> usize {
+        self.lines
+            .partition_point(|line| line.position <= character)
+            .saturating_sub(1)
+    }
+}
+
+impl SourceLayout {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        buffer: &mut dyn egui::TextBuffer,
+        id: egui::Id,
+        rows: usize,
+        selection: Option<CCursorRange>,
+        anchor: Option<&SourcePosition>,
+    ) -> egui::text_edit::TextEditOutput {
+        // Both the native widget and assistive technologies need a complete
+        // glyph stream for accessibility. Check every frame as it can be
+        // enabled while this document is already open.
+        let can_page = !ui.ctx().options(|o| o.screen_reader)
+            && ui.ctx().accesskit_node_builder(id, |_| {}).is_none();
+        let paged = can_page && buffer.as_str().len() >= MIN_BYTES;
+        if !paged {
+            self.state = None;
+        }
+        let margin = egui::Margin::symmetric(4, 2);
+        let top = ui.clip_rect().top() - ui.next_widget_position().y;
+        let height = ui.clip_rect().height().max(100.);
+        let wrap_width = (ui.available_width() - margin.sum().x).round().max(1.);
+        // When scrolling up, previously unseen lines above the viewport
+        // acquire measured heights. Align the same character before painting
+        // and carry just the change in layout into the next scroll offset.
+        let mut prepared = if paged
+            && let Some(old) = anchor
+            && old.width == wrap_width
+            && old.scale == ui.ctx().pixels_per_point()
+            && (top + old.origin).abs() < height
+            && self.needs_measurement(top, height)
+        {
+            let galley = self.layout(ui, buffer.as_str(), wrap_width, top, height, selection);
+            let delta = old.y - old.origin - galley.pos_from_cursor(old.anchor).center().y;
+            if delta.abs() > 0.5 {
+                ui.add_space(delta);
+                ui.scroll_with_delta(egui::vec2(0., delta));
+            }
+            Some(galley)
+        } else {
+            None
+        };
+        let mut layout = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
+            // TextEdit calls the layouter again after editing the buffer.
+            if let Some(galley) = prepared.take()
+                && width.round() == wrap_width
+            {
+                return galley;
+            }
+            // A paste or replacement can cross the threshold mid-frame.
+            if can_page && text.as_str().len() >= MIN_BYTES {
+                self.layout(ui, text.as_str(), width, top, height, selection)
+            } else {
+                self.state = None;
+                let (font, color) = source_style(ui);
+                ui.fonts_mut(|fonts| fonts.layout_job(job(text.as_str(), &font, color, width)))
+            }
+        };
+        let editor = TextEdit::multiline(buffer)
+            .id(id)
+            .frame(egui::Frame::new().inner_margin(margin))
+            .margin(margin)
+            .code_editor()
+            .hint_text("写下第一行…")
+            .desired_width(f32::INFINITY)
+            .desired_rows(rows)
+            .layouter(&mut layout);
+        let output = editor.show(ui);
+        // A large deletion can leave the old scroll offset entirely beyond
+        // the new buffer until ScrollArea clamps it at the end of the pass.
+        if output.response.changed() && output.response.rect.bottom() < ui.clip_rect().top() {
+            ui.ctx()
+                .request_discard("show the shorter document at its clamped scroll offset");
+        }
+        output
+    }
+
+    fn needs_measurement(&self, top: f32, height: f32) -> bool {
+        self.state
+            .as_ref()
+            .and_then(|s| s.rendered.as_ref())
+            .is_some_and(|r| top < r.top || top + height > r.bottom)
+    }
+
+    pub(in crate::editor) fn is_active(&self) -> bool {
+        self.state.is_some()
+    }
+
+    fn layout(
+        &mut self,
+        ui: &Ui,
+        text: &str,
+        width: f32,
+        top: f32,
+        height: f32,
+        selection: Option<CCursorRange>,
+    ) -> Arc<Galley> {
+        let (font, color) = source_style(ui);
+        let scale = ui.ctx().pixels_per_point();
+        let width = width.round().max(1.);
+        let top = top.max(0.);
+        let height = height.max(100.);
+        let same_metrics = self.state.as_ref().is_some_and(|s| {
+            let f = &s.job.sections[0].format;
+            s.scale == scale && s.job.wrap.max_width == width && f.font_id == font
+        });
+        // Theme changes need new vertices, but measured heights still apply.
+        if !same_metrics
+            || self
+                .state
+                .as_ref()
+                .is_none_or(|s| s.job.text != text || s.job.sections[0].format.color != color)
+        {
+            let (regular, wide, row) = ui.fonts_mut(|fonts| {
+                (
+                    fonts.glyph_width(&font, 'M'),
+                    fonts.glyph_width(&font, '中'),
+                    line_height(&font),
+                )
+            });
+            self.state = Some(State::new(
+                job(text, &font, color, width),
+                scale,
+                regular,
+                wide,
+                row,
+                self.state.as_ref().filter(|_| same_metrics),
+            ));
+        }
+        let state = self.state.as_mut().unwrap();
+        let selection = selection.map_or([0, 0], |sel| {
+            [
+                state.at(sel.primary.index.0),
+                state.at(sel.secondary.index.0),
+            ]
+        });
+        let bottom = top + height;
+        ui.fonts_mut(|fonts| {
+            let mut real = |line: &str| fonts.layout_job(job(line, &font, color, width));
+            if let Some(last) = &state.rendered
+                && last.selection == selection
+                && last.top <= top
+                && last.bottom >= bottom
+                && last
+                    .live
+                    .iter()
+                    .all(|(i, galley)| Arc::ptr_eq(&real(state.text(*i)), galley))
+            {
+                return last.full.clone();
+            }
+            let space = real(" ");
+            if space.rows.len() != 1 || space.rows[0].glyphs.len() != 1 {
+                return real(text);
+            }
+            let chunk = spacer(&space, SPACER_CHARS, 0.);
+            let mut spacers = HashMap::new();
+            let mut live = Vec::new();
+            let mut parts = Vec::with_capacity(state.lines.len());
+            let mut y = 0f32;
+            let count = state.lines.len();
+            let low = top - height * 1.5;
+            let high = bottom + height * 1.5;
+            let near = selection.map(|index| state.around(index, height * 2.5));
+            for i in 0..count {
+                let line = &state.lines[i];
+                let chars = line.chars;
+                let h = line.height;
+                let render = i < 2
+                    || i + 2 >= count
+                    || (y + h >= low && y <= high)
+                    || near.iter().any(|range| range.contains(&i));
+                let galley = if render {
+                    let actual = real(state.text(i));
+                    state.lines[i].height = actual.size().y;
+                    live.push((i, actual.clone()));
+                    actual
+                } else {
+                    spacers
+                        .entry((chars, h.to_bits()))
+                        .or_insert_with(|| {
+                            // Share full chunks even when every logical line has a
+                            // different length. Only the last row carries height.
+                            let mut part = spacer(&space, chars % SPACER_CHARS, h);
+                            if chars >= SPACER_CHARS {
+                                let last = part.rows.pop().unwrap();
+                                part.rows
+                                    .resize(chars / SPACER_CHARS, chunk.rows[0].clone());
+                                part.rows.push(last);
+                            }
+                            Arc::new(part)
+                        })
+                        .clone()
+                };
+                y = (y * scale).round() / scale + galley.size().y;
+                parts.push(galley);
+            }
+            let full = Arc::new(Galley::concat(state.job.clone(), &parts, scale));
+            debug_assert_eq!(full.end().index.0, text.chars().count());
+            state.rendered = Some(Rendered {
+                full: full.clone(),
+                live,
+                top: low + height * 0.5,
+                bottom: high - height * 0.5,
+                selection,
+            });
+            full
+        })
+    }
+}
+
+// The native widget counts the glyph slots of each row to obtain a global
+// cursor. An offscreen line needs that count and a height, but no vertices.
+fn spacer(blank: &Galley, chars: usize, height: f32) -> Galley {
+    let mut part = blank.clone();
+    let row = Arc::make_mut(&mut part.rows[0].row);
+    let mut glyph = row.glyphs[0];
+    glyph.first_vertex = 0;
+    row.glyphs.resize(chars, glyph);
+    row.size = egui::vec2(0., height);
+    row.visuals = Default::default();
+    part.rect = egui::Rect::from_min_size(egui::Pos2::ZERO, row.size);
+    part.num_vertices = 0;
+    part.num_indices = 0;
+    part.mesh_bounds = egui::Rect::NOTHING;
+    part
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_coordinates_match_a_fresh_index_for_unicode_edits() {
+        fn build(text: &str, old: Option<&State>) -> State {
+            State::new(
+                job(text, &FontId::monospace(14.), Color32::WHITE, 145.),
+                1.,
+                8.,
+                14.,
+                18.,
+                old,
+            )
+        }
+        let source = "一\n\nb🙂\n𠮷a\u{301}\nA very long line of Chinese 字 and Latin.\n";
+        let old = build(source, None);
+        for (a, _) in source
+            .char_indices()
+            .chain(std::iter::once((source.len(), '\n')))
+        {
+            for b in (a..=source.len()).filter(|&i| source.is_char_boundary(i)) {
+                for insertion in ["", "\n", "\n\n", "一", "🐦\n", "\t中\n末"] {
+                    let after = format!("{}{insertion}{}", &source[..a], &source[b..]);
+                    let incremental = build(&after, Some(&old));
+                    let expected = build(&after, None);
+                    assert_eq!(incremental.lines.len(), expected.lines.len());
+                    for (i, line) in expected.lines.iter().enumerate() {
+                        let actual = &incremental.lines[i];
+                        assert_eq!(
+                            (actual.byte, actual.position, actual.chars, actual.height),
+                            (line.byte, line.position, line.chars, line.height)
+                        );
+                        assert_eq!(incremental.text(i), expected.text(i));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -2,12 +2,16 @@
 use super::*;
 use crate::document::SnapshotToken;
 
+mod guides;
+pub(super) mod paged;
+
 /// A character and its on-screen position survive wrapping changes. Avoid
 /// retaining an old galley or walking its rows on unchanged frames.
 pub(super) struct SourcePosition {
     token: SnapshotToken,
     width: f32,
     scale: f32,
+    paged: bool,
     origin: f32,
     caret: Option<CCursor>,
     pub(super) anchor: CCursor,
@@ -24,6 +28,7 @@ impl EditorSurface {
     ) {
         let width = output.galley.job.wrap.max_width;
         let scale = ui.ctx().pixels_per_point();
+        let paged = self.source_layout.is_active();
         let clip = ui.clip_rect();
         let origin = output.galley_pos.y - clip.top();
         let caret = text_edit_cursor_after_input(output).map(|range| range.primary);
@@ -31,7 +36,7 @@ impl EditorSurface {
         if let Some(old) = &self.source_position
             && old.token == token
         {
-            let resized = old.width != width || old.scale != scale;
+            let resized = old.width != width || old.scale != scale || old.paged != paged;
             if !resized && old.origin == origin && old.caret == caret {
                 return;
             }
@@ -51,6 +56,7 @@ impl EditorSurface {
                     token,
                     width,
                     scale,
+                    paged,
                     origin: origin + delta,
                     caret,
                     anchor: old.anchor,
@@ -66,6 +72,7 @@ impl EditorSurface {
             token,
             width,
             scale,
+            paged,
             origin,
             caret,
             anchor,
@@ -185,6 +192,9 @@ impl EditorSurface {
                                 selection_before: selection_before.clone(),
                             });
                         }
+                        let anchor = self.source_position.as_ref().filter(|old|
+                            composition.is_none() && requested_cursor.is_none()
+                                && scroll_offset.is_none() && old.token==document.snapshot_token());
                         let mut editor_buffer = TrackingTextBuffer::new(
                             if let Some(session) = composition.as_mut() {
                                 &mut session.visual_content
@@ -192,15 +202,12 @@ impl EditorSurface {
                                 &mut document.content
                             },
                         );
-                        let output = TextEdit::multiline(&mut editor_buffer)
-                            .id(editor_id)
-                            .font(egui::TextStyle::Monospace)
-                            .code_editor()
-                            .hint_text("写下第一行…")
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(desired_rows)
-                            .lock_focus(true)
-                            .show(ui);
+                        let background = ui.painter().add(egui::Shape::Noop);
+                        let output = self.source_layout.show(
+                            ui, &mut editor_buffer, editor_id, desired_rows,
+                            self.editor_cursor, anchor,
+                        );
+                        guides::paint(ui, &output, palette, background);
                         if let Some(cursor) = requested_cursor {
                             let cursor = text_edit_cursor_after_input(&output).unwrap_or(cursor);
                             let caret = output
