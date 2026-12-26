@@ -1252,9 +1252,12 @@ fn inline_code_wrappers(content: &str) -> (String, String) {
     (format!("{fence}{padding}"), format!("{padding}{fence}"))
 }
 
-fn toggle_inline_code(text: &mut String, selection: Range<usize>) -> Range<usize> {
-    let mut selected = char_to_byte(text, selection.start)..char_to_byte(text, selection.end);
-    let wrapper = pulldown_cmark::Parser::new_ext(text, crate::markdown::parser_options())
+fn parsed_inline_code(
+    text: &str,
+    selected: &Range<usize>,
+    expanded: &Range<usize>,
+) -> Option<(Range<usize>, Range<usize>)> {
+    pulldown_cmark::Parser::new_ext(text, crate::markdown::parser_options())
         .into_offset_iter()
         .find_map(|(event, syntax)| {
             if !matches!(event, pulldown_cmark::Event::Code(_)) {
@@ -1268,44 +1271,80 @@ fn toggle_inline_code(text: &mut String, selection: Range<usize>) -> Range<usize
                 body.start += 1;
                 body.end -= 1;
             }
-            (body == selected).then_some(syntax)
-        });
-    if let Some(wrapper) = wrapper {
-        let start = text[..wrapper.start].chars().count();
-        let content = text[selected].to_owned();
-        let end = start + content.chars().count();
-        text.replace_range(wrapper, &content);
-        return start..end;
+            (&body == selected || &body == expanded).then_some((syntax, body))
+        })
+}
+
+fn generated_inline_code(text: &str, body: &Range<usize>) -> Option<(Range<usize>, Range<usize>)> {
+    if body.start == 0 || body.end == text.len() {
+        return None;
     }
+    // A generated fence never cuts a longer backtick run in half.
+    let (before, after) = inline_code_wrappers(&text[body.clone()]);
+    let start = body.start.checked_sub(before.len())?;
+    let end = body.end + after.len();
+    (text.get(start..body.start) == Some(before.as_str())
+        && text.get(body.end..end) == Some(after.as_str())
+        && !text[..start].ends_with('`')
+        && !text[end..].starts_with('`'))
+    .then(|| (start..end, body.clone()))
+}
+
+fn toggle_inline_code(text: &mut String, selection: Range<usize>) -> Range<usize> {
+    let selected = char_to_byte(text, selection.start)..char_to_byte(text, selection.end);
     if selection.is_empty() {
         return toggle_wrap(text, selection, "`", "`");
     }
-
-    // A generated pair may not parse as inline code in its surrounding Markdown
-    // (for example after a backslash or inside a fenced block).
-    let (before, after) = inline_code_wrappers(&text[selected.clone()]);
-    if selected.start >= before.len()
-        && text.get(selected.start - before.len()..selected.start) == Some(before.as_str())
-        && text.get(selected.end..selected.end + after.len()) == Some(after.as_str())
-    {
-        return toggle_wrap(text, selection, &before, &after);
-    }
-
+    let mut expanded = selected.clone();
     // Adjacent source backticks would merge with the inserted fence, and a
     // later toggle would then remove them as syntax. Include those runs in
     // the content selection so they stay literal and can be restored intact.
-    selected.start -= text[..selected.start]
+    expanded.start -= text[..expanded.start]
         .bytes()
         .rev()
         .take_while(|byte| *byte == b'`')
         .count();
-    selected.end += text[selected.end..]
+    expanded.end += text[expanded.end..]
         .bytes()
         .take_while(|byte| *byte == b'`')
         .count();
-    let selection = byte_range_to_char_range(text, selected.clone());
-    let (before, after) = inline_code_wrappers(&text[selected]);
-    toggle_wrap(text, selection, &before, &after)
+
+    let parsed = parsed_inline_code(text, &selected, &expanded);
+    let wrapper = match parsed {
+        Some((syntax, body)) if body != selected => {
+            // A new inner pair can change block parsing, e.g. a fence with
+            // backticks in its info string becomes an inline span. Prefer the
+            // outer span only if it also existed before the inner pair.
+            if let Some((inner, _)) = generated_inline_code(text, &selected) {
+                let mut previous = text.clone();
+                previous.replace_range(inner.clone(), &text[selected.clone()]);
+                let bare = inner.start..inner.start + selected.len();
+                if parsed_inline_code(&previous, &bare, &bare).is_none() {
+                    *text = previous;
+                    return byte_range_to_char_range(text, bare);
+                }
+            }
+            Some((syntax, body))
+        }
+        // Surrounding Markdown may hide a generated pair from the parser.
+        None => generated_inline_code(text, &selected).or_else(|| {
+            (selected != expanded)
+                .then(|| generated_inline_code(text, &expanded))
+                .flatten()
+        }),
+        exact => exact,
+    };
+    if let Some((syntax, body)) = wrapper {
+        let removed = text[syntax.start..body.start].chars().count();
+        text.replace_range(body.end..syntax.end, "");
+        text.replace_range(syntax.start..body.start, "");
+        return selection.start - removed..selection.end - removed;
+    }
+    let (before, after) = inline_code_wrappers(&text[expanded.clone()]);
+    text.insert_str(expanded.end, &after);
+    text.insert_str(expanded.start, &before);
+    let start = expanded.start + before.len();
+    byte_range_to_char_range(text, start..start + expanded.len())
 }
 
 fn toggle_code_block(text: &mut String, selection: Range<usize>) -> Range<usize> {
@@ -1897,6 +1936,39 @@ mod tests {
                 expanded,
             );
             assert_eq!(source, original);
+        }
+    }
+
+    #[test]
+    fn inline_code_keeps_the_original_selection_when_literal_backticks_touch_a_padded_fence() {
+        for (source, selected, expected, remaining) in [
+            ("前`` `中🙂 ``后", 5..7, "前`中🙂后", 2..4),
+            ("前`` 中🙂` ``后", 4..6, "前中🙂`后", 1..3),
+            ("前`` `中🙂` ``后", 5..7, "前`中🙂`后", 2..4),
+            ("前``` ``中🙂` ```后", 7..9, "前``中🙂`后", 3..5),
+        ] {
+            let mut text = source.to_owned();
+            let next = apply_markdown_command(&mut text, selected, MarkdownCommand::InlineCode);
+            assert_eq!(text, expected);
+            assert_eq!(next, remaining);
+        }
+    }
+
+    #[test]
+    fn inline_code_round_trips_inside_unparsed_fences_and_space_only_spans() {
+        for (original, selection) in [
+            ("``` a\nb ```", 4..7),
+            ("``    ``", 3..5),
+            ("\\`` a ``", 4..5),
+            ("~~~\n`` a ``\n~~~", 7..8),
+        ] {
+            let mut text = original.to_owned();
+            let next =
+                apply_markdown_command(&mut text, selection.clone(), MarkdownCommand::InlineCode);
+            assert!(text.len() > original.len(), "{original:?}");
+            let restored = apply_markdown_command(&mut text, next, MarkdownCommand::InlineCode);
+            assert_eq!(text, original);
+            assert_eq!(restored, selection);
         }
     }
 
