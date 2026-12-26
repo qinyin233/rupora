@@ -907,6 +907,17 @@ fn resizing_a_pane_keeps_the_same_wrapped_passage_on_screen() {
         let at = source.find(target).unwrap();
         surface.queue_editor_selection(at..at);
         for width in [1000., 510., 940., 420., 1050.] {
+            if width == 510. && mode != ViewMode::Split {
+                // Resize while the previous gesture is still decaying.
+                frame_at_size(
+                    &mut surface,
+                    &mut doc,
+                    &ctx,
+                    mode,
+                    wheel_at(190., 26.),
+                    egui::vec2(1000., 640.),
+                );
+            }
             let mut output = egui::FullOutput::default();
             for _ in 0..7 {
                 (output, _) = frame_at_size(
@@ -1027,6 +1038,78 @@ fn preview_reveals_the_requested_line_of_a_code_block_taller_than_the_window() {
             assert!(
                 surface.pending_editor_cursor.is_none() && surface.split_preview_cursor.is_none()
             );
+        }
+    }
+}
+
+fn wheel_at(x: f32, dy: f32) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(egui::pos2(x, 240.)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+#[test]
+fn navigation_supersedes_wheel_inertia_until_the_next_gesture() {
+    let source = (0..360)
+        .map(|i| format!("Passage {i:03} {}", "A line of **text**. ".repeat(5)))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    for (mode, x) in [
+        (ViewMode::Split, 220.),
+        (ViewMode::Split, 950.),
+        (ViewMode::Edit, 220.),
+        (ViewMode::Preview, 220.),
+        (ViewMode::Hybrid, 220.),
+    ] {
+        let ctx = context();
+        let mut doc = document(&source);
+        let mut surface = EditorSurface::default();
+        surface.bind_document(Some(&doc), bookmark(0..0));
+        for _ in 0..4 {
+            frame(&mut surface, &mut doc, &ctx, mode, vec![]);
+        }
+        frame(&mut surface, &mut doc, &ctx, mode, wheel_at(x, -2100.));
+        let at = source.find("Passage 240").unwrap();
+        surface.queue_editor_selection(at..at);
+        for w in [WIDTH, 710., WIDTH] {
+            let mut output = egui::FullOutput::default();
+            for _ in 0..7 {
+                (output, _) = frame_at_size(
+                    &mut surface,
+                    &mut doc,
+                    &ctx,
+                    mode,
+                    vec![],
+                    egui::vec2(w, 800.),
+                );
+            }
+            let right = if mode == ViewMode::Split { w * 0.5 } else { w };
+            assert!(
+                visible_text_position(&output, "Passage 240", 0.0..right).is_some(),
+                "{mode:?} lost target at {w} after scroll at {x}"
+            );
+            if mode == ViewMode::Split {
+                assert!(
+                    visible_text_position(&output, "Passage 240", right..w).is_some(),
+                    "preview lost target at {w} after scroll at {x}"
+                );
+                assert_eq!(surface.split_scroll_driver, super::SplitScrollDriver::Caret);
+            }
+        }
+        if mode == ViewMode::Split {
+            frame(&mut surface, &mut doc, &ctx, mode, wheel_at(x, -64.));
+            let expected = if x < WIDTH / 2. {
+                super::SplitScrollDriver::Editor
+            } else {
+                super::SplitScrollDriver::Preview
+            };
+            assert_eq!(surface.split_scroll_driver, expected);
         }
     }
 }

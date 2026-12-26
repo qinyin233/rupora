@@ -35,11 +35,9 @@ impl EditorSurface {
             if !resized && old.origin == origin && old.caret == caret {
                 return;
             }
-            if resized
-                && allow_restore
-                && old.origin < 0.0
-                && ui.input(|input| input.smooth_scroll_delta().y == 0.0)
-            {
+            // ScrollArea also applies this frame's wheel delta. Skipping the
+            // wrap correction during inertia can move the caret pages away.
+            if resized && allow_restore && old.origin < 0.0 {
                 let desired = old.y.min(clip.height() * 0.95);
                 let delta = desired - relative_y(old.anchor);
                 ui.scroll_with_delta(egui::vec2(0.0, delta));

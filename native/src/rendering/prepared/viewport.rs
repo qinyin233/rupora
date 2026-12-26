@@ -97,7 +97,9 @@ impl<'a> PreparedDocument<'a, '_> {
             page
         };
         page.first_visible.set(None);
-        if ui.input(|input| input.smooth_scroll_delta().y != 0.0) {
+        if ui.input(|input| {
+            input.smooth_scroll_delta().y != 0.0 && input.time_since_last_scroll() == 0.0
+        }) {
             page.restore.set(None);
         }
         let clip = if ui.ctx().options(|options| options.screen_reader) {

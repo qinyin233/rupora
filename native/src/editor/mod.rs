@@ -178,6 +178,7 @@ pub(crate) enum OutlinePosition {
 pub(crate) struct EditorSurface {
     editor_cursor: Option<CCursorRange>,
     pending_editor_cursor: Option<CCursorRange>,
+    suppress_wheel_tail: bool,
     editor_widget_id: Option<egui::Id>,
     inline_cell_id: Option<egui::Id>,
     // Several implicit GFM cells can share a single source caret at line end.
@@ -422,6 +423,21 @@ impl EditorSurface {
         document: &mut Document,
         options: EditorOptions<'_>,
     ) -> EditorOutput {
+        // A wheel notch decays over several frames. An explicit jump takes
+        // priority over its remainder, including in the other split pane.
+        // A fresh gesture must take control again immediately.
+        if self.pending_editor_cursor.is_some() || self.suppress_wheel_tail {
+            let hovered = ui.rect_contains_pointer(ui.available_rect_before_wrap());
+            self.suppress_wheel_tail = ui.input_mut(|input| {
+                if !input.is_scrolling() || input.time_since_last_scroll() == 0.0 {
+                    return false;
+                }
+                if hovered {
+                    input.smooth_scroll_delta.y = 0.0;
+                }
+                true
+            });
+        }
         let mut output = EditorOutput::default();
         match options.mode {
             ViewMode::Edit => {
