@@ -4982,6 +4982,52 @@ fn heading_line_navigation_handles_unicode_and_out_of_range_lines() {
 }
 
 #[test]
+fn confirmation_never_authorizes_a_later_disk_version() {
+    for removed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("并发.md");
+        fs::write(&path, "原文").unwrap();
+        let mut app = isolated_app(directory.path());
+        app.open_paths([path.clone()]);
+        app.insert_text("草稿🙂", EditKind::Typing);
+        app.save_recovery_snapshot();
+        let before = app.session[0].snapshot();
+        if removed {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(&path, "外部甲").unwrap();
+        }
+        let result = app.save_current_path(0, |target, exists| {
+            assert_eq!(exists, !removed);
+            let timestamp = fs::metadata(target).and_then(|m| m.modified()).ok();
+            fs::write(target, "外部乙").unwrap();
+            if let Some(modified) = timestamp {
+                fs::File::options()
+                    .write(true)
+                    .open(target)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+            true
+        });
+        assert_eq!(fs::read_to_string(&path).unwrap(), "外部乙");
+        assert!(result.unwrap_err().contains("保存期间发生变化"));
+        assert_eq!(app.session[0].snapshot(), before);
+        assert!(app.session[0].dirty);
+        assert!(app.session[0].can_undo());
+        assert!(app.external_changes.has_conflict(app.session[0].id()));
+        assert_eq!(app.recovery_store.load().unwrap()[0].content, before.text());
+
+        assert!(!app.save_current_path(0, |_, _| false).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "外部乙");
+        assert!(app.save_current_path(0, |_, _| true).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before.text());
+        assert!(!app.session[0].dirty);
+    }
+}
+
+#[test]
 fn selected_save_path_does_not_overwrite_a_concurrent_creator() {
     for encoding in [None, Some(TextEncoding::Utf8)] {
         let directory = tempfile::tempdir().unwrap();

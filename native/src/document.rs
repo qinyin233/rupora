@@ -601,16 +601,35 @@ impl Document {
         overwrite_external: bool,
         encoding: TextEncoding,
     ) -> Result<(), String> {
+        self.save_with_conflict_check(encoding, |path, _| {
+            if overwrite_external {
+                Ok(true)
+            } else {
+                Err(format!(
+                    "文件已被其他程序修改：{}。保存会覆盖外部修改。",
+                    path.display()
+                ))
+            }
+        })
+        .map(|_| ())
+    }
+
+    /// The callback approves only the disk version observed before prompting.
+    /// Returning false cancels the save without changing the document.
+    pub(crate) fn save_with_conflict_check(
+        &mut self,
+        encoding: TextEncoding,
+        confirm: impl FnOnce(&Path, bool) -> Result<bool, String>,
+    ) -> Result<bool, String> {
         let path = self
             .path
             .as_ref()
             .ok_or_else(|| "文档尚未选择保存路径".to_owned())?;
         let target_fingerprint = fingerprint(path)?;
-        if !overwrite_external && target_fingerprint != self.file_fingerprint {
-            return Err(format!(
-                "文件已被其他程序修改：{}。保存会覆盖外部修改。",
-                path.display()
-            ));
+        if target_fingerprint != self.file_fingerprint
+            && !confirm(path, target_fingerprint.is_some())?
+        {
+            return Ok(false);
         }
         let content = self.line_ending.apply(&self.content);
         let bytes = encode_text(&content, &encoding)?;
@@ -624,7 +643,7 @@ impl Document {
             self.encoding = encoding;
             self.advance_revision();
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn save_as(&mut self, path: PathBuf, overwrite_existing: bool) -> Result<(), String> {

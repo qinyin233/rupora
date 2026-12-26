@@ -664,49 +664,29 @@ impl RuporaApp {
             return;
         }
 
-        let overwrite_external = if !needs_path {
-            match self.session[index].has_external_changes() {
-                Ok(true) => {
-                    self.external_changes
-                        .mark_conflict(self.session[index].id());
-                    let path = self.session[index]
-                        .path
-                        .as_deref()
-                        .map(Path::display)
-                        .map(|display| display.to_string())
-                        .unwrap_or_default();
-                    let confirmed = MessageDialog::new()
-                        .set_level(MessageLevel::Warning)
-                        .set_title("检测到外部修改")
-                        .set_description(format!(
-                            "{path}\n\n文件已被其他程序修改。确定用 RUPORA 中的内容覆盖吗？"
-                        ))
-                        .set_buttons(MessageButtons::YesNo)
-                        .show()
-                        == MessageDialogResult::Yes;
-                    if !confirmed {
-                        return;
-                    }
-                    true
-                }
-                Ok(false) => false,
-                Err(error) => {
-                    self.show_error("保存前检查失败", &error);
-                    return;
-                }
-            }
-        } else {
-            true
-        };
-
         let result = if let Some(path) = selected_path {
             self.save_to_selected_path(index, path, encoding)
+                .map(|()| true)
         } else {
-            self.session[index].save(overwrite_external)
+            self.save_current_path(index, |path, exists| {
+                let question = if exists {
+                    "文件已被其他程序修改。确定用 RUPORA 中的内容覆盖吗？"
+                } else {
+                    "原文件已被移走或删除。确定在原位置重新创建吗？"
+                };
+                MessageDialog::new()
+                    .set_level(MessageLevel::Warning)
+                    .set_title("检测到外部修改")
+                    .set_description(format!("{}\n\n{question}", path.display()))
+                    .set_buttons(MessageButtons::YesNo)
+                    .show()
+                    == MessageDialogResult::Yes
+            })
         };
 
         match result {
-            Ok(()) => {
+            Ok(false) => {}
+            Ok(true) => {
                 let document = &self.session[index];
                 self.status = format!(
                     "已保存：{} · {} · {}",
@@ -728,6 +708,19 @@ impl RuporaApp {
             }
             Err(error) => self.show_error("保存失败", &error),
         }
+    }
+
+    fn save_current_path(
+        &mut self,
+        index: usize,
+        confirm: impl FnOnce(&Path, bool) -> bool,
+    ) -> Result<bool, String> {
+        let document = &mut self.session[index];
+        let id = document.id();
+        document.save_with_conflict_check(document.encoding.clone(), |path, exists| {
+            self.external_changes.mark_conflict(id);
+            Ok(confirm(path, exists))
+        })
     }
 
     fn save_to_selected_path(
