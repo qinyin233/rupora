@@ -27,10 +27,25 @@ cargo test --locked --lib activating_a_format_button
 cargo test --locked --lib conflict_actions_fit
 cargo test --locked --lib library_keeps_focused
 cargo test --locked --lib overflowed
+cargo test --locked --lib dragging_workspace_panels
 cargo test --locked --lib presentation::tests
 ```
 
-本轮使用合成键盘、指针和 AccessKit 事件。新版仍待真实窗口的输入与点击验收，包含不同缩放比例下的文件切换、拖动侧栏和系统中文输入法选词。安装包与跨平台输入法检查另见 [#6](https://github.com/qinyin233/rupora/issues/6)。
+### Windows 真实窗口复测
+
+使用 Windows 11 x64、Rust 1.92.0 MSVC 和本地调试版，在 1320×860 的内容区内通过 Computer Use
+操作两篇临时文稿。以上截图仍来自离屏渲染。
+
+| 操作 | 结果 |
+| --- | --- |
+| 在写作视图输入「校对完成📝」，撤销、重做、保存，关闭后从最近列表重开 | 未保存圆点随编辑和保存变化。重开后文字完整，磁盘字节符合 UTF-8 和 CRLF，另一篇文稿的 SHA-256 未变 |
+| 切换长文件名文稿、明暗主题、写作、源码、分栏和阅读 | 当前文稿和正文一致，分栏中的标题、任务列表与大纲对应 |
+| 快速拖动文稿架和分栏右侧的大纲 | 基线 `07a6b25` 上两侧宽度未变。修复后文稿架加宽约 70 像素，大纲加宽约 60 像素，松开后保持 |
+| 在分栏源码中拖选 `RUPORA`，按 Ctrl+= 放大，缩窄两个面板后按 Ctrl+0 复位 | 编辑焦点和选区保持，磁盘内容未变 |
+
+回归测试按每批 1 至 4 个事件交付指针移动、按下、移动和释放，覆盖空文稿和含中文标题的文稿。
+两侧面板分别加宽 40 pt，下一帧核对宽度和正文。系统 DPI 切换、中文输入法候选选择和安装包仍待验证。
+跨平台输入法与安装包验收见 [#6](https://github.com/qinyin233/rupora/issues/6)。
 
 ## 2026-09-12 旧版工作区
 

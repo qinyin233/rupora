@@ -2545,6 +2545,68 @@ fn split_document_surfaces_start_at_the_same_height() {
 }
 
 #[test]
+fn dragging_workspace_panels_keeps_the_released_width() {
+    use egui::{Event, PointerButton, containers::PanelState};
+
+    // Exercise individual events, motion batched with either button edge,
+    // and a complete drag delivered in one native frame.
+    for batch_size in 1..=4 {
+        let source = if batch_size == 1 {
+            ""
+        } else {
+            "# 中文标题🌿\n\n正文"
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.session[0].content = source.into();
+        app.session[0].update_after_edit();
+        app.state.view_mode = ViewMode::Split;
+        app.state.show_outline = true;
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        for (name, sign) in [("documents", 1.0), ("outline", -1.0)] {
+            let rect = || {
+                PanelState::load(&ctx, egui::Id::new(name))
+                    .unwrap()
+                    .outer_rect
+            };
+            let panel = rect();
+            let from = if sign > 0.0 {
+                panel.right_center()
+            } else {
+                panel.left_center()
+            };
+            let to = from + egui::vec2(sign * 40.0, 0.0);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = [
+                Event::PointerMoved(from),
+                button(from, true),
+                Event::PointerMoved(to),
+                button(to, false),
+            ];
+            for batch in events.chunks(batch_size) {
+                shortcut_editor_frame(&mut app, &ctx, batch.to_vec());
+            }
+            drain_ordered_input(&mut app, &ctx);
+            shortcut_editor_frame(&mut app, &ctx, vec![]);
+            assert_eq!(
+                rect().width(),
+                panel.width() + 40.0,
+                "{name} batch_size={batch_size}"
+            );
+            assert_eq!(app.session[0].content, source);
+        }
+    }
+}
+
+#[test]
 fn workspace_keeps_one_document_identity_and_one_switch_per_view() {
     use egui::accesskit::{Role, Toggled};
 

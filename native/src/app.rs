@@ -121,6 +121,52 @@ fn has_pointer_gesture(raw: &egui::RawInput) -> bool {
     })
 }
 
+// egui hit-tests the last pointer position in a frame, and a press and release
+// in the same frame cannot start a drag. Keep ordinary clicks together.
+fn has_batched_drag(ctx: &Context, events: &[egui::Event]) -> bool {
+    use egui::{Event, PointerButton::Primary};
+
+    if events.len() < 2
+        || !events.iter().any(|event| {
+            matches!(
+                event,
+                Event::PointerButton {
+                    button: Primary,
+                    ..
+                }
+            )
+        })
+    {
+        return false;
+    }
+    let mut origin = ctx.input(|input| {
+        let pointer = &input.pointer;
+        pointer
+            .press_origin()
+            .filter(|_| pointer.primary_down() && !pointer.is_decidedly_dragging())
+    });
+    let threshold = ctx.options(|options| options.input_options.max_click_dist);
+    for event in events {
+        match event {
+            Event::PointerButton {
+                button: Primary,
+                pos,
+                pressed,
+                ..
+            } => {
+                origin = pressed.then_some(*pos);
+            }
+            Event::PointerMoved(pos)
+                if origin.is_some_and(|start| start.distance(*pos) > threshold) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn defer_close(ctx: &Context) {
     // eframe reads the close flag before calling raw_input_hook.
     ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -129,7 +175,7 @@ fn defer_close(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::Focus);
 }
 
-/// Keep pointer gestures intact, but never let a later click change the owner
+/// Keep clicks intact, but never let a later click change the owner
 /// of earlier typing. egui derives pointer and focus state before running UI.
 fn split_native_input(
     raw: &mut egui::RawInput,
@@ -2288,8 +2334,15 @@ impl RuporaApp {
 
     fn editor(&mut self, root: &mut Ui) {
         let palette = app_palette(self.state.dark);
+        // Keep editor scroll areas out of the adjacent panels' resize handles.
+        let grab = root.style().interaction.resize_grab_radius_side.ceil() as i8;
+        let edges = Margin {
+            left: if self.state.show_sidebar { grab } else { 0 },
+            right: if self.state.show_outline { grab } else { 0 },
+            ..Default::default()
+        };
         CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette.surface))
+            .frame(egui::Frame::new().fill(palette.surface).inner_margin(edges))
             .show(root, |ui| {
                 let Some(index) = self.session.active_index() else {
                     ui.add_space((ui.available_height() * 0.2).min(120.0));
@@ -2572,7 +2625,12 @@ impl eframe::App for RuporaApp {
                 .values()
                 .all(|viewport| viewport.events.is_empty())
             && raw.events.iter().all(is_editor_event);
+        let batched_drag = has_batched_drag(ctx, &raw.events);
         let classify = |event: &egui::Event, first: bool| match event {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                ..
+            } if batched_drag => InputGroup::Standalone,
             egui::Event::Key {
                 key, pressed: true, ..
             } if first
@@ -2597,7 +2655,7 @@ impl eframe::App for RuporaApp {
             | egui::Event::WindowFocused(_) => InputGroup::Standalone,
             _ => InputGroup::Pointer,
         };
-        if !can_stage
+        let split_keyboard = !can_stage
             && raw.events.iter().any(|event| {
                 matches!(
                     event,
@@ -2609,8 +2667,8 @@ impl eframe::App for RuporaApp {
                         | egui::Event::Ime(_)
                         | egui::Event::AccessKitActionRequest(_)
                 )
-            })
-        {
+            });
+        if batched_drag || split_keyboard {
             let close_requested = raw.viewport().close_requested();
             let mut packets = split_native_input(raw, ctx.input(|input| input.focused), classify);
             *raw = packets.pop_front().expect("nonempty native input");

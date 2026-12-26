@@ -911,6 +911,8 @@ impl RuporaApp {
                     .inner_margin(Margin::symmetric(16, 32)),
             )
             .show(root, |ui| {
+                // Preserve the chosen panel width even when there are no heading rows.
+                ui.set_min_width(ui.available_width());
                 let edge = ui.max_rect().left() - 16.0;
                 ui.painter().vline(
                     edge,
