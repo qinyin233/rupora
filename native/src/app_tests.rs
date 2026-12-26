@@ -1262,6 +1262,65 @@ fn ordered_shortcuts_shell_barriers_preserve_document_ownership() {
 }
 
 #[test]
+fn literal_code_emphasis_keeps_reverse_selection_and_reading_mode() {
+    for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        app.session[0].content = "a `abc` b".into();
+        app.session[0].update_after_edit();
+        app.editor_surface
+            .select_cursor(CCursorRange::two(CCursor::new(6), CCursor::new(3)));
+        let ctx = Context::default();
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        let cursor = app.editor_surface.cursor().unwrap();
+        assert_eq!(cursor.primary.index, CCursor::new(3).index);
+        for key in [Key::B, Key::I] {
+            shortcut_editor_frame(&mut app, &ctx, vec![command_key(key)]);
+            drain_ordered_input(&mut app, &ctx);
+            assert_eq!(
+                app.editor_surface.cursor(),
+                Some(cursor),
+                "{mode:?}, {key:?}"
+            );
+            assert_ne!(app.status, "已应用 Markdown 格式");
+        }
+        app.execute(AppCommand::SetView(ViewMode::Preview));
+        app.execute(AppCommand::Format(MarkdownCommand::Bold));
+        assert_eq!(app.state.view_mode, ViewMode::Preview);
+        assert!(!app.session[0].can_undo());
+    }
+}
+
+#[test]
+fn literal_code_emphasis_shortcuts_preserve_cursor_and_history() {
+    for mode in [ViewMode::Hybrid, ViewMode::Edit, ViewMode::Split] {
+        for (text, at) in [("```\n****\n```", 6), ("中 `****` 末", 5)] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut app = isolated_app(directory.path());
+            app.new_document();
+            app.state.view_mode = mode;
+            app.session[0].content = text.into();
+            app.session[0].update_after_edit();
+            app.queue_editor_selection(at..at);
+            let ctx = Context::default();
+            install_fonts(&ctx);
+            shortcut_editor_frame(&mut app, &ctx, vec![]);
+            let before = app.session[0].snapshot_token();
+            for key in [Key::B, Key::I] {
+                shortcut_editor_frame(&mut app, &ctx, vec![command_key(key)]);
+                drain_ordered_input(&mut app, &ctx);
+                assert_eq!(app.session[0].content, text, "{mode:?}, {key:?}");
+                assert_eq!(app.active_selection(0), at..at, "{mode:?}, {key:?}");
+                assert_eq!(app.session[0].snapshot_token(), before);
+                assert!(!app.session[0].can_undo());
+            }
+        }
+    }
+}
+
+#[test]
 fn ordered_shortcuts_undo_precedes_save() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("ordered-save.md");

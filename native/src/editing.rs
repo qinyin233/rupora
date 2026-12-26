@@ -395,15 +395,44 @@ fn collect_byte_matches(text: &str, query: &str, match_case: bool) -> Vec<Range<
         .collect()
 }
 
+/// Stars in code are literal, even when they look like an empty format pair.
+/// Allow emphasis around a complete code span and at either prose boundary.
+fn emphasis_cuts_code(text: &str, selected: &Range<usize>) -> bool {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+
+    Parser::new_ext(text, crate::markdown::parser_options())
+        .into_offset_iter()
+        .take_while(|(_, range)| range.start <= selected.end)
+        .any(|(event, range)| match event {
+            Event::Code(_) if range.end > selected.start => {
+                let syntax = crate::markdown::inline_code_source_ranges(text, range.clone())
+                    .map_or(range, |(syntax, _)| syntax);
+                let inside = |at| syntax.start < at && at < syntax.end;
+                inside(selected.start) || inside(selected.end)
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                // An indented block's range can include its final newline.
+                selected.start < range.end
+                    || (selected.start == range.end
+                        && (matches!(kind, CodeBlockKind::Fenced(_))
+                            || !text[range].ends_with(['\r', '\n'])))
+            }
+            _ => false,
+        })
+}
+
 fn toggle_emphasis(text: &mut String, selection: Range<usize>, marker: &str) -> Range<usize> {
     let Some(kind) = crate::inline_format::InlineFormat::for_marker(marker) else {
         return toggle_markdown_emphasis(text, selection, marker);
     };
-    if selection.is_empty() {
-        return toggle_markdown_emphasis(text, selection, marker);
-    }
     let selected = char_to_byte(text, selection.start)..char_to_byte(text, selection.end);
     if text[selected.clone()].contains(['\r', '\n']) {
+        return toggle_markdown_emphasis(text, selection, marker);
+    }
+    if emphasis_cuts_code(text, &selected) {
+        return selection;
+    }
+    if selection.is_empty() {
         return toggle_markdown_emphasis(text, selection, marker);
     }
     let spans = crate::inline_format::spans(text);
@@ -1868,6 +1897,72 @@ mod tests {
         let selection = apply_markdown_command(&mut text, selection, MarkdownCommand::Bold);
         assert_eq!(text, "你好 world");
         assert_eq!(selection, 0..2);
+    }
+
+    #[test]
+    fn emphasis_keeps_literal_code_at_carets_and_selections() {
+        for (original, selection) in [
+            ("```\n****\n```", 6..6),
+            ("`****`", 3..3),
+            ("~~~rust\r\n**中🙂**\r\n~~~", 11..13),
+            ("> ````\n> ****\n> ````", 11..11),
+            ("    ****", 6..6),
+            ("甲🙂``**中🙂**``尾", 6..8),
+            ("前`中🙂`后", 2..4),
+            ("前`中🙂`后", 3..3),
+            ("**`****`**", 5..5),
+            ("```\n中", 5..5),
+            ("    中", 4..5),
+            ("- ~~~\n  ****\n  ~~~", 10..10),
+            ("甲 `中🙂` 乙", 0..4),
+            ("甲 `中🙂` 乙", 4..8),
+        ] {
+            for command in [MarkdownCommand::Bold, MarkdownCommand::Italic] {
+                let mut text = original.to_owned();
+                let next = apply_markdown_command(&mut text, selection.clone(), command);
+                assert_eq!(
+                    crate::markdown::render_html_fragment(&text),
+                    crate::markdown::render_html_fragment(original),
+                    "{command:?} {selection:?}: {original:?} -> {text:?}"
+                );
+                assert_eq!(text, original);
+                assert_eq!(next, selection);
+            }
+        }
+    }
+
+    #[test]
+    fn emphasis_keeps_prose_and_outer_code_span_toggles() {
+        for (command, marker, tag) in [
+            (MarkdownCommand::Bold, "**", "strong"),
+            (MarkdownCommand::Italic, "*", "em"),
+        ] {
+            let original = "甲 `中🙂` 乙";
+            let mut text = original.to_owned();
+            let next = apply_markdown_command(&mut text, 2..6, command);
+            assert_eq!(text, format!("甲 {marker}`中🙂`{marker} 乙"));
+            assert!(
+                crate::markdown::render_html_fragment(&text)
+                    .contains(&format!("<{tag}><code>中🙂</code></{tag}>"))
+            );
+            assert_eq!(apply_markdown_command(&mut text, next, command), 2..6);
+            assert_eq!(text, original);
+            for (original, caret) in [
+                (original, 2),
+                (original, 6),
+                ("    code\n正文", 9),
+                ("```\ncode\n```\n正文", 13),
+            ] {
+                let mut text = original.to_owned();
+                let next = apply_markdown_command(&mut text, caret..caret, command);
+                assert_eq!(next.start, caret + marker.len());
+                assert_eq!(
+                    apply_markdown_command(&mut text, next, command),
+                    caret..caret
+                );
+                assert_eq!(text, original);
+            }
+        }
     }
 
     #[test]

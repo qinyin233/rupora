@@ -263,10 +263,13 @@ impl EditorSurface {
     ) -> &'static str {
         let selection = self.selection(document);
         let mut next = selection.clone();
-        document.edit(EditKind::Format, Some(selection.clone()), |text| {
+        let changed = document.edit(EditKind::Format, Some(selection.clone()), |text| {
             next = editing::apply_markdown_command(text, selection, command);
             Some(next.clone())
         });
+        if !changed {
+            return "当前位置未应用格式";
+        }
         self.document_edited(document, Some(next));
         "已应用 Markdown 格式"
     }

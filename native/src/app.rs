@@ -1451,11 +1451,12 @@ impl RuporaApp {
         let Some(document) = self.session.active_mut() else {
             return;
         };
+        let before = document.snapshot_token();
         self.status = self
             .editor_surface
             .apply_format(document, command)
             .to_owned();
-        if self.state.view_mode == ViewMode::Preview {
+        if self.state.view_mode == ViewMode::Preview && document.snapshot_token() != before {
             self.state.view_mode = ViewMode::Edit;
         }
     }
