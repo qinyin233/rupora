@@ -92,11 +92,49 @@ struct OrderedInputPass {
     cursor: Option<CCursorRange>,
 }
 
-/// Partition a native IME packet before egui derives pointer and focus state.
-/// TextEdit still executes every edit; only delivery boundaries change here.
-fn split_native_ime_input(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputGroup {
+    Keyboard,
+    Pointer,
+    Standalone,
+}
+
+fn is_editor_event(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { .. }
+            | egui::Event::PointerMoved(_)
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Copy
+            | egui::Event::Cut
+            | egui::Event::Ime(_)
+    )
+}
+
+fn has_pointer_gesture(raw: &egui::RawInput) -> bool {
+    raw.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::PointerButton { .. } | egui::Event::Touch { .. }
+        )
+    })
+}
+
+fn defer_close(ctx: &Context) {
+    // eframe reads the close flag before calling raw_input_hook.
+    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(ViewportCommand::Focus);
+}
+
+/// Keep pointer gestures intact, but never let a later click change the owner
+/// of earlier typing. egui derives pointer and focus state before running UI.
+fn split_native_input(
     raw: &mut egui::RawInput,
     previous_focused: bool,
+    classify: impl Fn(&egui::Event, bool) -> InputGroup,
 ) -> VecDeque<egui::RawInput> {
     let explicit_focus = raw
         .events
@@ -108,24 +146,21 @@ fn split_native_ime_input(
         raw.focused
     };
     let mut remaining: VecDeque<_> = std::mem::take(&mut raw.events).into();
-    let mut groups = Vec::new();
-    let mut prefix = Vec::new();
+    let mut groups: Vec<(Vec<egui::Event>, bool)> = Vec::new();
+    let mut previous = InputGroup::Standalone;
     while let Some(event) = remaining.pop_front() {
-        let ordinary_keyboard = matches!(
-            event,
-            egui::Event::Key { .. }
-                | egui::Event::Text(_)
-                | egui::Event::Paste(_)
-                | egui::Event::Copy
-                | egui::Event::Cut
+        // Subsequent keyboard runs will be classified again on delivery,
+        // once the preceding gesture has established their actual focus.
+        let group = classify(
+            &event,
+            groups.is_empty() || (groups.len() == 1 && previous == InputGroup::Keyboard),
         );
-        if ordinary_keyboard {
-            prefix.push(event);
+        if group != InputGroup::Standalone && group == previous {
+            let (events, _) = groups.last_mut().expect("previous input group");
+            events.push(event);
             continue;
         }
-        if !prefix.is_empty() {
-            groups.push((std::mem::take(&mut prefix), focused));
-        }
+        previous = group;
         if let egui::Event::WindowFocused(next) = &event {
             focused = *next;
         }
@@ -140,9 +175,6 @@ fn split_native_ime_input(
         }
         groups.push((events, focused));
     }
-    if !prefix.is_empty() {
-        groups.push((prefix, focused));
-    }
 
     // Aggregate native effects have no position within the event list. Apply
     // them once, after all preceding text has reached the editor UI.
@@ -153,23 +185,28 @@ fn split_native_ime_input(
             .values()
             .any(|viewport| !viewport.events.is_empty())
         || focused != raw.focused;
+    let terminal = needs_terminal.then(|| {
+        let terminal = raw.take();
+        raw.hovered_files.clear();
+        raw.screen_rect = terminal.screen_rect;
+        raw.safe_area_insets = terminal.safe_area_insets;
+        raw.max_texture_side = terminal.max_texture_side;
+        terminal
+    });
     let mut packets = VecDeque::new();
     for (events, focused) in groups {
         let mut packet = raw.clone();
         packet.events = events;
         packet.focused = focused;
-        packet.dropped_files.clear();
-        packet.hovered_files.clear();
-        for (id, viewport) in &mut packet.viewports {
-            viewport.events.clear();
-            if *id == packet.viewport_id && viewport.focused.is_some() {
-                viewport.focused = Some(focused);
-            }
+        if let Some(viewport) = packet.viewports.get_mut(&packet.viewport_id)
+            && viewport.focused.is_some()
+        {
+            viewport.focused = Some(focused);
         }
         packets.push_back(packet);
     }
-    if needs_terminal {
-        packets.push_back(raw.clone());
+    if let Some(terminal) = terminal {
+        packets.push_back(terminal);
     }
     packets
 }
@@ -204,6 +241,8 @@ pub struct RuporaApp {
     ordered_input_budget: Option<NonZeroUsize>,
     ordered_raw_input: VecDeque<egui::RawInput>,
     ordered_shell_pending: bool,
+    resume_focus: Option<egui::Id>,
+    replaying_input: bool,
     ordered_pointer_barrier: bool,
     replayed_close: bool,
 }
@@ -384,6 +423,8 @@ impl RuporaApp {
             ordered_input_budget: None,
             ordered_raw_input: VecDeque::new(),
             ordered_shell_pending: false,
+            resume_focus: None,
+            replaying_input: false,
             ordered_pointer_barrier: false,
             replayed_close: false,
         }
@@ -872,10 +913,14 @@ impl RuporaApp {
             // navigation to the adjacent preview or sidebar.
             ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
             if ctx.input(|input| {
-                input.events.iter().any(|event| {
-                    self.input_shortcut_action(event, true).is_some()
-                        || matches!(event, egui::Event::Ime(_))
-                })
+                // Even a plain text prefix must be acknowledged by the editor
+                // before a queued click or close can run in a hidden window.
+                ((!self.ordered_raw_input.is_empty() || input.viewport().visible() == Some(false))
+                    && !input.events.is_empty())
+                    || input.events.iter().any(|event| {
+                        self.input_shortcut_action(event, true).is_some()
+                            || matches!(event, egui::Event::Ime(_))
+                    })
             }) {
                 let events = ctx.input_mut(|input| std::mem::take(&mut input.events));
                 self.ordered_input_pass = Some(OrderedInputPass {
@@ -910,7 +955,7 @@ impl RuporaApp {
         }
     }
 
-    fn can_defer_format_input(&self, ctx: &Context) -> bool {
+    fn editor_owns_keyboard(&self, ctx: &Context) -> bool {
         self.ordered_input_pass.is_none()
             && self.session.active_id().is_some()
             && self.state.view_mode != ViewMode::Preview
@@ -918,32 +963,24 @@ impl RuporaApp {
                 .editor_surface
                 .widget_id()
                 .is_some_and(|id| ctx.memory(|memory| memory.focused()) == Some(id))
-            && !self.find_open
+            && !(self.find_open && self.find_focus_requested)
             && !self.command_palette_open
             && !self.shortcut_settings_open
             && self.external_diff_view.is_none()
             && self.table_editor.is_none()
             && !self.about_open
             && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|input| !input.pointer.any_down() && !input.any_touches())
+    }
+
+    fn can_defer_format_input(&self, ctx: &Context) -> bool {
+        self.editor_owns_keyboard(ctx)
             && ctx.input(|input| {
                 input.focused
                     && !input.viewport().close_requested()
-                    && !input.pointer.any_down()
-                    && !input.any_touches()
                     && input.raw.dropped_files.is_empty()
                     && input.raw.hovered_files.is_empty()
-                    && input.events.iter().all(|event| {
-                        matches!(
-                            event,
-                            egui::Event::Key { .. }
-                                | egui::Event::PointerMoved(_)
-                                | egui::Event::Text(_)
-                                | egui::Event::Paste(_)
-                                | egui::Event::Copy
-                                | egui::Event::Cut
-                                | egui::Event::Ime(_)
-                        )
-                    })
+                    && input.events.iter().all(is_editor_event)
             })
     }
 
@@ -1060,12 +1097,7 @@ impl RuporaApp {
     }
 
     fn enqueue_ordered_raw_input(&mut self, ctx: &Context, raw: egui::RawInput) {
-        self.ordered_pointer_barrier |= raw.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::PointerButton { .. } | egui::Event::Touch { .. }
-            )
-        });
+        self.ordered_pointer_barrier |= has_pointer_gesture(&raw);
         let only_hover = |input: &egui::RawInput| {
             input
                 .events
@@ -1780,7 +1812,7 @@ impl RuporaApp {
         let mut relink = false;
         let missing = !path.exists();
         let palette = app_palette(self.state.dark);
-        Panel::top("external-change")
+        Panel::top(egui::Id::new(("external-change", document_id)))
             .frame(
                 egui::Frame::new()
                     .fill(palette.accent_soft)
@@ -2459,6 +2491,23 @@ impl eframe::App for RuporaApp {
         }
         self.restore_ordered_input_budget(ctx);
         self.replayed_close = false;
+        self.replaying_input = false;
+        // eframe skips App::ui while minimized or occluded. A hidden pass
+        // also drops egui's widget hit-test map. Paint once on return before
+        // dispatching a queued click, or Enter on a previously focused row.
+        let visible = raw.viewport().visible().unwrap_or(true);
+        if !visible
+            && self.ordered_input_pass.is_none()
+            && !self.ordered_shell_pending
+            && (!self.ordered_raw_input.is_empty()
+                || (!raw.events.is_empty()
+                    && (!self.editor_owns_keyboard(ctx)
+                        || !raw.focused
+                        || raw.events.iter().any(|event| !is_editor_event(event)))))
+        {
+            self.resume_focus = ctx.memory(|memory| memory.focused());
+            self.ordered_shell_pending = true;
+        }
         if self.ordered_input_pass.is_some()
             || self.ordered_shell_pending
             || !self.ordered_raw_input.is_empty()
@@ -2479,13 +2528,7 @@ impl eframe::App for RuporaApp {
                 self.enqueue_ordered_raw_input(ctx, raw.take());
             }
             if close_requested {
-                // eframe captures this request before calling raw_input_hook.
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                if self.ordered_input_pass.is_some() || self.ordered_shell_pending {
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
+                defer_close(ctx);
             }
             if self.ordered_input_pass.is_some() || self.ordered_shell_pending {
                 raw.events.clear();
@@ -2500,8 +2543,13 @@ impl eframe::App for RuporaApp {
                     .events
                     .clear();
             } else if let Some(mut queued) = self.ordered_raw_input.pop_front() {
-                // Replay event ownership, but keep the native clock monotonic.
+                // Keep the current native clock and visibility on replay.
                 queued.time = raw.time;
+                if let Some(viewport) = queued.viewports.get_mut(&queued.viewport_id) {
+                    viewport.minimized = raw.viewport().minimized;
+                    viewport.occluded = raw.viewport().occluded;
+                }
+                self.replaying_input = true;
                 self.replayed_close = queued.viewport().close_requested();
                 *raw = queued;
                 if self.ordered_raw_input.is_empty() {
@@ -2509,50 +2557,74 @@ impl eframe::App for RuporaApp {
                 }
             }
         }
-        // The fast route uses editor passes. Anything that cannot use that
-        // route must isolate IME through RawInput instead: replacing only
-        // InputState.events cannot replay native pointer/focus transitions.
-        let can_stage_ime = self.can_defer_format_input(ctx)
-            && raw.focused
+        // A keyboard-only editor packet can use the ordered pass scheduler.
+        // Mixed packets need real native boundaries, including for a button
+        // activated by Enter immediately before a save shortcut.
+        let editor_focused = self.editor_owns_keyboard(ctx) && raw.focused;
+        // Without a focused widget, an immediate format command places the
+        // caret inside its new delimiters and delivers text to that editor.
+        let no_widget_focused = ctx.memory(|memory| memory.focused().is_none());
+        let can_stage = editor_focused
             && raw.dropped_files.is_empty()
             && raw.hovered_files.is_empty()
             && raw
                 .viewports
                 .values()
                 .all(|viewport| viewport.events.is_empty())
-            && raw.events.iter().all(|event| {
+            && raw.events.iter().all(is_editor_event);
+        let classify = |event: &egui::Event, first: bool| match event {
+            egui::Event::Key {
+                key, pressed: true, ..
+            } if first
+                && !editor_focused
+                && (matches!(key, Key::Enter | Key::Tab)
+                    || match self.input_shortcut_action(event, true) {
+                        Some(InputShortcut::App(ShortcutAction::Command(AppCommand::Format(
+                            _,
+                        )))) => !no_widget_focused,
+                        action => action.is_some(),
+                    }) =>
+            {
+                InputGroup::Standalone
+            }
+            egui::Event::Key { .. }
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Copy
+            | egui::Event::Cut => InputGroup::Keyboard,
+            egui::Event::Ime(_)
+            | egui::Event::AccessKitActionRequest(_)
+            | egui::Event::WindowFocused(_) => InputGroup::Standalone,
+            _ => InputGroup::Pointer,
+        };
+        if !can_stage
+            && raw.events.iter().any(|event| {
                 matches!(
                     event,
-                    egui::Event::Key { .. }
-                        | egui::Event::PointerMoved(_)
+                    egui::Event::Key { pressed: true, .. }
                         | egui::Event::Text(_)
                         | egui::Event::Paste(_)
                         | egui::Event::Copy
                         | egui::Event::Cut
                         | egui::Event::Ime(_)
+                        | egui::Event::AccessKitActionRequest(_)
                 )
-            });
-        if raw
-            .events
-            .iter()
-            .any(|event| matches!(event, egui::Event::Ime(_)))
-            && !can_stage_ime
+            })
         {
             let close_requested = raw.viewport().close_requested();
-            let mut packets = split_native_ime_input(raw, ctx.input(|input| input.focused));
-            *raw = packets.pop_front().expect("native IME prefix");
-            let has_suffix = !packets.is_empty();
+            let mut packets = split_native_input(raw, ctx.input(|input| input.focused), classify);
+            *raw = packets.pop_front().expect("nonempty native input");
             for packet in packets.into_iter().rev() {
+                self.ordered_pointer_barrier |= has_pointer_gesture(&packet);
                 self.ordered_raw_input.push_front(packet);
             }
             self.replayed_close = raw.viewport().close_requested();
-            self.ordered_pointer_barrier |= has_suffix;
             if close_requested && !self.replayed_close {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                defer_close(ctx);
             }
-            if has_suffix {
-                ctx.request_repaint();
-            }
+        }
+        if visible && !self.ordered_raw_input.is_empty() {
+            ctx.request_repaint();
         }
         let command_count = if self.ordered_input_pass.is_some()
             || self.ordered_shell_pending
@@ -2591,8 +2663,12 @@ impl eframe::App for RuporaApp {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
         }
-        self.poll_instance_requests(ctx);
-        self.poll_background();
+        // A later open request must not change which document receives a
+        // queued edit or save, even on the last packet of the batch.
+        if !self.replaying_input && self.ordered_raw_input.is_empty() {
+            self.poll_instance_requests(ctx);
+            self.poll_background();
+        }
         self.handle_shortcuts(ctx);
         if self.ordered_input_pass.is_some() {
             return;
@@ -2600,7 +2676,9 @@ impl eframe::App for RuporaApp {
         self.restore_ordered_input_budget(ctx);
         self.handle_dropped_files(ctx);
         self.save_recovery_snapshot_if_due();
-        self.check_external_changes_if_due();
+        if !self.replaying_input && self.ordered_raw_input.is_empty() {
+            self.check_external_changes_if_due();
+        }
         let close_sent = self.confirm_application_close(ctx);
         // One native close request may span several egui passes, but should
         // prompt (or issue the replayed Close command) only once.
@@ -2620,6 +2698,9 @@ impl eframe::App for RuporaApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
         let completing_shell_barrier = self.ordered_shell_pending;
+        if let Some(id) = self.resume_focus.take() {
+            ui.ctx().memory_mut(|memory| memory.request_focus(id));
+        }
         self.sidebar(ui);
         self.top_bar(ui);
         self.find_bar(ui);

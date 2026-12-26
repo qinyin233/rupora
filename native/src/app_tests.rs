@@ -1005,6 +1005,10 @@ fn shortcut_raw_frame(
     mut raw: egui::RawInput,
     visible: bool,
 ) -> egui::FullOutput {
+    raw.viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .minimized = Some(!visible);
     raw.screen_rect = Some(egui::Rect::from_min_size(
         egui::Pos2::ZERO,
         egui::vec2(1000.0, 800.0),
@@ -1259,6 +1263,440 @@ fn ordered_shortcuts_shell_barriers_preserve_document_ownership() {
     }
     assert_eq!(results[1], results[0]);
     assert_eq!(results[1][0], "A中****B");
+}
+
+fn wheel_event() -> egui::Event {
+    egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -5.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn mixed_order_conflict_action_cannot_follow_a_switch_to_a_different_file() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    for switch_first in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        for name in ["one.md", "two.md"] {
+            let path = directory.path().join(name);
+            fs::write(&path, name).unwrap();
+            app.session.insert(Document::open(&path).unwrap());
+            fs::write(&path, "external").unwrap();
+            app.external_changes
+                .mark_conflict(app.session.active_id().unwrap());
+        }
+        app.restore_active_view_state();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_fonts(&ctx);
+        let tree = shortcut_editor_frame(&mut app, &ctx, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let click = |label| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label))
+                    .unwrap()
+                    .0,
+                data: None,
+            })
+        };
+        let mut events = vec![click("三方合并"), click("one.md")];
+        if switch_first {
+            events.reverse();
+        }
+        shortcut_editor_frame(&mut app, &ctx, events);
+        drain_ordered_input(&mut app, &ctx);
+        assert_eq!(app.session.active_index(), Some(0));
+        assert_eq!(app.session[0].content, "one.md");
+        assert_eq!(
+            app.session[1].content,
+            if switch_first { "two.md" } else { "external" }
+        );
+    }
+}
+
+#[test]
+fn mixed_order_hidden_tail_waits_for_the_editor() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.queue_editor_selection(0..0);
+    let ctx = Context::default();
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    shortcut_editor_frame(
+        &mut app,
+        &ctx,
+        vec![wheel_event(), egui::Event::Text("尾".into())],
+    );
+    for _ in 0..3 {
+        shortcut_raw_frame(&mut app, &ctx, egui::RawInput::default(), false);
+        assert!(app.session[0].content.is_empty());
+    }
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    drain_ordered_input(&mut app, &ctx);
+    assert_eq!(app.session[0].content, "尾");
+}
+
+#[test]
+fn mixed_order_hidden_close_resumes_before_closing_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.queue_editor_selection(0..0);
+    let ctx = Context::default();
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    let mut raw = egui::RawInput {
+        events: vec![egui::Event::Text("前".into())],
+        ..Default::default()
+    };
+    raw.viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let output = shortcut_raw_frame(&mut app, &ctx, raw, false);
+    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+    for expected in [
+        ViewportCommand::CancelClose,
+        ViewportCommand::Minimized(false),
+        ViewportCommand::Visible(true),
+        ViewportCommand::Focus,
+    ] {
+        assert!(commands.contains(&expected), "{expected:?}");
+    }
+    assert!(app.session[0].content.is_empty());
+    app.allow_close = true;
+    let mut count = 0;
+    for _ in 0..5 {
+        let output = shortcut_editor_frame(&mut app, &ctx, vec![]);
+        for command in &output.viewport_output[&egui::ViewportId::ROOT].commands {
+            if matches!(command, ViewportCommand::Close) {
+                assert_eq!(app.session[0].content, "前");
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn mixed_order_drop_opens_file_after_typing_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dropped.md");
+    fs::write(&path, "磁盘").unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.queue_editor_selection(0..0);
+    let ctx = Context::default();
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    let raw = egui::RawInput {
+        events: vec![egui::Event::Text("原文".into())],
+        dropped_files: vec![egui::DroppedFile {
+            path: Some(path.clone()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    shortcut_raw_frame(&mut app, &ctx, raw, true);
+    drain_ordered_input(&mut app, &ctx);
+    assert_eq!(app.session.active_index(), Some(1));
+    assert_eq!(app.session[0].content, "原文");
+    assert_eq!(app.session[1].content, "磁盘");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "磁盘");
+    assert!(!app.session[1].can_undo());
+    app.activate_document(0);
+    assert_eq!(app.active_selection(0), 2..2);
+    app.undo_active();
+    assert!(app.session[0].content.is_empty());
+}
+
+#[test]
+fn mixed_order_find_query_and_enter_do_not_replace_a_match() {
+    for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        app.session[0].content = "A B".into();
+        app.session[0].update_after_edit();
+        app.queue_editor_selection(0..0);
+        let ctx = Context::default();
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        shortcut_editor_frame(&mut app, &ctx, vec![command_key(Key::F)]);
+        drain_ordered_input(&mut app, &ctx);
+        shortcut_editor_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("a".into()),
+                egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        drain_ordered_input(&mut app, &ctx);
+        assert_eq!(app.find_query, "a", "{mode:?}");
+        assert_eq!(app.session[0].content, "A B", "{mode:?}");
+        assert_eq!(app.active_selection(0), 0..1);
+        assert!(!app.session[0].can_undo());
+    }
+}
+
+#[test]
+fn mixed_order_large_keyboard_run_after_scroll_stays_batched() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.queue_editor_selection(0..0);
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    let mut events = vec![wheel_event()];
+    for _ in 0..40 {
+        events.extend([command_key(Key::B), egui::Event::Text("文".into())]);
+    }
+    shortcut_editor_frame(&mut app, &ctx, events);
+    assert!(app.ordered_raw_input.len() < 8);
+    drain_ordered_input(&mut app, &ctx);
+    assert_eq!(app.session[0].content.matches('文').count(), 40);
+}
+
+#[test]
+fn typing_before_sidebar_click_stays_in_the_original_document() {
+    for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.new_document();
+        app.state.view_mode = mode;
+        app.session[1].content = "AB".into();
+        app.session[1].update_after_edit();
+        app.queue_editor_selection(1..1);
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_fonts(&ctx);
+        let output = shortcut_editor_frame(&mut app, &ctx, vec![]);
+        let title = app.session[0].title();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(title.as_str()))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let pos = egui::pos2(
+            (bounds.x0 + bounds.x1) as f32 / 2.0,
+            (bounds.y0 + bounds.y1) as f32 / 2.0,
+        );
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        shortcut_editor_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("中".into()),
+                egui::Event::PointerMoved(pos),
+                click(true),
+                click(false),
+            ],
+        );
+        drain_ordered_input(&mut app, &ctx);
+        assert_eq!(app.session.active_index(), Some(0), "{mode:?}");
+        assert_eq!(
+            app.session[1].content, "A中B",
+            "{mode:?} target {:?}",
+            app.session[0].content
+        );
+        assert!(app.session[0].content.is_empty());
+        assert!(!app.session[0].can_undo());
+        app.activate_document(1);
+        assert_eq!(app.active_selection(1), 2..2);
+        app.undo_active();
+        assert_eq!(app.session[1].content, "AB");
+    }
+}
+
+#[test]
+fn typing_before_save_with_scroll_reaches_disk() {
+    for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("save.md");
+        fs::write(&path, "AB").unwrap();
+        let mut app = isolated_app(directory.path());
+        app.session.insert(Document::open(&path).unwrap());
+        app.restore_active_view_state();
+        app.state.view_mode = mode;
+        app.queue_editor_selection(1..1);
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        shortcut_editor_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("中".into()),
+                command_key(Key::S),
+                wheel_event(),
+            ],
+        );
+        drain_ordered_input(&mut app, &ctx);
+        assert_eq!(app.session[0].content, "A中B");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A中B", "{mode:?}");
+        assert!(!app.session[0].dirty);
+    }
+}
+
+#[test]
+fn mixed_order_click_and_save_target_the_document_at_the_time_of_the_command() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    for hide_at in [None, Some(0), Some(1)] {
+        for by_keyboard in [false, true] {
+            for save_first in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let paths = ["one.md", "two.md"].map(|p| directory.path().join(p));
+                let mut app = isolated_app(directory.path());
+                for path in &paths {
+                    fs::write(path, "disk").unwrap();
+                    app.session.insert(Document::open(path).unwrap());
+                }
+                app.restore_active_view_state();
+                for doc in app.session.documents_mut() {
+                    doc.edit(EditKind::Other, None, |text| {
+                        text.push_str("编辑");
+                        None
+                    });
+                }
+                let ctx = Context::default();
+                ctx.enable_accesskit();
+                install_fonts(&ctx);
+                let tree = shortcut_editor_frame(&mut app, &ctx, vec![])
+                    .platform_output
+                    .accesskit_update
+                    .unwrap();
+                let (id, node) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some("one.md，未保存"))
+                    .unwrap();
+                let mut events = if by_keyboard {
+                    let focus = egui::Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Focus,
+                        target_tree: TreeId::ROOT,
+                        target_node: *id,
+                        data: None,
+                    });
+                    let tree = shortcut_editor_frame(&mut app, &ctx, vec![focus])
+                        .platform_output
+                        .accesskit_update
+                        .unwrap();
+                    assert_eq!(tree.focus, *id);
+                    vec![egui::Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                } else {
+                    let b = node.bounds().unwrap();
+                    let pos = egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+                };
+                events.insert(
+                    if save_first { 0 } else { events.len() },
+                    command_key(Key::S),
+                );
+                if hide_at == Some(1) {
+                    events.insert(0, wheel_event());
+                }
+                shortcut_raw_frame(
+                    &mut app,
+                    &ctx,
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    hide_at != Some(0),
+                );
+                if hide_at.is_some() {
+                    for _ in 0..3 {
+                        shortcut_raw_frame(&mut app, &ctx, egui::RawInput::default(), false);
+                    }
+                }
+                shortcut_editor_frame(&mut app, &ctx, vec![]);
+                drain_ordered_input(&mut app, &ctx);
+                assert_eq!(
+                    app.session.active_index(),
+                    Some(0),
+                    "keyboard={by_keyboard} save_first={save_first} hide_at={hide_at:?}"
+                );
+                for (i, path) in paths.iter().enumerate() {
+                    let saved = i == usize::from(save_first);
+                    assert_eq!(
+                        fs::read_to_string(path).unwrap(),
+                        if saved { "disk编辑" } else { "disk" },
+                        "keyboard={by_keyboard} save_first={save_first} doc={i}"
+                    );
+                    assert_eq!(app.session[i].dirty, !saved);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_order_formatting_with_visible_find_bar_follows_editor_focus() {
+    for mode in [ViewMode::Hybrid, ViewMode::Edit, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        app.find_open = true;
+        app.session[0].content = "AB".into();
+        app.session[0].update_after_edit();
+        app.queue_editor_selection(1..1);
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        shortcut_editor_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("中".into()),
+                command_key(Key::B),
+                egui::Event::Text("文".into()),
+            ],
+        );
+        drain_ordered_input(&mut app, &ctx);
+        assert_eq!(app.session[0].content, "A中**文**B", "{mode:?}");
+        assert_eq!(app.active_selection(0), 5..5);
+        assert!(app.find_query.is_empty());
+    }
 }
 
 #[test]
@@ -1796,7 +2234,10 @@ fn middle_format_shortcut_keeps_window_and_pointer_events_on_the_original_route(
         };
         match scenario {
             "popup" => egui::Popup::open_id(&ctx, egui::Id::new("existing-menu")),
-            "find" => app.find_open = true,
+            "find" => {
+                app.find_open = true;
+                app.find_focus_requested = true;
+            }
             "pointer" => input
                 .events
                 .push(egui::Event::PointerMoved(egui::pos2(900.0, 700.0))),
