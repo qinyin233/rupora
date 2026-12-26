@@ -36,7 +36,9 @@ use crate::{
     wysiwyg::{VisualProjection, fenced_code_language, is_fenced_code_block},
 };
 
+mod grid;
 mod prepared;
+pub(crate) use grid::CellTarget;
 
 const MAX_BLOCK_HEIGHT_CACHE: usize = 65_536;
 
@@ -78,6 +80,7 @@ struct BlockPreviewContext<'a> {
     palette: AppPalette,
     references: Arc<markdown::ReferenceDefinitions>,
     image: Option<&'a PreparedImage>,
+    grid: Option<&'a grid::Table>,
 }
 
 fn block_source_hash(source: &str) -> u64 {
@@ -305,6 +308,7 @@ impl TextProjectionPreview {
 #[derive(Clone)]
 pub(crate) enum NativePointerMapping {
     Text(TextProjectionPreview),
+    Table(Rc<grid::TablePreview>),
     Atomic {
         source_range: std::ops::Range<usize>,
     },
@@ -319,6 +323,7 @@ impl NativePointerMapping {
     ) -> usize {
         match self {
             Self::Text(preview) => preview.source_byte_at_position(source, position),
+            Self::Table(preview) => preview.source_byte(position),
             Self::Atomic { source_range } => {
                 if position.y < rect.center().y
                     || (position.y == rect.center().y && position.x < rect.center().x)
@@ -360,7 +365,6 @@ struct BlockLayoutKey {
     page: PageLayoutKey,
 }
 
-#[cfg(test)]
 impl BlockLayoutKey {
     fn new(document_id: u64, block_id: BlockId, width: f32, dark: bool) -> Self {
         Self {
@@ -490,6 +494,10 @@ pub(crate) fn paint_hybrid_cross_selection(
                 8.0,
                 ui.visuals().selection.bg_fill.gamma_multiply(0.32),
             );
+            continue;
+        }
+        if let NativePointerMapping::Table(table) = &region.mapping {
+            table.paint_selection(ui, block_source, local_source);
             continue;
         }
         let NativePointerMapping::Text(preview) = &region.mapping else {
@@ -667,6 +675,7 @@ fn show_native_block_preview(
         generated_svg: std::mem::take(svg_cache),
         ..RenderResources::default()
     };
+    let grid = grid::Table::parse(source, &Default::default());
     let preview = show_native_block_preview_with_context(
         ui,
         source,
@@ -678,6 +687,7 @@ fn show_native_block_preview(
             palette,
             references: Default::default(),
             image: None,
+            grid: grid.as_deref(),
         },
     );
     *svg_cache = resources.generated_svg;
@@ -697,7 +707,11 @@ fn show_native_block_preview_with_context(
         palette,
         references,
         image: prepared_image,
+        grid,
     } = context;
+    if let Some(table) = grid {
+        return table.show(ui, owner, palette);
+    }
     if let Some(diagram) = standalone_mermaid(source) {
         let response = egui::Frame::new()
             .fill(palette.code_bg)
@@ -851,7 +865,7 @@ pub(crate) fn text_block_frame(source: &str, palette: AppPalette) -> Option<egui
                 .fill(palette.canvas)
                 .inner_margin(Margin::symmetric(12, 6)),
         )
-    } else if table::find_table(source, 0).is_some() {
+    } else if table::starts_with_table(source) {
         Some(
             egui::Frame::new()
                 .fill(palette.code_bg.gamma_multiply(0.38))

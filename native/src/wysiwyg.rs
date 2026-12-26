@@ -6,6 +6,9 @@ use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 
 use crate::markdown::parser_options;
 
+mod tables;
+pub(crate) use tables::{ProjectedCell, ProjectedTable};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VisualStyle {
     pub heading: u8,
@@ -120,6 +123,15 @@ impl VisualProjection {
         source: &str,
         source_selection: Option<Range<usize>>,
         references: std::sync::Arc<crate::markdown::ReferenceDefinitions>,
+    ) -> Self {
+        Self::project(source, source_selection, references, None)
+    }
+
+    fn project(
+        source: &str,
+        source_selection: Option<Range<usize>>,
+        references: std::sync::Arc<crate::markdown::ReferenceDefinitions>,
+        mut table: Option<&mut tables::TableCapture>,
     ) -> Self {
         let mut builder = ProjectionBuilder::new();
         let mut format = FormatState::default();
@@ -266,7 +278,16 @@ impl VisualProjection {
                                 );
                             }
                         }
-                        Tag::Table(_) => format.table += 1,
+                        Tag::Table(columns) => {
+                            format.table += 1;
+                            if block_depth == 1
+                                && let Some(table) = table.as_deref_mut()
+                                && source[..range.start].trim().is_empty()
+                                && source[range.end..].trim().is_empty()
+                            {
+                                table.columns = columns.into_iter().map(Into::into).collect();
+                            }
+                        }
                         Tag::TableHead => {
                             table_cells = 0;
                             format.table_header += 1;
@@ -297,6 +318,9 @@ impl VisualProjection {
                                         marker_style(format),
                                     );
                                 }
+                            }
+                            if let Some(table) = table.as_deref_mut() {
+                                table.start_cell(range, &builder);
                             }
                             table_cells += 1;
                         }
@@ -394,6 +418,11 @@ impl VisualProjection {
                         TagEnd::Strong => format.strong = format.strong.saturating_sub(1),
                         TagEnd::Strikethrough => {
                             format.strikethrough = format.strikethrough.saturating_sub(1);
+                        }
+                        TagEnd::TableCell => {
+                            if let Some(table) = table.as_deref_mut() {
+                                table.finish_cell(&builder);
+                            }
                         }
                         TagEnd::Table => format.table = format.table.saturating_sub(1),
                         TagEnd::TableHead => {
@@ -2990,6 +3019,11 @@ impl ProjectionBuilder {
     }
 
     fn append_container_prefix(&mut self, source: &str, source_start: usize, format: FormatState) {
+        // Indentation before a row's first pipe belongs to the table syntax.
+        // Moving those spaces into the first value shifts every caret in it.
+        if format.table > 0 && format.quote == 0 {
+            return;
+        }
         if !self.text.is_empty() && !self.text.ends_with('\n') {
             return;
         }

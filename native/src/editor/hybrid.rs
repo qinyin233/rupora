@@ -1,5 +1,6 @@
 //! Projected block editing, IME, navigation and cross-block selection.
 use super::*;
+use std::borrow::Cow;
 
 impl EditorSurface {
     pub(super) fn finish_leading_ime_cancel(&mut self, ui: &mut Ui, document: &Document) {
@@ -353,6 +354,117 @@ impl EditorSurface {
         true
     }
 
+    fn apply_cell_navigation(
+        &mut self,
+        ui: &mut Ui,
+        document: &mut Document,
+        options: &EditorOptions<'_>,
+        event_index: usize,
+    ) -> bool {
+        if self.inline_cell_id.is_none()
+            || self.hybrid_ime_session.is_some()
+            || self.hybrid_cross_selection.is_some()
+        {
+            return false;
+        }
+        let Some((key, shift)) = ui.input(|input| match input.events[event_index] {
+            egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                ..
+            } if !modifiers.command
+                && !modifiers.ctrl
+                && !modifiers.alt
+                && !modifiers.mac_cmd
+                && matches!(
+                    key,
+                    Key::Tab
+                        | Key::Enter
+                        | Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::ArrowUp
+                        | Key::ArrowDown
+                        | Key::Backspace
+                        | Key::Delete
+                ) =>
+            {
+                Some((key, modifiers.shift))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(cursor) = self.pending_editor_cursor.or(self.editor_cursor) else {
+            return false;
+        };
+        let selected = cursor_range_to_char_range(cursor);
+        let id = document.id();
+        let omitted = self.omitted_column(document, selected.start);
+        let view = document.render_view();
+        let source = view.source;
+        let blocks = view.blocks;
+        let index = block_index_for_char(source, blocks, selected.start);
+        let block = &blocks[index];
+        if !crate::table::possible_table(&source[block.range.clone()]) {
+            return false;
+        }
+        let start = source[..block.range.start].chars().count();
+        let local = selected.start.saturating_sub(start)..selected.end.saturating_sub(start);
+        let width = document_page_layout(ui.available_width(), ui.available_height()).content_width;
+        let prepared = self
+            .render_cache
+            .prepare_document(id, source, blocks, view.references)
+            .block(ui.ctx(), block, width, options.dark, options.base_path);
+        let Some(cell) = prepared.active_cell(&local, omitted) else {
+            return false;
+        };
+        let caret = char_to_byte(&source[block.range.clone()], local.start);
+        let Some(target) = cell.navigate(ui, key, shift, caret, selected.is_empty()) else {
+            return false;
+        };
+        let mut column = None;
+        let next = match target {
+            CellTarget::Byte(local, col) => {
+                column = col;
+                Some(source[..block.range.start + local].chars().count())
+            }
+            CellTarget::Before => index
+                .checked_sub(1)
+                .map(|i| source[..blocks[i].range.end].chars().count()),
+            CellTarget::After if index + 1 < blocks.len() => {
+                Some(source[..blocks[index + 1].range.start].chars().count())
+            }
+            CellTarget::After if key == Key::Enter => {
+                // At the end of the document, leave a real blank separator so
+                // the first typed paragraph cannot be absorbed as another row.
+                let breaks = source[block.range.end..]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                let suffix = "\n".repeat(2usize.saturating_sub(breaks));
+                let cursor = source.chars().count() + suffix.len();
+                if !suffix.is_empty() {
+                    document.edit(EditKind::Typing, Some(selected), |text| {
+                        text.push_str(&suffix);
+                        Some(cursor..cursor)
+                    });
+                }
+                Some(cursor)
+            }
+            CellTarget::After => None,
+        };
+        if let Some(next) = next {
+            self.queue_editor_selection(next..next);
+            self.omitted_cell = column.map(|col| (document.snapshot_token(), next, col));
+        }
+        ui.input_mut(|input| {
+            input.events.remove(event_index);
+        });
+        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        true
+    }
+
     fn prepare_hybrid_navigation(
         &mut self,
         ui: &mut Ui,
@@ -360,13 +472,13 @@ impl EditorSurface {
         options: &EditorOptions<'_>,
     ) {
         loop {
-            if self.apply_leading_tab_input(ui, document) {
-                continue;
-            }
             let Some(event_index) = leading_editor_event(ui, self.editor_widget_id) else {
                 break;
             };
-            if self.apply_leading_hybrid_edit(ui, document, event_index) {
+            if self.apply_cell_navigation(ui, document, options, event_index)
+                || self.apply_leading_tab_input(ui, document)
+                || self.apply_leading_hybrid_edit(ui, document, event_index)
+            {
                 continue;
             }
             let Some(egui::Event::Key { key, modifiers, .. }) =
@@ -593,6 +705,7 @@ impl EditorSurface {
         normalize_editor_input_line_endings(ui);
         self.finish_leading_ime_cancel(ui, document);
         self.prepare_hybrid_navigation(ui, document, options);
+        self.inline_cell_id = None;
         if has_leading_select_all(ui, self.editor_widget_id) {
             let view = document.render_view();
             let source = view.source;
@@ -656,6 +769,9 @@ impl EditorSurface {
         let document_title = document.title();
         let cursor_before = self.editor_cursor;
         let selection_before = cursor_before.map(cursor_range_to_char_range);
+        let omitted = selection_before
+            .as_ref()
+            .and_then(|s| self.omitted_column(document, s.start));
         let view = document.render_view();
         let source = view.source;
         let blocks = view.blocks;
@@ -768,81 +884,93 @@ impl EditorSurface {
                                             let local_source_selection_before =
                                                 local_source_cursor_before
                                                     .map(cursor_range_to_char_range);
-                                            let (original_block, ime_visual_content) =
-                                                if let Some(session) = ime_session.take() {
-                                                    (
-                                                        session.base_source,
-                                                        Some(session.visual_content),
-                                                    )
-                                                } else {
-                                                    (source[edit_range.clone()].to_owned(), None)
-                                                };
+                                            let (original_block, ime_visual_content) = if let Some(session) = ime_session.take() {
+                                                (
+                                                    Cow::Owned(session.base_source),
+                                                    Some(session.visual_content),
+                                                )
+                                            } else {
+                                                (Cow::Borrowed(&source[edit_range.clone()]), None)
+                                            };
                                             let had_ime_session = ime_visual_content.is_some();
-                                            let projection = VisualProjection::from_markdown_with_context(
-                                                &original_block, local_source_selection_before.clone(), references.clone(),
-                                            );
-                                            let mut visual_content = ime_visual_content
-                                                .unwrap_or_else(|| projection.text().to_owned());
-                                            let visual_selection_before =
-                                                local_source_selection_before.as_ref().map(
-                                                    |selection| {
-                                                        projection.visual_char_range(
-                                                            &original_block,
-                                                            selection.clone(),
-                                                        )
-                                                    },
-                                                );
-                                            let editor_id = ui.make_persistent_id((
-                                                "hybrid-editor",
-                                                document_id,
-                                                block.id,
-                                            ));
-                                            self.editor_widget_id = Some(editor_id);
-                                            let pending_local_cursor =
-                                                pending_source_cursor.take().map(|cursor_range| {
-                                                    cursor_range_saturating_sub(
-                                                        cursor_range,
-                                                        block_char_start,
-                                                    )
+                                            // An ordinary cell shares the exact projection used to measure
+                                            // the grid. Spanning selections still edit the complete block.
+                                            let active_cell = local_source_selection_before
+                                                .as_ref()
+                                                .filter(|_| edit_range == block.range)
+                                                .and_then(|selection| prepared_block.active_cell(selection, omitted))
+                                                .filter(|cell| {
+                                                    ime_visual_content.as_deref().is_none_or(|text| {
+                                                        original_block.as_ref() == source_block && cell.span(text).is_some()
+                                                    })
                                                 });
-                                            let cursor_source_cursor =
-                                                if pending_local_cursor.is_some() {
-                                                    pending_local_cursor.as_ref()
-                                                } else if had_ime_session {
-                                                    None
+                                            let cell_offset = active_cell.as_ref().map_or(0, |cell| cell.offset());
+                                            let projection = active_cell.as_ref().map_or_else(
+                                                || {
+                                                    Cow::Owned(VisualProjection::from_markdown_with_context(
+                                                        &original_block,
+                                                        local_source_selection_before.clone(),
+                                                        references.clone(),
+                                                    ))
+                                                },
+                                                |cell| Cow::Borrowed(cell.projection()),
+                                            );
+                                            let apply_edit = |source: &str, edited: &str, selection| {
+                                                if let Some(cell) = &active_cell {
+                                                    cell.apply_edit(source, edited, selection)
                                                 } else {
-                                                    local_source_cursor_before.as_ref()
-                                                };
+                                                    projection.apply_edit(source, edited, selection)
+                                                }
+                                            };
+                                            let to_visual = |selection| {
+                                                if active_cell.as_ref().is_some_and(|cell| cell.omitted()) {
+                                                    cell_offset..cell_offset
+                                                } else {
+                                                    projection.visual_char_range(&original_block, selection)
+                                                }
+                                            };
+                                            let mut visual_content =
+                                                ime_visual_content.map_or_else(|| Cow::Borrowed(projection.text()), Cow::Owned);
+                                            let visual_selection_before = local_source_selection_before.clone().map(to_visual);
+                                            let editor_id = ui.make_persistent_id(("hybrid-editor", document_id, block.id));
+                                            let editor_id = active_cell
+                                                .as_ref()
+                                                .map_or(editor_id, |cell| cell.editor_id(editor_id));
+                                            self.editor_widget_id = Some(editor_id);
+                                            self.inline_cell_id = active_cell.as_ref().map(|_| editor_id);
+                                            let pending_local_cursor = pending_source_cursor
+                                                .take()
+                                                .map(|cursor_range| cursor_range_saturating_sub(cursor_range, block_char_start));
+                                            let cursor_source_cursor = if pending_local_cursor.is_some() {
+                                                pending_local_cursor.as_ref()
+                                            } else if had_ime_session {
+                                                None
+                                            } else {
+                                                local_source_cursor_before.as_ref()
+                                            };
                                             if let Some(local_cursor) = cursor_source_cursor {
-                                                let local_source =
-                                                    cursor_range_to_char_range(*local_cursor);
-                                                let local_visual = projection.visual_char_range(
-                                                    &original_block,
-                                                    local_source,
-                                                );
-                                                let mut state =
-                                                    TextEdit::load_state(ui.ctx(), editor_id)
-                                                        .unwrap_or_default();
-                                                state.cursor.set_char_range(Some(
-                                                    cursor_range_with_direction(
-                                                        local_visual,
-                                                        *local_cursor,
-                                                    ),
-                                                ));
+                                                let local_source = cursor_range_to_char_range(*local_cursor);
+                                                let local_visual = to_visual(local_source);
+                                                let mut state = TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
+                                                state
+                                                    .cursor
+                                                    .set_char_range(Some(cursor_range_saturating_sub(
+                                                        cursor_range_with_direction(local_visual, *local_cursor),
+                                                        cell_offset,
+                                                    )));
                                                 state.store(ui.ctx(), editor_id);
                                             }
                                             if pending_local_cursor.is_some() && !options.keep_selection_visible {
-                                                ui.memory_mut(|memory| {
-                                                    memory.request_focus(editor_id)
-                                                });
+                                                ui.memory_mut(|memory| memory.request_focus(editor_id));
                                             }
 
-                                            let block_is_code =
-                                                is_fenced_code_block(&original_block);
-                                            let code_language =
-                                                fenced_code_language(&original_block)
-                                                    .map(str::to_owned);
-                                            let frame = hybrid_editor_frame(&original_block, palette);
+                                            let block_is_code = is_fenced_code_block(&original_block);
+                                            let code_language = fenced_code_language(&original_block).map(str::to_owned);
+                                            let frame = if active_cell.is_some() {
+                                                egui::Frame::NONE
+                                            } else {
+                                                hybrid_editor_frame(&original_block, palette)
+                                            };
                                             let mut pending_scroll_rect = None;
                                             let editor_frame = frame.show(ui, |ui| {
                                                 if !block_is_code {
@@ -851,12 +979,62 @@ impl EditorSurface {
                                                 if block_is_code {
                                                     show_code_header(ui, code_language.as_deref(), palette);
                                                 }
-                                                let desired_rows = 1;
                                                 let input_action = editor_input_action(ui);
-                                                let mut layouter =
-                                                    |ui: &Ui,
-                                                     buffer: &dyn egui::TextBuffer,
-                                                     wrap_width: f32| {
+                                                let inline_code_background = (!block_is_code && active_cell.is_none())
+                                                    .then(|| ui.painter().add(egui::Shape::Noop));
+                                                let mut output = if let Some(cell) = &active_cell {
+                                                    let inline = cell.show(ui, editor_id, &mut visual_content);
+                                                    if let Some(cursor) = pending_local_cursor {
+                                                        pending_scroll_rect = Some(cell.reveal(
+                                                            &inline.table,
+                                                            ui.ctx(),
+                                                            &original_block,
+                                                            cursor.primary.index.0,
+                                                        ));
+                                                    }
+                                                    let command_click = ui.input(|input| input.modifiers.command);
+                                                    let hit = if inline.area.clicked() {
+                                                        inline.area.interact_pointer_pos()
+                                                    } else if command_click && inline.editor.response.clicked() {
+                                                        inline
+                                                            .editor
+                                                            .response
+                                                            .interact_pointer_pos()
+                                                            .filter(|p| inline.table.link_at(*p))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some(position) = hit {
+                                                        let local = NativePointerMapping::Table(inline.table.clone())
+                                                            .source_byte_at_position(&original_block, inline.area.rect, position);
+                                                        if command_click
+                                                            && inline.table.link_at(position)
+                                                            && let Some(destination) = markdown::link_destination_with_references(
+                                                                &original_block,
+                                                                local,
+                                                                &references,
+                                                            )
+                                                        {
+                                                            clicked_destination = Some(destination);
+                                                        } else {
+                                                            activate = Some((
+                                                                block.id,
+                                                                block.range.start + local,
+                                                                inline.table.omitted_column(position),
+                                                            ));
+                                                        }
+                                                    }
+                                                    pointer_regions.push(HybridPointerRegion {
+                                                        block_id: block.id,
+                                                        source_range: edit_range.clone(),
+                                                        rect: inline.area.rect,
+                                                        atomic_range: None,
+                                                        mapping: NativePointerMapping::Table(inline.table),
+                                                    });
+                                                    inline.editor
+                                                } else {
+                                                    let desired_rows = 1;
+                                                    let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
                                                         if block_is_code {
                                                             syntax_highlighted_code_layout(
                                                                 ui,
@@ -866,18 +1044,10 @@ impl EditorSurface {
                                                                 code_language.as_deref(),
                                                             )
                                                         } else {
-                                                            wysiwyg_layout(
-                                                                ui,
-                                                                buffer.as_str(),
-                                                                &projection,
-                                                                wrap_width,
-                                                                palette,
-                                                                true,
-                                                            )
+                                                            wysiwyg_layout(ui, buffer.as_str(), &projection, wrap_width, palette, true)
                                                         }
                                                     };
-                                                let mut editor =
-                                                    TextEdit::multiline(&mut visual_content)
+                                                    let mut editor = TextEdit::multiline(visual_content.to_mut())
                                                         .id(editor_id)
                                                         .frame(egui::Frame::NONE)
                                                         .layouter(&mut layouter)
@@ -891,63 +1061,57 @@ impl EditorSurface {
                                                         .desired_width(f32::INFINITY)
                                                         .desired_rows(desired_rows)
                                                         .lock_focus(true);
-                                                if block_is_code {
-                                                    editor = editor.code_editor();
-                                                }
-                                                let inline_code_background = (!block_is_code)
-                                                    .then(|| ui.painter().add(egui::Shape::Noop));
-                                                let mut output = editor.show(ui);
-                                                if original_block.is_empty() {
-                                                    let rect = egui::Rect::from_min_size(output.response.rect.min,
-                                                        Vec2::new(output.response.rect.width(), WYSIWYG_BODY_LINE_HEIGHT));
-                                                    if ui.interact(rect, ui.make_persistent_id(("empty-paragraph-focus", block.id)), egui::Sense::click()).clicked() {
-                                                        ui.memory_mut(|memory| memory.request_focus(editor_id));
+                                                    if block_is_code {
+                                                        editor = editor.code_editor();
                                                     }
-                                                }
-                                                pointer_regions.push(HybridPointerRegion {
-                                                    block_id: block.id,
-                                                    source_range: edit_range.clone(),
-                                                    rect: output.response.rect,
-                                                    atomic_range: block_is_code
-                                                        .then(|| block.range.clone()),
-                                                    mapping: NativePointerMapping::Text(
-                                                        TextProjectionPreview {
+                                                    let output = editor.show(ui);
+                                                    if original_block.is_empty() {
+                                                        let rect = egui::Rect::from_min_size(
+                                                            output.response.rect.min,
+                                                            Vec2::new(output.response.rect.width(), WYSIWYG_BODY_LINE_HEIGHT),
+                                                        );
+                                                        if ui
+                                                            .interact(
+                                                                rect,
+                                                                ui.make_persistent_id(("empty-paragraph-focus", block.id)),
+                                                                egui::Sense::click(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            ui.memory_mut(|memory| memory.request_focus(editor_id));
+                                                        }
+                                                    }
+                                                    pointer_regions.push(HybridPointerRegion {
+                                                        block_id: block.id,
+                                                        source_range: edit_range.clone(),
+                                                        rect: output.response.rect,
+                                                        atomic_range: block_is_code.then(|| block.range.clone()),
+                                                        mapping: NativePointerMapping::Text(TextProjectionPreview {
                                                             rect: output.response.rect,
                                                             galley: Arc::clone(&output.galley),
                                                             galley_pos: output.galley_pos,
-                                                            projection: projection.clone(),
-                                                        },
-                                                    ),
-                                                });
-                                                if output.response.clicked()
-                                                    && let Some(position) =
-                                                        output.response.interact_pointer_pos()
+                                                            projection: projection.as_ref().clone(),
+                                                        }),
+                                                    });
+                                                    output
+                                                };
+                                                if active_cell.is_none()
+                                                    && output.response.clicked()
+                                                    && let Some(position) = output.response.interact_pointer_pos()
                                                 {
-                                                    let visual_cursor = usize::from(
-                                                        text_edit_cursor_at_position(
-                                                            &output, position,
-                                                        )
-                                                        .index,
-                                                    );
+                                                    let visual_cursor =
+                                                        usize::from(text_edit_cursor_at_position(&output, position).index);
                                                     let source_char = projection
-                                                        .source_char_range(
-                                                            &original_block,
-                                                            visual_cursor..visual_cursor,
-                                                        )
+                                                        .source_char_range(&original_block, visual_cursor..visual_cursor)
                                                         .start;
-                                                    let source_byte = char_to_byte(
-                                                        &original_block,
-                                                        source_char,
-                                                    );
+                                                    let source_byte = char_to_byte(&original_block, source_char);
                                                     if !block_is_code
-                                                        && let Some(updated) = markdown::toggle_task_marker_at(
-                                                            &original_block, source_byte,
-                                                        )
+                                                        && let Some(updated) =
+                                                            markdown::toggle_task_marker_at(&original_block, source_byte)
                                                     {
                                                         pending_edit = Some((edit_range.clone(), updated, EditKind::TaskList));
                                                     } else if ui.input(|input| input.modifiers.command)
-                                                        && let Some(destination) =
-                                                        markdown::link_destination_with_references(
+                                                        && let Some(destination) = markdown::link_destination_with_references(
                                                             &original_block,
                                                             source_byte,
                                                             &references,
@@ -983,14 +1147,13 @@ impl EditorSurface {
                                                 let accessible = set_accessible_label(
                                                     ui.ctx(),
                                                     editor_id,
-                                                    format!(
-                                                        "从第 {} 行开始的所见即所得编辑块",
-                                                        block.line
+                                                    active_cell.as_ref().map_or_else(
+                                                        || format!("从第 {} 行开始的所见即所得编辑块", block.line),
+                                                        |cell| cell.label(),
                                                     ),
                                                 );
                                                 if accessible && output.response.has_focus() {
-                                                    let accessible_remainder =
-                                                        prepared_document.accessible_remainder(block.id);
+                                                    let accessible_remainder = prepared_document.accessible_remainder(block.id);
                                                     append_accessible_text_runs(
                                                         ui,
                                                         editor_id,
@@ -999,18 +1162,20 @@ impl EditorSurface {
                                                         output.response.rect,
                                                     );
                                                 }
+                                                let widget_cursor_after = text_edit_cursor_after_input(&output);
                                                 let visual_cursor_after =
-                                                    text_edit_cursor_after_input(&output);
+                                                    widget_cursor_after.map(|cursor| cursor_range_add(cursor, cell_offset));
                                                 if pending_local_cursor.is_some()
-                                                    && let Some(cursor) = visual_cursor_after
+                                                    && pending_scroll_rect.is_none()
+                                                    && let Some(cursor) = widget_cursor_after
                                                 {
-                                                    let caret = output.galley.pos_from_cursor(cursor.primary)
+                                                    let caret = output
+                                                        .galley
+                                                        .pos_from_cursor(cursor.primary)
                                                         .translate(output.galley_pos.to_vec2());
                                                     pending_scroll_rect = Some(caret);
                                                 }
-                                                let mut visual_selection_after =
-                                                    visual_cursor_after
-                                                        .map(cursor_range_to_char_range);
+                                                let mut visual_selection_after = visual_cursor_after.map(cursor_range_to_char_range);
                                                 if output.response.dragged()
                                                     && let Some(anchor_position) = ui
                                                         .input(|input| input.pointer.press_origin())
@@ -1039,7 +1204,7 @@ impl EditorSurface {
                                                         h_pos: None,
                                                     };
                                                     visual_selection_after =
-                                                        Some(cursor_range_to_char_range(cursor));
+                                                        Some(cursor_range_to_char_range(cursor_range_add(cursor,cell_offset)));
                                                     output
                                                         .state
                                                         .cursor
@@ -1077,7 +1242,7 @@ impl EditorSurface {
                                                     if let (Some(selection), Some(cursor)) =
                                                         (visual_selection_before.clone(), local_source_cursor_before)
                                                     {
-                                                        state.cursor.set_char_range(Some(cursor_range_with_direction(selection, cursor)));
+                                                        state.cursor.set_char_range(Some(cursor_range_saturating_sub(cursor_range_with_direction(selection, cursor),cell_offset)));
                                                     }
                                                     state.store(ui.ctx(), editor_id);
                                                 } else if defer_ime {
@@ -1149,7 +1314,7 @@ impl EditorSurface {
                                                             &original_block,
                                                             selection,
                                                         );
-                                                    let mut updated = original_block.clone();
+                                                    let mut updated = original_block.to_string();
                                                     if let Some(next) =
                                                         editing::paste_url_as_markdown_link(
                                                             &mut updated,
@@ -1176,7 +1341,7 @@ impl EditorSurface {
                                                             &original_block,
                                                             selection,
                                                         );
-                                                    let mut updated = original_block.clone();
+                                                    let mut updated = original_block.to_string();
                                                     let next = editing::indent_selected_lines(
                                                         &mut updated,
                                                         source_selection,
@@ -1200,7 +1365,7 @@ impl EditorSurface {
                                                         typed,
                                                     ) {
                                                         changed = paired != projection.text();
-                                                        visual_content = paired;
+                                                        visual_content = Cow::Owned(paired);
                                                         visual_selection_after = Some(next);
                                                         kind = EditKind::Other;
                                                         cursor_adjusted = true;
@@ -1251,7 +1416,7 @@ impl EditorSurface {
                                                 {
                                                     pending_edit = Some((
                                                         replacement_range,
-                                                        original_block.clone(),
+                                                        original_block.to_string(),
                                                         EditKind::Typing,
                                                     ));
                                                     next_global_cursor = Some(CCursorRange::one(
@@ -1267,7 +1432,7 @@ impl EditorSurface {
                                                     && changed
                                                     && let Some(selection) =
                                                         visual_selection_after.clone()
-                                                    && let Some(mut update) = projection.apply_edit(
+                                                    && let Some(mut update) = apply_edit(
                                                         &original_block,
                                                         &visual_content,
                                                         selection,
@@ -1340,7 +1505,8 @@ impl EditorSurface {
                                                     // not to the Markdown document or its undo history.
                                                     // Keeping this visual buffer alive lets egui replace
                                                     // the previous pre-edit range on the next frame.
-                                                    let mut base_source = original_block;
+                                                    let mut base_source = original_block.into_owned();
+                                                    let visual_content = visual_content.into_owned();
                                                     if ime_has_commit && let Some(composition) = visual_selection_after {
                                                         // A committed composition and the next pre-edit
                                                         // can arrive together. Persist everything except
@@ -1348,7 +1514,7 @@ impl EditorSurface {
                                                         let mut committed = visual_content.clone();
                                                         let range = char_to_byte(&committed, composition.start)..char_to_byte(&committed, composition.end);
                                                         committed.replace_range(range, "");
-                                                        if let Some(update) = projection.apply_edit(&base_source, &committed, composition.start..composition.start) {
+                                                        if let Some(update) = apply_edit(&base_source, &committed, composition.start..composition.start) {
                                                             let cursor = CCursorRange::one(CCursor::new(block_char_start + update.selection.end));
                                                             next_global_cursor = Some(cursor);
                                                             base_source = update.source;
@@ -1384,14 +1550,17 @@ impl EditorSurface {
                                                 } else if !boundary_input_handled
                                                     && let Some(selection) = visual_selection_after
                                                 {
-                                                    let source_selection =
+                                                    let source_selection = if active_cell.as_ref().is_some_and(|cell| cell.omitted()) {
+                                                        local_source_selection_before.clone().unwrap_or_default()
+                                                    } else {
                                                         source_selection_after_visual_input(
                                                             &projection,
                                                             &original_block,
                                                             local_source_selection_before.as_ref(),
                                                             visual_selection_before.as_ref(),
                                                             selection,
-                                                        );
+                                                        )
+                                                    };
                                                     let local_cursor = if let Some(visual_cursor) =
                                                         visual_cursor_after
                                                     {
@@ -1436,33 +1605,30 @@ impl EditorSurface {
                                             if first_line.is_none() && visible_for_outline(ui, preview.rect) {
                                                 first_line = Some(block.line);
                                             }
-                                            let activation_id =
-                                                ui.make_persistent_id(("activate-block", block.id));
+                                            let activation_id = ui.make_persistent_id(("activate-block", block.id));
                                             let response = ui
-                                                .interact(
-                                                    preview.rect,
-                                                    activation_id,
-                                                    egui::Sense::click_and_drag(),
-                                                )
+                                                .interact(preview.rect, activation_id, egui::Sense::click_and_drag())
                                                 .on_hover_text(format!(
                                                     "点击编辑第 {} 行开始的 Markdown 块；Ctrl+点击打开链接",
                                                     block.line
                                                 ));
-                                            set_markdown_preview_accessibility(
-                                                &response,
-                                                preview_source,
-                                                &references,
-                                            );
+                                            if matches!(preview.mapping, NativePointerMapping::Table(_)) {
+                                                response.widget_info(|| {
+                                                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "编辑表格内容")
+                                                });
+                                            } else {
+                                                set_markdown_preview_accessibility(&response, preview_source, &references);
+                                            }
                                             pointer_regions.push(HybridPointerRegion {
                                                 block_id: block.id,
                                                 source_range: preview_range.clone(),
                                                 rect: preview.rect,
-                                                atomic_range: (block_is_code
-                                                    || preview.atomic
-                                                    || generated_preview)
-                                                .then(|| block.range.clone()),
+                                                atomic_range: (block_is_code || preview.atomic || generated_preview)
+                                                    .then(|| block.range.clone()),
                                                 mapping: if generated_preview {
-                                                    NativePointerMapping::Atomic { source_range: 0..source_block.len() }
+                                                    NativePointerMapping::Atomic {
+                                                        source_range: 0..source_block.len(),
+                                                    }
                                                 } else {
                                                     preview.mapping.clone()
                                                 },
@@ -1478,27 +1644,22 @@ impl EditorSurface {
                                                         )
                                                     })
                                                     .unwrap_or_default();
-                                                let command_click =
-                                                    ui.input(|input| input.modifiers.command);
-                                                if !generated_preview
+                                                let command_click = ui.input(|input| input.modifiers.command);
+                                                let grid = matches!(&preview.mapping, NativePointerMapping::Table(_));
+                                                let grid_link = matches!(&preview.mapping, NativePointerMapping::Table(table) if response.interact_pointer_pos().is_some_and(|position|table.link_at(position)));
+                                                if !grid
+                                                    && !generated_preview
                                                     && let Some(updated) =
-                                                        markdown::toggle_task_marker_at(
-                                                            source_block,
-                                                            local_source_byte,
-                                                        )
+                                                        markdown::toggle_task_marker_at(source_block, local_source_byte)
                                                 {
-                                                    pending_edit = Some((
-                                                        block.range.clone(),
-                                                        updated,
-                                                        EditKind::TaskList,
-                                                    ));
+                                                    pending_edit = Some((block.range.clone(), updated, EditKind::TaskList));
                                                 } else if command_click
-                                                    && let Some(destination) =
-                                                        markdown::link_destination_with_references(
-                                                            preview_source,
-                                                            local_source_byte,
-                                                            &references,
-                                                        )
+                                                    && (!grid || grid_link)
+                                                    && let Some(destination) = markdown::link_destination_with_references(
+                                                        preview_source,
+                                                        local_source_byte,
+                                                        &references,
+                                                    )
                                                 {
                                                     clicked_destination = Some(destination);
                                                 } else {
@@ -1508,6 +1669,12 @@ impl EditorSurface {
                                                             block.range.start
                                                         } else {
                                                             block.range.start + local_source_byte
+                                                        },
+                                                        match &preview.mapping {
+                                                            NativePointerMapping::Table(table) => response
+                                                                .interact_pointer_pos()
+                                                                .and_then(|pos| table.omitted_column(pos)),
+                                                            _ => None,
                                                         },
                                                     ));
                                                 }
@@ -1684,7 +1851,7 @@ impl EditorSurface {
         }
         // Resolve activation while the rendered source is still borrowed. An
         // edit below can change its byte offsets before activation is applied.
-        let activate = activate.map(|(id, start)| (id, source[..start].chars().count()));
+        let activate = activate.map(|(id, start, col)| (id, source[..start].chars().count(), col));
         if let Some((range, replacement, kind)) = pending_edit {
             let selection_after = next_global_cursor.map(cursor_range_to_char_range);
             document.edit(kind, selection_before, |content| {
@@ -1718,10 +1885,11 @@ impl EditorSurface {
             self.hybrid_active = None;
             ime_session = None;
         }
-        if let Some((id, char_start)) = activate {
+        if let Some((id, char_start, column)) = activate {
             self.hybrid_active = Some((document_id, id));
             ime_session = None;
             self.queue_editor_selection(char_start..char_start);
+            self.omitted_cell = column.map(|col| (document.snapshot_token(), char_start, col));
         }
         self.hybrid_ime_session = ime_session;
         self.finish_deferred_command(document, effects);

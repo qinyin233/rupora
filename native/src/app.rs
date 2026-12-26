@@ -51,9 +51,11 @@ mod quick_open;
 mod saving;
 mod shell;
 mod shortcuts;
+mod tables;
 use shortcuts::event_matches_shortcut;
 #[cfg(test)]
 use shortcuts::parse_shortcut;
+use tables::TableEditorState;
 
 const APP_STATE_KEY: &str = "rupora-native-state";
 const UI_EXPERIENCE_KEY: &str = "rupora-native-ui-experience";
@@ -72,11 +74,6 @@ fn restore_persisted_state(storage: Option<&dyn Storage>) -> PersistedState {
     }
     shortcuts::preserve_existing_bindings(&mut state.key_bindings);
     state
-}
-
-struct TableEditorState {
-    snapshot: DocumentSnapshot,
-    table: MarkdownTable,
 }
 
 // TextEdit owns keyboard/IME semantics. Each stage lets it consume a prefix,
@@ -810,20 +807,6 @@ impl RuporaApp {
     fn insert_cross_reference(&mut self, label: &str, id: &str) {
         self.insert_text(&format!("[{label}](#{id})"), EditKind::Format);
         self.status = format!("已插入对“{label}”的交叉引用");
-    }
-
-    fn open_table_editor(&mut self) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
-        let cursor = self.active_selection(index).start;
-        let cursor_byte = char_to_byte(&self.session[index].content, cursor);
-        let table = table::find_table(&self.session[index].content, cursor_byte)
-            .unwrap_or_else(|| table::new_table(cursor_byte));
-        self.table_editor = Some(TableEditorState {
-            snapshot: self.session[index].snapshot(),
-            table,
-        });
     }
 
     fn close_document(&mut self, index: usize) {
@@ -1889,175 +1872,6 @@ impl RuporaApp {
         }
     }
 
-    fn table_editor_window(&mut self, root: &mut Ui) {
-        let Some(state) = self.table_editor.as_mut() else {
-            return;
-        };
-        let token = state.snapshot.token();
-        let stale = self
-            .session
-            .get(token.document_id())
-            .is_none_or(|document| document.snapshot_token() != token);
-        let mut open = true;
-        let mut apply = false;
-        let mut cancel = false;
-        egui::Window::new("可视化表格编辑器")
-            .id(egui::Id::new("table-editor"))
-            .default_size([760.0, 420.0])
-            .open(&mut open)
-            .show(root.ctx(), |ui| {
-                if stale {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "目标文档已变化。表格草稿已保留，可复制后重新打开编辑器。",
-                    );
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("增加列").command_clicked() {
-                        state.table.add_column();
-                    }
-                    if ui
-                        .add_enabled(state.table.headers.len() > 1, Button::new("删除末列"))
-                        .command_clicked()
-                    {
-                        state.table.remove_column();
-                    }
-                    if ui.button("增加行").command_clicked() {
-                        state.table.add_row();
-                    }
-                    if ui
-                        .add_enabled(!state.table.rows.is_empty(), Button::new("删除末行"))
-                        .command_clicked()
-                    {
-                        state.table.remove_row();
-                    }
-                    ui.separator();
-                    ui.label(format!(
-                        "{} 列 × {} 行",
-                        state.table.headers.len(),
-                        state.table.rows.len()
-                    ));
-                });
-                ui.separator();
-                ScrollArea::both().show(ui, |ui| {
-                    egui::Grid::new("table-editor-grid")
-                        .striped(true)
-                        .spacing([8.0, 7.0])
-                        .show(ui, |ui| {
-                            for column in 0..state.table.headers.len() {
-                                ui.vertical(|ui| {
-                                    ui.add_sized(
-                                        [150.0, 24.0],
-                                        TextEdit::singleline(&mut state.table.headers[column]),
-                                    );
-                                    egui::ComboBox::from_id_salt(("table-alignment", column))
-                                        .selected_text(match state.table.alignments[column] {
-                                            table::Alignment::None => "默认对齐",
-                                            table::Alignment::Left => "左对齐",
-                                            table::Alignment::Center => "居中",
-                                            table::Alignment::Right => "右对齐",
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut state.table.alignments[column],
-                                                table::Alignment::None,
-                                                "默认对齐",
-                                            );
-                                            ui.selectable_value(
-                                                &mut state.table.alignments[column],
-                                                table::Alignment::Left,
-                                                "左对齐",
-                                            );
-                                            ui.selectable_value(
-                                                &mut state.table.alignments[column],
-                                                table::Alignment::Center,
-                                                "居中",
-                                            );
-                                            ui.selectable_value(
-                                                &mut state.table.alignments[column],
-                                                table::Alignment::Right,
-                                                "右对齐",
-                                            );
-                                        });
-                                });
-                            }
-                            ui.end_row();
-                            for row in &mut state.table.rows {
-                                for cell in row {
-                                    ui.add_sized([150.0, 24.0], TextEdit::singleline(cell));
-                                }
-                                ui.end_row();
-                            }
-                        });
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("应用到 Markdown").command_clicked() {
-                        apply = true;
-                    }
-                    if ui.button("取消").command_clicked() {
-                        cancel = true;
-                    }
-                    if ui.button("复制表格 Markdown").command_clicked() {
-                        ui.ctx().copy_text(state.table.to_markdown());
-                    }
-                });
-            });
-
-        if apply {
-            self.apply_table_editor();
-        } else if !open || cancel {
-            self.table_editor = None;
-        }
-    }
-
-    fn apply_table_editor(&mut self) {
-        let Some(state) = self.table_editor.take() else {
-            return;
-        };
-        let before = state.snapshot.text();
-        let range = state.table.range.clone();
-        if range.start > range.end
-            || range.end > before.len()
-            || !before.is_char_boundary(range.start)
-            || !before.is_char_boundary(range.end)
-        {
-            self.status = "表格范围已失效，请重新打开表格编辑器。".to_owned();
-            self.table_editor = Some(state);
-            return;
-        }
-        let mut replacement = state.table.to_markdown();
-        if range.is_empty() {
-            if range.start > 0 && !before[..range.start].ends_with('\n') {
-                replacement.insert_str(0, "\n\n");
-            }
-            if range.start < before.len() && !before[range.start..].starts_with('\n') {
-                replacement.push_str("\n\n");
-            }
-        }
-        let cursor = before[..range.start].chars().count() + replacement.chars().count();
-        let token = state.snapshot.token();
-        match self
-            .session
-            .edit_if_current(token, EditKind::Format, None, |text| {
-                text.replace_range(range, &replacement);
-                Some(cursor..cursor)
-            }) {
-            Ok(_) => {
-                self.finish_document_edit(token.document_id(), Some(cursor..cursor));
-                self.status = "已应用可视化表格修改".to_owned();
-            }
-            Err(SnapshotApplyError::Closed) => {
-                self.status = "目标文档已关闭，请重新打开表格编辑器。".to_owned();
-                self.table_editor = Some(state);
-            }
-            Err(SnapshotApplyError::Changed) => {
-                self.status = "文档或路径已发生变化，请重新打开表格编辑器。".to_owned();
-                self.table_editor = Some(state);
-            }
-        }
-    }
-
     fn about_window(&mut self, root: &mut Ui) {
         if !self.about_open {
             return;
@@ -2357,14 +2171,21 @@ impl eframe::App for RuporaApp {
         }
         // Some IMEs deliver both a candidate and the key used to accept it.
         // Once split into separate passes that Enter looks like a command.
-        // Only suppress the paired key in a single-line command field.
-        if (self.command_palette_open || self.find_open)
-            && ctx.memory(|memory| memory.focused()).is_some_and(|id| {
-                id == palette::query_id()
-                    || id == quick_open::query_id()
-                    || id == FindField::Query.id()
-                    || id == FindField::Replacement.id()
-            })
+        // Only suppress the paired key in single-line command fields and table cells.
+        let focused = ctx.memory(|memory| memory.focused());
+        let inline_cell = focused.is_some_and(|id| self.editor_surface.editing_table_cell(id));
+        if inline_cell
+            || (self.command_palette_open || self.find_open || self.table_editor.is_some())
+                && focused.is_some_and(|id| {
+                    id == palette::query_id()
+                        || id == quick_open::query_id()
+                        || id == FindField::Query.id()
+                        || id == FindField::Replacement.id()
+                        || self
+                            .table_editor
+                            .as_ref()
+                            .is_some_and(|draft| draft.editing_cell(id))
+                })
         {
             let mut candidate = false;
             raw.events.retain(|event| {
@@ -2393,7 +2214,16 @@ impl eframe::App for RuporaApp {
         // Without a focused widget, an immediate format command places the
         // caret inside its new delimiters and delivers text to that editor.
         let no_widget_focused = ctx.memory(|memory| memory.focused().is_none());
+        // These keys switch the focused cell. Preserve the text on either
+        // side in separate passes, including an IME commit followed by Tab.
+        let moves_cell = |event: &egui::Event| {
+            inline_cell
+                && matches!(event,egui::Event::Key{
+            key:Key::Tab|Key::Enter|Key::ArrowLeft|Key::ArrowRight|Key::ArrowUp|Key::ArrowDown|Key::Delete|Key::Backspace,
+            modifiers, pressed:true,..} if !modifiers.command&&!modifiers.alt&&!modifiers.ctrl&&!modifiers.mac_cmd)
+        };
         let can_stage = editor_focused
+            && !raw.events.iter().any(moves_cell)
             && raw.dropped_files.is_empty()
             && raw.hovered_files.is_empty()
             && raw
@@ -2403,6 +2233,7 @@ impl eframe::App for RuporaApp {
             && raw.events.iter().all(is_editor_event);
         let batched_drag = has_batched_drag(ctx, &raw.events);
         let classify = |event: &egui::Event, first: bool| match event {
+            _ if moves_cell(event) => InputGroup::Standalone,
             egui::Event::PointerButton {
                 button: egui::PointerButton::Primary,
                 ..

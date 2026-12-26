@@ -13,6 +13,7 @@ impl EditorSurface {
         self.render_cache.begin_frame();
         let viewport_height = ui.available_height();
         let document_id = document.id();
+        let token = document.snapshot_token();
         let view = document.render_view();
         let source = view.source;
         let references = view.references;
@@ -91,6 +92,28 @@ impl EditorSurface {
                                 )),
                                 egui::Sense::click(),
                             );
+                            let response = if let NativePointerMapping::Table(table) =
+                                &preview.mapping
+                                && !prepared.is_generated()
+                            {
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        "编辑表格",
+                                    )
+                                });
+                                if response
+                                    .hover_pos()
+                                    .is_some_and(|position| table.link_at(position))
+                                {
+                                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                } else {
+                                    response.on_hover_text("双击单元格编辑表格")
+                                }
+                            } else {
+                                response
+                            };
                             if matches!(&preview.mapping, NativePointerMapping::Text(_)) {
                                 set_markdown_preview_accessibility(
                                     &response,
@@ -104,17 +127,23 @@ impl EditorSurface {
                                 // A tall code block or paragraph can span many screens.
                                 // Follow the projected row containing the source cursor.
                                 let clip = ui.clip_rect();
-                                let target = if preview.rect.height() >= clip.height()
-                                    && !prepared.is_generated()
-                                    && let NativePointerMapping::Text(text) = &preview.mapping
-                                {
+                                let local = || {
                                     let start = source[..block.range.start].chars().count();
-                                    text.caret_rect(
-                                        source_block,
-                                        cursor.primary.index.0.saturating_sub(start),
-                                    )
-                                } else {
-                                    preview.rect
+                                    cursor.primary.index.0.saturating_sub(start)
+                                };
+                                let target = match &preview.mapping {
+                                    NativePointerMapping::Text(text)
+                                        if !prepared.is_generated()
+                                            && preview.rect.height() >= clip.height() =>
+                                    {
+                                        text.caret_rect(source_block, local())
+                                    }
+                                    NativePointerMapping::Table(table)
+                                        if !prepared.is_generated() =>
+                                    {
+                                        table.reveal(ui.ctx(), source_block, local())
+                                    }
+                                    _ => preview.rect,
                                 };
                                 let visible = target.top() >= clip.top() - 1.0
                                     && (target.bottom() <= clip.bottom() + 1.0
@@ -138,7 +167,30 @@ impl EditorSurface {
                                     }
                                 }
                             }
-                            if response.clicked()
+                            if !prepared.is_generated()
+                                && let NativePointerMapping::Table(table) = &preview.mapping
+                                && response.command_clicked()
+                                && response
+                                    .interact_pointer_pos()
+                                    .is_none_or(|position| !table.link_at(position))
+                            {
+                                let position = response.interact_pointer_pos();
+                                let local = position.map_or(0, |point| {
+                                    preview.mapping.source_byte_at_position(
+                                        preview_source,
+                                        preview.rect,
+                                        point,
+                                    )
+                                });
+                                let at = source[..block.range.start + local].chars().count();
+                                self.editor_cursor = Some(CCursorRange::one(CCursor::new(at)));
+                                self.omitted_cell = position
+                                    .and_then(|p| table.omitted_column(p))
+                                    .map(|col| (token, at, col));
+                                if response.double_clicked() || position.is_none() {
+                                    effects.commands.push(EditorCommand::EditTable);
+                                }
+                            } else if response.clicked()
                                 && let Some(position) = response.interact_pointer_pos()
                             {
                                 let local_source_byte = preview.mapping.source_byte_at_position(

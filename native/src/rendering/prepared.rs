@@ -59,6 +59,7 @@ struct PreparedBlockData {
     generated: Option<Arc<str>>,
     image: Option<crate::native_preview::NativeImage>,
     fenced_code: bool,
+    grid: Option<Box<grid::Table>>,
 }
 
 /// One immutable semantic context for a document layout pass. Preparing an
@@ -178,7 +179,6 @@ impl<'a> PreparedDocument<'a, '_> {
         text
     }
 
-    #[cfg(test)]
     pub(crate) fn block(
         &self,
         context: &egui::Context,
@@ -244,6 +244,7 @@ impl<'a> PreparedDocument<'a, '_> {
                 references_revision: self.context.references_revision,
                 at_document_start,
                 image: standalone_image_with_references(preview_source, &self.context.references),
+                grid: grid::Table::parse(preview_source, &self.context.references),
                 fenced_code: crate::wysiwyg::fenced_code_content(preview_source).is_some(),
                 generated,
             });
@@ -293,6 +294,26 @@ impl PreparedBlock<'_> {
         self.data.generated.as_deref().unwrap_or(self.source)
     }
 
+    pub(crate) fn active_cell(
+        &self,
+        selection: &std::ops::Range<usize>,
+        omitted_column: Option<usize>,
+    ) -> Option<grid::ActiveCell<'_>> {
+        let grid = self.data.grid.as_deref()?;
+        if self.is_generated() {
+            return None;
+        }
+        let bytes =
+            char_to_byte(self.source, selection.start)..char_to_byte(self.source, selection.end);
+        grid::ActiveCell::at(
+            grid,
+            bytes,
+            omitted_column,
+            (self.key.document_id, self.key.block_id),
+            app_palette(self.dark),
+        )
+    }
+
     pub(crate) fn is_generated(&self) -> bool {
         self.data.generated.is_some()
     }
@@ -336,6 +357,7 @@ impl PreparedBlock<'_> {
                 palette: app_palette(self.dark),
                 references: self.references.clone(),
                 image: self.image.as_ref(),
+                grid: self.data.grid.as_deref(),
             },
         )
     }

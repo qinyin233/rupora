@@ -215,12 +215,32 @@ impl RuporaApp {
         if self.allow_close || !ctx.input(|input| input.viewport().close_requested()) {
             return false;
         }
-        let pending = self.session.dirty_ids();
-        if pending.is_empty() {
+        // The document can still be clean while the table window contains
+        // unapplied changes. Resume the normal exit flow after that decision.
+        if self
+            .table_editor
+            .as_mut()
+            .is_some_and(TableEditorState::confirm_exit)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.request_repaint();
+            return false;
+        }
+        if !self.session.documents().iter().any(|doc| doc.dirty) {
             self.allow_close = true;
             return false;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        self.resume_application_close(ctx)
+    }
+
+    pub(super) fn resume_application_close(&mut self, ctx: &Context) -> bool {
+        let pending = self.session.dirty_ids();
+        if pending.is_empty() {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return true;
+        }
         let names = self.exit_draft_list();
         let more = if pending.len() > 5 { "\n…" } else { "" };
         let decision = MessageDialog::new()

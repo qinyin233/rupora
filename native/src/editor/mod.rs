@@ -179,6 +179,9 @@ pub(crate) struct EditorSurface {
     editor_cursor: Option<CCursorRange>,
     pending_editor_cursor: Option<CCursorRange>,
     editor_widget_id: Option<egui::Id>,
+    inline_cell_id: Option<egui::Id>,
+    // Several implicit GFM cells can share a single source caret at line end.
+    omitted_cell: Option<(crate::document::SnapshotToken, usize, usize)>,
     deferred_command: Option<ContextCommand>,
     document_views: HashMap<u64, DocumentViewState>,
     hybrid_active: Option<(u64, BlockId)>,
@@ -209,6 +212,14 @@ impl EditorSurface {
     }
     pub(crate) fn cursor(&self) -> Option<CCursorRange> {
         self.editor_cursor
+    }
+    pub(crate) fn omitted_column(&self, document: &Document, cursor: usize) -> Option<usize> {
+        self.omitted_cell
+            .filter(|(token, at, _)| *token == document.snapshot_token() && *at == cursor)
+            .map(|(_, _, col)| col)
+    }
+    pub(crate) fn editing_table_cell(&self, id: egui::Id) -> bool {
+        self.inline_cell_id == Some(id)
     }
     pub(crate) fn widget_id(&self) -> Option<egui::Id> {
         self.editor_widget_id
@@ -262,6 +273,8 @@ impl EditorSurface {
         )
     }
     pub(crate) fn change_mode(&mut self, mode: ViewMode) {
+        self.omitted_cell = None;
+        self.inline_cell_id = None;
         self.visible_line = None;
         self.preview_jump = None;
         self.pending_editor_cursor = self.editor_cursor;
@@ -273,6 +286,8 @@ impl EditorSurface {
         }
     }
     pub(crate) fn invalidate_content(&mut self) {
+        self.omitted_cell = None;
+        self.inline_cell_id = None;
         self.visible_line = None;
         self.preview_jump = None;
         self.split_preview_cursor = None;

@@ -9,6 +9,17 @@ pub enum Alignment {
     Right,
 }
 
+impl From<pulldown_cmark::Alignment> for Alignment {
+    fn from(value: pulldown_cmark::Alignment) -> Self {
+        match value {
+            pulldown_cmark::Alignment::None => Self::None,
+            pulldown_cmark::Alignment::Left => Self::Left,
+            pulldown_cmark::Alignment::Center => Self::Center,
+            pulldown_cmark::Alignment::Right => Self::Right,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkdownTable {
     pub range: Range<usize>,
@@ -99,6 +110,68 @@ impl MarkdownTable {
 }
 
 pub fn find_table(source: &str, cursor_byte: usize) -> Option<MarkdownTable> {
+    let mut table = raw_table(source, cursor_byte)?;
+    table.normalize();
+    Some(table)
+}
+
+/// GFM renders only the declared columns, but applying an edit must not
+/// silently erase source values beyond a short header. Expose these as
+/// unnamed columns in the draft and leave the original source untouched.
+pub(crate) fn editor_table(
+    source: &str,
+    cursor_byte: usize,
+) -> Result<(MarkdownTable, usize), &'static str> {
+    let Some(mut table) = raw_table(source, cursor_byte) else {
+        return Ok((new_table(cursor_byte), 0));
+    };
+    let declared = table.headers.len();
+    let columns = table
+        .rows
+        .iter()
+        .filter(|row| row.len() > declared)
+        .filter_map(|row| row.iter().rposition(|value| !value.is_empty()))
+        .map(|index| index + 1)
+        .max()
+        .unwrap_or(declared)
+        .max(declared);
+    let extra = columns - declared;
+    // One exceptionally wide row should not allocate a document's worth
+    // of empty strings in every other row.
+    let extra_bytes = extra
+        .saturating_mul(table.rows.len())
+        .saturating_mul(size_of::<String>());
+    if extra_bytes as u64 > crate::document::MAX_DOCUMENT_BYTES {
+        return Err("超出表头的列过多，请先在源码视图整理不规则的行。");
+    }
+    table.headers.resize(columns, String::new());
+    table.normalize();
+    Ok((table, extra))
+}
+
+/// A cheap filter before asking the parser about an isolated display block.
+pub(crate) fn possible_table(source: &str) -> bool {
+    let Some((header, rest)) = source.split_once(['\r', '\n']) else {
+        return false;
+    };
+    let delimiter = rest
+        .trim_start_matches('\n')
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_start();
+    (header.contains('|') || delimiter.contains('|')) && delimiter.starts_with(['|', ':', '-'])
+}
+
+pub(crate) fn starts_with_table(source: &str) -> bool {
+    possible_table(source)
+        && matches!(
+            pulldown_cmark::Parser::new_ext(source, crate::markdown::parser_options()).next(),
+            Some(pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_)))
+        )
+}
+
+fn raw_table(source: &str, cursor_byte: usize) -> Option<MarkdownTable> {
     // The Markdown parser owns block boundaries. A line scanner also mistakes
     // fenced examples and Setext headings for tables, and swallows later blocks.
     let body_start =
@@ -117,22 +190,12 @@ pub fn find_table(source: &str, cursor_byte: usize) -> Option<MarkdownTable> {
                     let mut lines = text.lines();
                     let headers = parse_row(lines.next()?);
                     lines.next()?; // delimiter row
-                    let mut table = MarkdownTable {
+                    return Some(MarkdownTable {
                         range,
                         headers,
-                        alignments: alignments
-                            .into_iter()
-                            .map(|alignment| match alignment {
-                                pulldown_cmark::Alignment::None => Alignment::None,
-                                pulldown_cmark::Alignment::Left => Alignment::Left,
-                                pulldown_cmark::Alignment::Center => Alignment::Center,
-                                pulldown_cmark::Alignment::Right => Alignment::Right,
-                            })
-                            .collect(),
+                        alignments: alignments.into_iter().map(Alignment::from).collect(),
                         rows: lines.map(parse_row).collect(),
-                    };
-                    table.normalize();
-                    return Some(table);
+                    });
                 }
                 depth += 1;
             }
@@ -142,6 +205,33 @@ pub fn find_table(source: &str, cursor_byte: usize) -> Option<MarkdownTable> {
         }
     }
     None
+}
+
+/// Header and delimiter map to row zero. Count only actual column
+/// separators, including in compact tables without outer border pipes.
+pub(crate) fn cell_at(source: &str, table: &MarkdownTable, cursor: usize) -> (usize, usize) {
+    let start = table.range.start;
+    let end = source.floor_char_boundary(cursor.clamp(start, table.range.end));
+    let prefix = &source[start..end];
+    let row = prefix
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        .saturating_sub(1);
+    let current = prefix.rsplit('\n').next().unwrap_or_default().trim_start();
+    let current = current.strip_prefix('|').unwrap_or(current);
+    let mut escaped = false;
+    let mut column = 0;
+    for byte in current.bytes() {
+        if byte == b'|' && !escaped {
+            column += 1;
+        }
+        escaped = byte == b'\\' && !escaped;
+    }
+    (
+        row.min(table.rows.len()),
+        column.min(table.headers.len().saturating_sub(1)),
+    )
 }
 
 pub fn new_table(insert_at: usize) -> MarkdownTable {
