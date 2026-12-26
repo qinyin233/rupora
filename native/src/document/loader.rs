@@ -9,21 +9,30 @@ use std::{
 
 pub(crate) struct OpenResult {
     pub path: PathBuf,
+    /// A missing file can only be identified by the spelling the caller
+    /// used. Once it exists, retain that spelling alongside its real path.
+    pub alias: Option<PathBuf>,
     pub document: Result<Document, String>,
 }
 
 impl OpenResult {
     // Keep the canonical path even when another tab already holds the lock.
-    pub fn read(path: PathBuf) -> Self {
-        match canonical_document_path(&path) {
+    pub fn read(requested: PathBuf) -> Self {
+        match canonical_document_path(&requested) {
             Ok(path) => Self {
+                alias: (requested != path).then_some(requested),
                 document: Document::open_canonical(&path),
                 path,
             },
-            Err(error) => Self {
-                path,
-                document: Err(error),
-            },
+            Err(error) => Self::failed(requested, error),
+        }
+    }
+
+    fn failed(path: PathBuf, error: String) -> Self {
+        Self {
+            path,
+            alias: None,
+            document: Err(error),
         }
     }
 }
@@ -107,10 +116,7 @@ impl DocumentLoader {
             return None;
         }
         let path = self.paths.pop_front()?;
-        Some(result.unwrap_or_else(|| OpenResult {
-            path,
-            document: Err("文件读取任务意外中断".into()),
-        }))
+        Some(result.unwrap_or_else(|| OpenResult::failed(path, "文件读取任务意外中断".into())))
     }
 
     /// Launch after the triggering UI action, before the next native frame.
@@ -123,10 +129,7 @@ impl DocumentLoader {
             Ok(worker) => self.worker = Some(worker),
             Err(error) => {
                 self.paths.pop_front();
-                return Some(OpenResult {
-                    path,
-                    document: Err(error),
-                });
+                return Some(OpenResult::failed(path, error));
             }
         }
         None
@@ -173,6 +176,7 @@ mod tests {
             let (mut loader, send) = delayed(&path);
             loader.enqueue([dir.path().join("cancelled.md")]);
             let stale = OpenResult {
+                alias: None,
                 path: path.clone(),
                 document: Ok(old),
             };

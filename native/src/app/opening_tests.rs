@@ -393,7 +393,11 @@ fn background_open_failed_or_cancelled_input_goes_to_an_undoable_draft() {
 #[test]
 fn background_open_mixed_drop_keeps_attachments_out_of_the_wrong_document() {
     let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("稿件.md");
+    // Missing paths cannot yet be canonicalized. On retry, the same
+    // spelling may resolve to a different absolute path (including on macOS).
+    let nested = dir.path().join("文件夹");
+    fs::create_dir(&nested).unwrap();
+    let target = nested.join("..").join("稿件.md");
     let image = dir.path().join("配图.png");
     fs::write(&image, b"fixture").unwrap();
     let mut app = isolated_app(dir.path());
@@ -504,4 +508,27 @@ fn background_open_queued_alias_keeps_ordered_input_across_minimization() {
         assert_eq!(app.session[1].content.replace("新字", ""), "原文");
         assert_eq!(fs::read_to_string(&path).unwrap(), "原文");
     }
+}
+
+#[test]
+fn background_open_clears_only_the_repaired_request_after_an_alias_becomes_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("临时");
+    let target = nested.join("..").join("恢复.md");
+    let other = dir.path().join("缺失.md");
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    let ctx = context();
+    frame(&mut app, &ctx, vec![]);
+    app.open_paths([target.clone(), other.clone()]);
+    finish(&mut app, &ctx);
+    node(&frame(&mut app, &ctx, vec![]), "2 项打开失败 · 恢复.md");
+    fs::create_dir(&nested).unwrap();
+    fs::write(&target, "恢复正文").unwrap();
+    app.start_open([target]);
+    finish(&mut app, &ctx);
+    node(&frame(&mut app, &ctx, vec![]), "打开失败 · 缺失.md");
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.session[0].content, "恢复正文");
+    assert!(app.session[0].path.as_ref().unwrap().ends_with("恢复.md"));
 }

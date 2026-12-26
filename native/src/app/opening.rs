@@ -225,8 +225,14 @@ impl RuporaApp {
     }
 
     fn install_open(&mut self, opened: OpenResult, foreground: bool) -> bool {
-        let OpenResult { path, document } = opened;
-        self.opening.failures.retain(|(failed, _)| failed != &path);
+        let OpenResult {
+            path,
+            alias,
+            document,
+        } = opened;
+        self.opening
+            .failures
+            .retain(|(failed, _)| failed != &path && Some(failed) != alias.as_ref());
         // Re-check after I/O. An alias may be the document already holding
         // the lock, or Save As may have claimed it while we were waiting.
         if let Some(index) = self
