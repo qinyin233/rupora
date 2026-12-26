@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::{
-    markdown::{BlockIndex, MarkdownAnalysis, MarkdownBlock, analyze},
+    markdown::{BlockIndex, MarkdownAnalysis, MarkdownBlock},
     merge,
 };
 
@@ -177,12 +177,12 @@ pub struct Document {
 impl Document {
     pub fn untitled(id: usize) -> Self {
         let content = String::new();
-        let block_index = BlockIndex::new(&content);
+        let (block_index, analysis) = BlockIndex::for_document(&content);
         Self {
             id: next_document_id(),
             revision: 0,
             path: None,
-            analysis: analyze(&content),
+            analysis,
             content,
             encoding: TextEncoding::Utf8,
             line_ending: LineEnding::default(),
@@ -220,13 +220,13 @@ impl Document {
             .map_err(|error| format!("无法安全解码 {}：{error}", path.display()))?;
         let line_ending = detect_line_ending(&decoded.text);
         let content = normalize_line_endings(&decoded.text);
-        let block_index = BlockIndex::new(&content);
+        let (block_index, analysis) = BlockIndex::for_document(&content);
         let file_fingerprint = fingerprint_from_metadata(&bounded.metadata, &bytes);
         Ok(Self {
             id: next_document_id(),
             revision: 0,
             path: Some(path.to_path_buf()),
-            analysis: analyze(&content),
+            analysis,
             saved_content: content.clone(),
             content,
             encoding: decoded.encoding,
@@ -339,13 +339,8 @@ impl Document {
     /// using the public content field must call this or `record_edit`; prefer
     /// `edit` for actions so a missing notification cannot lose an edit.
     pub fn update_after_edit(&mut self) {
-        self.advance_revision();
-        self.dirty = self.content != self.saved_content;
-        self.analysis = analyze(&self.content);
-        self.block_index.update(&self.content);
-        self.analysis_stale = false;
-        self.block_index_stale = false;
-        self.last_content_edit = None;
+        self.mark_after_edit(Instant::now());
+        self.refresh_derived_state();
     }
 
     fn mark_after_edit(&mut self, edited_at: Instant) {
@@ -367,11 +362,11 @@ impl Document {
         if !self.derived_state_is_stale() {
             return false;
         }
+        self.refresh_block_index();
         if self.analysis_stale {
-            self.analysis = analyze(&self.content);
+            self.block_index.refresh_analysis(&mut self.analysis);
             self.analysis_stale = false;
         }
-        self.refresh_block_index();
         self.last_content_edit = None;
         true
     }
@@ -2496,6 +2491,69 @@ mod tests {
 
         trim_history_to_budget(&mut document.undo_history, 10, 1);
         assert!(document.undo_history.is_empty());
+    }
+
+    #[test]
+    fn heading_updates_survive_intervening_paragraph_edits_and_return_to_no_headings() {
+        let mut doc = Document::untitled(1);
+        for heading in [
+            "# 旧标题\n\n",
+            "## [**新** `标题`][x]\n\n",
+            "",
+            "名字 · 🌅\n===\n\n",
+            "> # 嵌套\n\n",
+            "",
+        ] {
+            let previous = doc.analysis.clone();
+            doc.edit(EditKind::Replace, None, |text| {
+                *text = format!(
+                    "---\ntitle: # 隐藏\n---\n\n{heading}正文\n\n[x]: https://example.com\n"
+                );
+                None
+            });
+            doc.render_view();
+            for ch in ['一', '二', '\u{2003}', '三'] {
+                doc.edit(EditKind::Typing, None, |text| {
+                    let end = text.find("正文").unwrap() + "正文".len();
+                    text.insert(end, ch);
+                    None
+                });
+                doc.render_view();
+                assert_eq!(doc.analysis, previous);
+            }
+            assert!(doc.refresh_derived_state());
+            assert_eq!(doc.analysis, crate::markdown::analyze(&doc.content));
+            doc.edit(EditKind::Typing, None, |text| {
+                let at = text.find("正文").unwrap();
+                text.insert(at, '新');
+                None
+            });
+            doc.refresh_derived_state();
+            assert_eq!(doc.analysis, crate::markdown::analyze(&doc.content));
+        }
+    }
+
+    #[test]
+    fn document_counts_follow_unicode_whitespace_and_source_line_endings() {
+        for source in [
+            "",
+            " \t\r\n",
+            "\n\n",
+            "one\ntwo\u{a0}三\u{2003}🦀",
+            "段落\r\n\t字\u{301}\u{200B}词\n",
+            "a\u{2028}b\u{3000}c\n尾",
+        ] {
+            let mut document = Document::untitled(1);
+            document.content = source.to_owned();
+            document.update_after_edit();
+            let a = &document.analysis;
+            assert_eq!(
+                a.characters,
+                source.chars().filter(|ch| !ch.is_whitespace()).count()
+            );
+            assert_eq!(a.words, source.split_whitespace().count());
+            assert_eq!(a.lines, source.split('\n').count());
+        }
     }
 
     #[test]

@@ -75,6 +75,9 @@ pub struct BlockIndex {
     references: std::sync::Arc<ReferenceDefinitions>,
     blocks: Vec<MarkdownBlock>,
     next_id: u64,
+    // A full parse replaces this list, even when the new document has no
+    // headings. An isolated paragraph edit cannot change headings or lines.
+    pending_headings: Option<Vec<Heading>>,
 }
 
 impl BlockIndex {
@@ -82,7 +85,8 @@ impl BlockIndex {
         let mut next_id = 1;
         let mut previous_start = 0usize;
         let mut line = 1usize;
-        let (ranges, references) = block_ranges(source);
+        let mut headings = Vec::new();
+        let (ranges, references) = block_ranges(source, &mut headings);
         let blocks = ranges
             .into_iter()
             .map(|range| {
@@ -101,7 +105,26 @@ impl BlockIndex {
             references,
             blocks,
             next_id,
+            pending_headings: Some(headings),
         }
+    }
+
+    pub(crate) fn for_document(source: &str) -> (Self, MarkdownAnalysis) {
+        let mut index = Self::new(source);
+        let mut analysis = MarkdownAnalysis::default();
+        index.refresh_analysis(&mut analysis);
+        (index, analysis)
+    }
+
+    /// Publish the headings captured during layout only when the document
+    /// is ready to refresh its counters. Reuse the document's last headings
+    /// if every edit since the last refresh was isolated to a paragraph.
+    pub(crate) fn refresh_analysis(&mut self, current: &mut MarkdownAnalysis) {
+        let headings = self
+            .pending_headings
+            .take()
+            .unwrap_or_else(|| std::mem::take(&mut current.headings));
+        *current = MarkdownAnalysis::from_headings(&self.source, headings);
     }
 
     pub fn blocks(&self) -> &[MarkdownBlock] {
@@ -117,7 +140,9 @@ impl BlockIndex {
             return;
         }
 
-        let (new_ranges, references) = block_ranges(source);
+        let mut headings = Vec::new();
+        let (new_ranges, references) = block_ranges(source, &mut headings);
+        self.pending_headings = Some(headings);
         if self.references != references {
             self.references = references;
         }
@@ -405,78 +430,91 @@ pub(crate) fn inline_code_source_ranges(
 }
 
 pub fn analyze(source: &str) -> MarkdownAnalysis {
-    MarkdownAnalysis {
-        headings: parse_headings(source)
-            .into_iter()
-            .map(|(heading, _)| heading)
-            .collect(),
-        characters: source
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .count(),
-        words: source.split_whitespace().count(),
-        lines: source.bytes().filter(|byte| *byte == b'\n').count() + 1,
+    let headings = parse_headings(source)
+        .into_iter()
+        .map(|(heading, _)| heading)
+        .collect();
+    MarkdownAnalysis::from_headings(source, headings)
+}
+
+impl MarkdownAnalysis {
+    fn from_headings(source: &str, headings: Vec<Heading>) -> Self {
+        let mut analysis = Self {
+            headings,
+            lines: 1,
+            ..Default::default()
+        };
+        let mut in_word = false;
+        for ch in source.chars() {
+            let member = !ch.is_whitespace();
+            analysis.characters += usize::from(member);
+            analysis.words += usize::from(member && !in_word);
+            analysis.lines += usize::from(ch == '\n');
+            in_word = member;
+        }
+        analysis
     }
 }
 
-fn parse_headings(source: &str) -> Vec<(Heading, Option<String>)> {
-    let mut headings = Vec::new();
-    let mut current_heading: Option<(Heading, Option<String>)> = None;
-    let mut line_scan_offset = 0usize;
-    let (body, mut line_at_scan_offset) = parse_front_matter(source).map_or((source, 1), |front| {
-        (
-            &source[front.body_start..],
-            source[..front.body_start]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count()
-                + 1,
-        )
-    });
+/// Observe the same parser events as the block index. Byte offsets are absolute,
+/// so the line counter includes front matter even though it emits no events.
+#[derive(Default)]
+struct HeadingReader {
+    current: Option<(Heading, Option<String>)>,
+    scanned: usize,
+    newlines: usize,
+}
 
-    for (event, range) in Parser::new_ext(body, parser_options()).into_offset_iter() {
+impl HeadingReader {
+    fn observe(
+        &mut self,
+        source: &str,
+        event: &Event<'_>,
+        at: usize,
+    ) -> Option<(Heading, Option<String>)> {
         match event {
             Event::Start(Tag::Heading { level, id, .. }) => {
-                debug_assert!(range.start >= line_scan_offset);
-                line_at_scan_offset += body.as_bytes()[line_scan_offset..range.start]
+                self.newlines += source.as_bytes()[self.scanned..at]
                     .iter()
-                    .filter(|byte| **byte == b'\n')
+                    .filter(|&&b| b == b'\n')
                     .count();
-                line_scan_offset = range.start;
-                current_heading = Some((
+                self.scanned = at;
+                self.current = Some((
                     Heading {
-                        level: level as u8,
-                        line: line_at_scan_offset,
+                        level: *level as u8,
+                        line: self.newlines + 1,
                         text: String::new(),
                     },
-                    id.map(CowStr::into_string),
+                    id.as_deref().map(str::to_owned),
                 ));
             }
+            Event::End(TagEnd::Heading(_)) => return self.current.take(),
             Event::Text(text)
             | Event::Code(text)
             | Event::InlineMath(text)
-            | Event::DisplayMath(text)
-                if current_heading.is_some() =>
-            {
-                if let Some((heading, _)) = current_heading.as_mut() {
-                    heading.text.push_str(&text);
+            | Event::DisplayMath(text) => {
+                if let Some((heading, _)) = self.current.as_mut() {
+                    heading.text.push_str(text);
                 }
             }
-            Event::SoftBreak | Event::HardBreak if current_heading.is_some() => {
-                if let Some((heading, _)) = current_heading.as_mut() {
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((heading, _)) = self.current.as_mut() {
                     heading.text.push(' ');
-                }
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some(heading) = current_heading.take() {
-                    headings.push(heading);
                 }
             }
             _ => {}
         }
+        None
     }
+}
 
-    headings
+fn parse_headings(source: &str) -> Vec<(Heading, Option<String>)> {
+    let body_start = parse_front_matter(source).map_or(0, |front| front.body_start);
+    let mut reader = HeadingReader::default();
+    Parser::new_ext(&source[body_start..], parser_options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| reader.observe(source, &event, body_start + range.start))
+        .collect()
 }
 
 pub fn heading_anchors(source: &str) -> Vec<HeadingAnchor> {
@@ -708,7 +746,10 @@ fn task_markers(source: &str) -> Vec<(Range<usize>, bool)> {
         .collect()
 }
 
-fn block_ranges(source: &str) -> (Vec<Range<usize>>, std::sync::Arc<ReferenceDefinitions>) {
+fn block_ranges(
+    source: &str,
+    headings: &mut Vec<Heading>,
+) -> (Vec<Range<usize>>, std::sync::Arc<ReferenceDefinitions>) {
     let mut ranges = Vec::<Range<usize>>::new();
     let body_start = parse_front_matter(source).map_or(0, |front| front.body_start);
     if body_start > 0 {
@@ -727,8 +768,12 @@ fn block_ranges(source: &str) -> (Vec<Range<usize>>, std::sync::Arc<ReferenceDef
     // that parse with the block walk so both describe precisely the same body.
     let parser = Parser::new_ext(body, parser_options());
     let references = std::sync::Arc::new(ReferenceDefinitions::from_parser(&parser));
+    let mut reader = HeadingReader::default();
     for (event, range) in parser.into_offset_iter() {
         let range = range.start + body_start..range.end + body_start;
+        if let Some((heading, _)) = reader.observe(source, &event, range.start) {
+            headings.push(heading);
+        }
         match event {
             Event::Start(tag) => {
                 if depth == 0 {
