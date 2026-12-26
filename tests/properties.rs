@@ -18,7 +18,7 @@ proptest! {
     #[test]
     fn streaming_search_agrees_with_literal_utf8_matches(
         prefix in ".{0,24}",
-        query in "[aAbBé中🙂]{1,6}",
+        query in "[aAbBé中🙂]{1,24}",
         middle in "[aAbBé中🙂]{0,40}",
         replacement in ".{0,16}",
         offset in 0usize..96,

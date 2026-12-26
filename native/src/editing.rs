@@ -121,13 +121,16 @@ pub(crate) fn prepare_replace_all(
         return Ok(None);
     }
     let capacity = if replacement.len() > query.len() || text.len() > max_bytes {
-        let count = matches.clone().count();
+        let count = matches.count();
         let retained = text.len() - count * query.len();
-        count
+        let capacity = count
             .checked_mul(replacement.len())
             .and_then(|added| retained.checked_add(added))
             .filter(|&bytes| bytes <= max_bytes)
-            .ok_or_else(|| "替换结果过大，未修改文稿".to_owned())?
+            .ok_or_else(|| "替换结果过大，未修改文稿".to_owned())?;
+        // Drop the sizing pass's scratch space before starting the copy.
+        matches = byte_matches(text, query, match_case).peekable();
+        capacity
     } else {
         text.len()
     };
@@ -393,10 +396,17 @@ fn byte_matches<'a>(
     text: &'a str,
     query: &'a str,
     match_case: bool,
-) -> impl Iterator<Item = Range<usize>> + Clone + 'a {
+) -> impl Iterator<Item = Range<usize>> + 'a {
     let exact = match_case || !query.as_bytes().iter().any(u8::is_ascii_alphabetic);
     let mut literal = text.match_indices(query);
     let mut next = 0;
+    let mut folded =
+        (!exact && query.len() >= 8 && query.len() <= text.len()).then(|| FoldedSearch {
+            needle: query.to_ascii_lowercase(),
+            window: String::new(),
+            base: 0,
+            cursor: 0,
+        });
     std::iter::from_fn(move || {
         if query.is_empty() {
             return None;
@@ -404,6 +414,9 @@ fn byte_matches<'a>(
         if exact {
             let (start, matched) = literal.next()?;
             return Some(start..start + matched.len());
+        }
+        if let Some(search) = &mut folded {
+            return search.next(text);
         }
         // ASCII folding cannot change a UTF-8 continuation byte. A matching
         // window therefore always starts and ends at character boundaries.
@@ -414,6 +427,41 @@ fn byte_matches<'a>(
         next = start + query.len();
         Some(start..next)
     })
+}
+
+// Comparing every starting position with a long needle becomes quadratic
+// on repetitive text. Use str::find on bounded ASCII-folded windows instead.
+// Adjacent matches reuse the same window, even for a growing replacement.
+struct FoldedSearch {
+    needle: String,
+    window: String,
+    base: usize,
+    cursor: usize,
+}
+
+impl FoldedSearch {
+    fn next(&mut self, text: &str) -> Option<Range<usize>> {
+        let width = self.needle.len();
+        while text.len() - self.cursor >= width {
+            if self.base + self.window.len() - self.cursor < width {
+                self.base = self.cursor;
+                let end =
+                    text.floor_char_boundary(self.base.saturating_add((2 * width).max(32 * 1024)));
+                self.window.clear();
+                self.window.push_str(&text[self.base..end]);
+                self.window.make_ascii_lowercase();
+            }
+            if let Some(offset) = self.window[self.cursor - self.base..].find(&self.needle) {
+                let start = self.cursor + offset;
+                self.cursor = start + width;
+                return Some(start..self.cursor);
+            }
+            // Only the last width - 1 bytes might begin a match ending in
+            // the next window. Resume at a complete UTF-8 character.
+            self.cursor = text.ceil_char_boundary(self.base + self.window.len() - width + 1);
+        }
+        None
+    }
 }
 
 /// Stars in code are literal, even when they look like an empty format pair.
@@ -2568,6 +2616,56 @@ mod tests {
         assert_eq!(text, "é🙂aa中!é🙂aa中!尾");
         assert_eq!(replace_all(&mut text, "", "*", true), 0);
         assert_eq!(text, "é🙂aa中!é🙂aa中!尾");
+    }
+
+    #[test]
+    fn long_ascii_folded_search_matches_across_every_utf8_window_boundary() {
+        let query = "Ab中cD🙂ef";
+        for split in 0..=query.len() {
+            let start = 32 * 1024 - split;
+            let prefix = "x".repeat(start);
+            let mut source = format!("{prefix}aB中Cd🙂EF{query}aB中Cd🙂E");
+            let width = query.chars().count();
+            assert_eq!(
+                find_next(&source, query, 0, false),
+                Some(start..start + width)
+            );
+            assert_eq!(
+                find_next(&source, query, 0, true),
+                Some(start + width..start + width * 2)
+            );
+            assert_eq!(
+                find_previous(&source, query, 0, false),
+                Some(start + width..start + width * 2)
+            );
+            assert_eq!(
+                find_previous(&source, query, start + width, false),
+                Some(start..start + width)
+            );
+            let replacement = "更长的文字🙂🙂";
+            assert_eq!(replace_all(&mut source, query, replacement, false), 2);
+            assert_eq!(
+                source,
+                format!("{prefix}{replacement}{replacement}aB中Cd🙂E")
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_long_prefixes_and_queries_larger_than_the_window_keep_nonoverlap() {
+        for length in [8, 257, 16_385, 40_000] {
+            let query = "a".repeat(length);
+            let mut text = "A".repeat(3 * length - 1);
+            let mut ranges = byte_matches(&text, &query, false);
+            assert_eq!(ranges.next(), Some(0..length));
+            assert_eq!(ranges.next(), Some(length..2 * length));
+            assert_eq!(ranges.next(), None);
+            assert_eq!(ranges.next(), None);
+            drop(ranges);
+            assert!(find_next(&text, &format!("{query}X"), 3, false).is_none());
+            assert_eq!(replace_all(&mut text, &query, "文", false), 2);
+            assert_eq!(text, format!("文文{}", "A".repeat(length - 1)));
+        }
     }
 
     #[test]

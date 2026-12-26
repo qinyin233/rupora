@@ -29,6 +29,7 @@ cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 - 在统计仍延迟时重复读取未变化的块索引 1000 次不超过 100 毫秒。
 - 在 2 万段文档中通过原子命令接口完成一次编辑不超过 250 毫秒（含工作副本和历史提交）。
 - 将 2 千段 Markdown 导出为 HTML 不超过 2 秒。
+- 在 1 MiB 重复前缀中忽略 ASCII 大小写，查找只在末字节不匹配的 2,048 字节长词不超过 1 秒。
 - 对包含中文和 emoji 的文本替换 2.5 万个匹配项不超过 1 秒。
 
 这些是回归预算，不是硬件性能宣传。Criterion 基准位于 `benches/editor_core.rs`。

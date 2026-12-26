@@ -1,6 +1,6 @@
 use rupora::{
     document::{Document, EditKind},
-    editing::replace_all,
+    editing::{find_next, replace_all},
     markdown::{BlockIndex, analyze, render_html_fragment},
     wysiwyg::VisualProjection,
 };
@@ -99,6 +99,15 @@ fn main() {
         std::hint::black_box(render_html_fragment(&export_source));
     });
 
+    let prefix = "aA".repeat(512 * 1024);
+    let long_query = format!("{}X", "a".repeat(2047));
+    measure(
+        "search repeated prefixes in 1 MiB",
+        Duration::from_secs(1),
+        || {
+            assert_eq!(find_next(&prefix, &long_query, 0, false), None);
+        },
+    );
     let mut repeated = "中文 Aa 🙂\n".repeat(25_000);
     measure(
         "replace 25k Unicode matches",
