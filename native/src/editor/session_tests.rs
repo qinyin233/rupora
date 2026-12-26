@@ -1079,7 +1079,8 @@ fn navigation_supersedes_wheel_inertia_until_the_next_gesture() {
         surface.queue_editor_selection(at..at);
         for w in [WIDTH, 710., WIDTH] {
             let mut output = egui::FullOutput::default();
-            for _ in 0..7 {
+            // Allow the jump and one correction for newly measured neighbors.
+            for _ in 0..3 {
                 (output, _) = frame_at_size(
                     &mut surface,
                     &mut doc,

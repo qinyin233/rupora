@@ -24,8 +24,9 @@ impl EditorSurface {
         } else {
             self.pending_editor_cursor.take()
         };
-        let scroll_to_block =
-            requested.map(|cursor| block_for_char_index(source, blocks, cursor.primary.index.0).id);
+        let target_index =
+            requested.map(|cursor| block_index_for_char(source, blocks, cursor.primary.index.0));
+        let scroll_to_block = target_index.map(|index| blocks[index].id);
         let base_path = options.base_path;
         let prepared_document =
             self.render_cache
@@ -68,7 +69,9 @@ impl EditorSurface {
                             dark,
                             base_path,
                         );
-                        if scroll_to_block.is_some() || scroll_offset.is_some() {
+                        if let Some(index) = target_index {
+                            viewport.reveal(index);
+                        } else if scroll_offset.is_some() {
                             viewport.cancel_restore();
                         }
                         while let Some((_, block, prepared)) = viewport.next(ui) {

@@ -783,10 +783,12 @@ impl EditorSurface {
         let dark = options.dark;
 
         let mut pending_source_cursor = self.pending_editor_cursor.take();
-        if let Some(cursor_range) = pending_source_cursor {
-            let [selection_start, _] = cursor_range.sorted_cursors();
-            let selected_block = block_for_char_index(source, blocks, selection_start.index.0);
-            self.hybrid_active = Some((document_id, selected_block.id));
+        let target_index = pending_source_cursor.map(|range| {
+            let [start, _] = range.sorted_cursors();
+            block_index_for_char(source, blocks, start.index.0)
+        });
+        if let Some(index) = target_index {
+            self.hybrid_active = Some((document_id, blocks[index].id));
         }
 
         let active_id = self
@@ -840,8 +842,8 @@ impl EditorSurface {
                                     dark,
                                     base_path,
                                 );
-                                if pending_source_cursor.is_some() {
-                                    viewport.cancel_restore();
+                                if let Some(index) = target_index {
+                                    viewport.reveal(index);
                                 }
                                 while let Some((block_index, block, prepared_block)) = viewport.next(ui) {
                                     let source_block = &source[block.range.clone()];

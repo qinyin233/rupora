@@ -8,6 +8,7 @@ pub(super) struct PageMeasurements {
     base_directory: PathBuf,
     heights: Vec<Cell<f32>>,
     first_visible: Cell<Option<ReadingPosition>>,
+    visible_count: Cell<usize>,
     restore: Cell<Option<(ReadingPosition, u8)>>,
 }
 
@@ -26,6 +27,8 @@ pub(crate) struct BlockViewport<'view, 'a> {
     page: Rc<PageMeasurements>,
     pinned: Option<BlockId>,
     clip: egui::Rect,
+    previous: Option<std::ops::Range<usize>>,
+    measure_before: std::ops::Range<usize>,
     index: usize,
 }
 
@@ -91,12 +94,17 @@ impl<'a> PreparedDocument<'a, '_> {
                 base_directory: base_directory.to_owned(),
                 heights,
                 first_visible: Cell::new(None),
+                visible_count: Cell::new(0),
                 restore: Cell::new(position.map(|at| (at, 4))),
             });
             *current = Some(page.clone());
             page
         };
-        page.first_visible.set(None);
+        let count = page.visible_count.take();
+        let previous = page
+            .first_visible
+            .take()
+            .map(|at| at.index..at.index + count);
         if ui.input(|input| {
             input.smooth_scroll_delta().y != 0.0 && input.time_since_last_scroll() == 0.0
         }) {
@@ -114,6 +122,8 @@ impl<'a> PreparedDocument<'a, '_> {
             page,
             pinned,
             clip,
+            previous,
+            measure_before: 0..0,
             index: 0,
         }
     }
@@ -123,6 +133,33 @@ impl<'view, 'a> BlockViewport<'view, 'a> {
     /// An explicit navigation request takes precedence over resize recovery.
     pub(crate) fn cancel_restore(&self) {
         self.page.restore.set(None);
+    }
+
+    /// After a jump the blocks just above the destination enter the overscan
+    /// window. Measure a bounded strip now so discovering their real heights
+    /// does not push the target out of view again on successive frames.
+    pub(crate) fn reveal(&mut self, index: usize) {
+        self.cancel_restore();
+        // A screen of plain prose can contain far more blocks than a screen
+        // of tables. Limit speculative work to what was actually visible.
+        let Some(previous) = &self.previous else {
+            return;
+        };
+        if previous.contains(&index) {
+            return;
+        }
+        let count = (previous.len() + previous.len().div_ceil(2) + 2).min(96);
+        let mut start = index;
+        let mut bytes = 0;
+        while start > 0 && index - start < count {
+            let range = &self.document.blocks[start - 1].range;
+            bytes += range.len();
+            if bytes > 128 * 1024 {
+                break;
+            }
+            start -= 1;
+        }
+        self.measure_before = start..index;
     }
 
     /// Account for skipped space in one step. Re-read the actual position after
@@ -136,6 +173,7 @@ impl<'view, 'a> BlockViewport<'view, 'a> {
         while let Some(block) = self.document.blocks.get(self.index) {
             let height = f64::from(self.page.heights[self.index].get());
             if Some(block.id) == self.pinned
+                || self.measure_before.contains(&self.index)
                 || self
                     .page
                     .restore
@@ -176,12 +214,17 @@ impl<'view, 'a> BlockViewport<'view, 'a> {
             self.page.heights[index].set(height);
         }
         let clip = ui.clip_rect();
-        if self.page.first_visible.get().is_none() && bottom > clip.top() && top < clip.bottom() {
-            self.page.first_visible.set(Some(ReadingPosition {
-                index,
-                fraction: ((clip.top() - top) / height).clamp(0.0, 1.0),
-                inset: (top - clip.top()).max(0.0),
-            }));
+        if bottom > clip.top() && top < clip.bottom() {
+            self.page
+                .visible_count
+                .set(self.page.visible_count.get() + 1);
+            if self.page.first_visible.get().is_none() {
+                self.page.first_visible.set(Some(ReadingPosition {
+                    index,
+                    fraction: ((clip.top() - top) / height).clamp(0.0, 1.0),
+                    inset: (top - clip.top()).max(0.0),
+                }));
+            }
         }
         if let Some((at, attempts)) = self.page.restore.get()
             && at.index == index
