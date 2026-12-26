@@ -1,5 +1,12 @@
 # 质量与性能门禁
 
+## 何时运行 CI
+
+日常提交和推送使用本地验证。重要功能、跨平台修复或发布候选完成后，在
+[Native Rust CI](https://github.com/qinyin233/rupora/actions/workflows/native-ci.yml)
+对目标分支手动运行一次，核对运行对应的提交。已有同一提交的完整手动结果时可直接复用。
+PR 仅在新建、重新打开或从草稿转为待评审时自动检查。追加提交和每周定时任务均不触发。
+
 ## 本地验证
 
 ```bash
@@ -42,8 +49,9 @@ cargo check --manifest-path fuzz/Cargo.toml --bins --locked
   输入最多 256 KiB，每次替换最多 4 KiB，每条轨迹最多 32 步。位置字段可覆盖全文，
   每步验证投影边界、选区及样式覆盖；普通 CI 还回放固定种子的多步轨迹。
   这些是投影测试，不代替 App、历史、系统 IME 或真实窗口验收。
-- 每周定时 CI 已停用；提交、PR 和手动运行的 CI 继续保留。三个 fuzz 目标仅在手动运行时使用 nightly 构建并执行，每个目标默认分配 30 秒，可调至 30–600 秒。运行前从 `scripts/seed_fuzz_corpus.py` 生成只含合成 Markdown 的初始语料，避免随机输入长期停在无效 UTF-8 或不完整轨迹；本地 `cargo check` 只验证可构建性。
-- 已发现的 fuzz 崩溃输入转为常规回归测试，每次 push 都会运行；fuzz 失败时保留崩溃样本 artifact 和调用栈。
+- 手动运行时使用 nightly 构建并执行三个 fuzz 目标，每个目标默认分配 30 秒，可调至 30–600 秒。
+  运行前由 `scripts/seed_fuzz_corpus.py` 生成合成 Markdown 初始语料。本地 `cargo check` 只验证可构建性。
+- fuzz 失败时保留崩溃样本和调用栈。已确认的样本转为常规回归测试，随本地测试和 CI 回放。
 
 关键行为契约、尚需验证的边界及任务状态入口见 [可靠性改进与验收](RELIABILITY.md)。
 
