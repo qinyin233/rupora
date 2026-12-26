@@ -767,6 +767,12 @@ impl EditorSurface {
         let viewport_height = ui.available_height();
         let document_id = document.id();
         let document_title = document.title();
+        let mut resizing = image_resize::ResizeFrame::new(
+            ui,
+            document.snapshot_token(),
+            self.image_drag.take(),
+            &self.render_cache,
+        );
         let cursor_before = self.editor_cursor;
         let selection_before = cursor_before.map(cursor_range_to_char_range);
         let omitted = selection_before
@@ -1603,7 +1609,7 @@ impl EditorSurface {
                                                 }
                                             }
                                         } else {
-                                            let preview = prepared_block.show(ui);
+                                            let preview = prepared_block.show_at_width(ui, resizing.preview(block.id));
                                             if first_line.is_none() && visible_for_outline(ui, preview.rect) {
                                                 first_line = Some(block.line);
                                             }
@@ -1635,7 +1641,10 @@ impl EditorSurface {
                                                     preview.mapping.clone()
                                                 },
                                             });
-                                            if response.clicked() {
+                                            if !generated_preview {
+                                                resizing.show(ui, block, &preview, palette);
+                                            }
+                                            if !resizing.claimed && response.clicked() {
                                                 let local_source_byte = response
                                                     .interact_pointer_pos()
                                                     .map(|position| {
@@ -1776,7 +1785,10 @@ impl EditorSurface {
                 input.pointer.interact_pos(),
             )
         });
-        if pointer.0
+        if resizing.claimed {
+            self.hybrid_pointer_anchor = None;
+            self.hybrid_cross_selection = None;
+        } else if pointer.0
             && let Some(origin) = pointer.4
             && let Some((block_id, source_char)) =
                 hybrid_pointer_hit(source, &pointer_regions, origin)
@@ -1854,6 +1866,14 @@ impl EditorSurface {
         // Resolve activation while the rendered source is still borrowed. An
         // edit below can change its byte offsets before activation is applied.
         let activate = activate.map(|(id, start, col)| (id, source[..start].chars().count(), col));
+        if pending_edit.is_none() && ime_session.is_none() && !ime_has_commit {
+            self.image_drag = resizing.drag;
+            if let Some(edit) = resizing.edit {
+                edit.apply(self, document, effects);
+                self.finish_deferred_command(document, effects);
+                return;
+            }
+        }
         if let Some((range, replacement, kind)) = pending_edit {
             let selection_after = next_global_cursor.map(cursor_range_to_char_range);
             document.edit(kind, selection_before, |content| {

@@ -27,6 +27,7 @@ const LOCAL_IMAGE_SYNCHRONOUS_HASH_BYTES: u64 = 1024 * 1024;
 pub(crate) struct ResolvedLocalImage {
     pub(crate) uri: Result<String, String>,
     pub(crate) revision: u64,
+    pub(crate) initializing: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -44,6 +45,7 @@ struct LocalImageEntry {
     content_checked_at: Instant,
     resolved: ResolvedLocalImage,
     checked_at: Instant,
+    check_requested: bool,
     owners: HashSet<(u64, markdown::BlockId)>,
     context: Context,
 }
@@ -73,6 +75,16 @@ impl LocalImageStore {
         }
     }
 
+    /// A resize ending between periodic checks must observe a replacement.
+    /// Keep large-file content checks on the existing background path.
+    pub(crate) fn request_check(&mut self, owner: (u64, markdown::BlockId)) {
+        if let Some(path) = self.owners.get(&owner)
+            && let Some(entry) = self.entries.get_mut(path)
+        {
+            entry.check_requested = true;
+        }
+    }
+
     pub(crate) fn resolve(
         &mut self,
         ctx: &Context,
@@ -87,6 +99,7 @@ impl LocalImageStore {
                 return ResolvedLocalImage {
                     uri: Err(error),
                     revision: 0,
+                    initializing: false,
                 };
             }
         };
@@ -98,9 +111,11 @@ impl LocalImageStore {
         if !self.check_interval.is_zero() {
             ctx.request_repaint_after(self.check_interval);
         }
+        let mut requested = false;
         if let Some(entry) = self.entries.get_mut(&path) {
             entry.owners.insert(owner);
-            if now.duration_since(entry.checked_at) < self.check_interval {
+            requested = std::mem::take(&mut entry.check_requested);
+            if !requested && now.duration_since(entry.checked_at) < self.check_interval {
                 return entry.resolved.clone();
             }
         }
@@ -133,7 +148,7 @@ impl LocalImageStore {
                     }
                 }
             }
-            let content_check_interval = if self.check_interval.is_zero() {
+            let content_check_interval = if requested || self.check_interval.is_zero() {
                 Duration::ZERO
             } else {
                 let size_interval = stamp.as_ref().map_or(Duration::ZERO, |stamp| {
@@ -181,10 +196,6 @@ impl LocalImageStore {
             ctx.forget_image(uri);
         }
         self.next_revision = self.next_revision.wrapping_add(1);
-        let resolved = ResolvedLocalImage {
-            uri,
-            revision: self.next_revision,
-        };
         let mut owners = self
             .entries
             .remove(&path)
@@ -200,6 +211,13 @@ impl LocalImageStore {
         } else {
             (Some(local_image_content_hash(&path)), None)
         };
+        let resolved = ResolvedLocalImage {
+            uri,
+            revision: self.next_revision,
+            // Establishing a large file's baseline invalidates its initial
+            // texture. Do not offer an edit tied to that provisional version.
+            initializing: pending_content_hash.is_some(),
+        };
         self.entries.insert(
             path,
             LocalImageEntry {
@@ -209,6 +227,7 @@ impl LocalImageStore {
                 content_checked_at: now,
                 resolved: resolved.clone(),
                 checked_at: now,
+                check_requested: false,
                 owners,
                 context: ctx.clone(),
             },
@@ -280,6 +299,7 @@ pub(crate) struct NativeImage {
     pub range: std::ops::Range<usize>,
     pub destination: String,
     pub alt: String,
+    pub size: markdown::image_size::ImageSize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,37 +317,35 @@ pub(crate) fn standalone_image_with_references(
     source: &str,
     references: &markdown::ReferenceDefinitions,
 ) -> Option<NativeImage> {
-    let mut images = Vec::new();
-    let mut active = None;
+    let mut image = None;
     for (event, range) in markdown::events_with_references(source, references) {
         match event {
-            Event::Start(Tag::Image { dest_url, .. }) => {
-                active = Some(NativeImage {
-                    range,
+            Event::Start(Tag::Image {
+                dest_url,
+                link_type,
+                ..
+            }) => {
+                if image.is_some() || !source.get(..range.start)?.trim().is_empty() {
+                    return None;
+                }
+                let size = markdown::image_size::ImageSize::after(source, range.end, link_type)?;
+                image = Some(NativeImage {
+                    range: range.start..size.marker.end,
                     destination: dest_url.into_string(),
                     alt: String::new(),
+                    size,
                 });
             }
-            Event::Text(text) | Event::Code(text) if active.is_some() => {
-                if let Some(image) = active.as_mut() {
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(image) = image.as_mut() {
                     image.alt.push_str(&text);
                 }
             }
-            Event::End(TagEnd::Image) => {
-                if let Some(image) = active.take() {
-                    images.push(image);
-                }
-            }
+            Event::End(TagEnd::Image) => return image,
             _ => {}
         }
     }
-    let image = images.pop()?;
-    images.is_empty().then_some(())?;
-    source[..image.range.start]
-        .trim()
-        .is_empty()
-        .then_some(())?;
-    source[image.range.end..].trim().is_empty().then_some(image)
+    None
 }
 
 pub(crate) fn standalone_display_math(source: &str) -> Option<NativeMath> {
@@ -465,13 +483,7 @@ pub(crate) fn render_math_widget(
     let rendered = if let Some(bytes) = cache.get(&key) {
         Ok(bytes.clone())
     } else {
-        markdown::render_math_svg(math, inline).and_then(|mut svg| {
-            if dark {
-                svg = svg
-                    .replace("rgba(0,0,0,1)", "rgba(232,234,240,1)")
-                    .replace("rgba(0, 0, 0, 1)", "rgba(232, 234, 240, 1)")
-                    .replace("rgb(0,0,0)", "rgb(232,234,240)");
-            }
+        markdown::themed_math_svg(math, inline, dark).and_then(|svg| {
             let bytes = Arc::<[u8]>::from(svg.into_bytes());
             cache_generated_svg(ui.ctx(), cache, key.clone(), bytes.clone())
                 .then_some(bytes)

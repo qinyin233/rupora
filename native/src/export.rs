@@ -18,6 +18,9 @@ use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
 use crate::markdown;
 
+mod pdf_html;
+mod pdf_images;
+
 const MAX_LOCAL_IMAGES: usize = 32;
 const MAX_LOCAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LOCAL_IMAGE_TOTAL_BYTES: usize = 24 * 1024 * 1024;
@@ -36,6 +39,7 @@ const MAX_PRINT_JOB_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub struct LocalImage {
     bytes: Vec<u8>,
     mime: &'static str,
+    dimensions: (u32, u32),
 }
 
 pub type LocalImages = BTreeMap<String, LocalImage>;
@@ -113,30 +117,27 @@ fn create_pdf_document(html: &str, images: &LocalImages) -> Result<PdfDocument, 
         show_page_numbers: Some(true),
         ..GeneratePdfOptions::default()
     };
-    let (html, images) = unique_pdf_image_resources(html, images);
+    let mut inputs = pdf_images::PdfImages::prepare(html, images)?;
+    pdf_html::prepare(&mut inputs.html)?;
     let mut warnings = Vec::new();
-    let document = PdfDocument::from_html(&html, &images, &fonts, &options, &mut warnings)
-        .map_err(|error| format!("HTML 转 PDF 失败：{error}"))?;
+    let mut document = PdfDocument::from_html(
+        &inputs.html,
+        &inputs.resources,
+        &fonts,
+        &options,
+        &mut warnings,
+    )
+    .map_err(|error| format!("HTML 转 PDF 失败：{error}"))?;
     reject_pdf_errors("HTML 转 PDF", &warnings)?;
     if document.pages.is_empty() {
         return Err("HTML 转 PDF 没有生成任何页面".to_owned());
     }
     ensure_pdf_page_count(document.pages.len())?;
+    inputs.finish(
+        &mut document,
+        printpdf::Mm(options.margin_top.unwrap_or_default()).into(),
+    )?;
     Ok(document)
-}
-
-fn unique_pdf_image_resources(
-    html: &str,
-    images: &LocalImages,
-) -> (String, BTreeMap<String, Base64OrRaw>) {
-    let mut replacements = BTreeMap::new();
-    let mut resources = BTreeMap::new();
-    for (index, (source, image)) in encoded_image_sources(images).into_iter().enumerate() {
-        let unique_key = format!("ruporaimage{index}");
-        replacements.insert(source, unique_key.clone());
-        resources.insert(unique_key, Base64OrRaw::Raw(image.bytes.clone()));
-    }
-    (rewrite_image_sources(html, &replacements), resources)
 }
 
 fn reject_pdf_errors(stage: &str, warnings: &[PdfWarnMsg]) -> Result<(), String> {
@@ -249,7 +250,14 @@ pub fn load_local_images(
                     MAX_LOCAL_IMAGE_TOTAL_PIXELS / 1_000_000
                 )
             })?;
-        images.insert(destination, LocalImage { bytes, mime });
+        images.insert(
+            destination,
+            LocalImage {
+                bytes,
+                mime,
+                dimensions: (width, height),
+            },
+        );
     }
     Ok(images)
 }
@@ -643,11 +651,51 @@ fn image_source_key(source: &str) -> String {
     source.replace("&#x27;", "'")
 }
 
+fn html_body_reader(html: &str) -> (usize, quick_xml::Reader<&[u8]>) {
+    let start = html.find("<body").unwrap_or_default();
+    let mut reader = quick_xml::Reader::from_str(&html[start..]);
+    // The sanitized HTML has void elements (img, br, hr) without end tags.
+    reader.config_mut().check_end_names = false;
+    reader.config_mut().allow_unmatched_ends = true;
+    (start, reader)
+}
+
+/// Only real image attributes may be replaced. A Markdown example can
+/// contain the exact same src="..." string in prose, code or another tag.
 fn image_source_ranges(html: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-    html.match_indices("src=\"").filter_map(|(start, _)| {
-        let start = start + "src=\"".len();
-        let end = start + html[start..].find('"')?;
-        Some(start..end)
+    use quick_xml::events::Event;
+    let (_, mut reader) = html_body_reader(html);
+    let has_images = html.contains("<img");
+    std::iter::from_fn(move || {
+        if !has_images {
+            return None;
+        }
+        loop {
+            let tag = match reader.read_event().ok()? {
+                Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == b"img" => tag,
+                Event::Eof => break,
+                _ => continue,
+            };
+            let Some(src) = tag
+                .html_attributes()
+                .flatten()
+                .find(|a| a.key.as_ref() == b"src")
+            else {
+                continue;
+            };
+            // Reader::from_str borrows the raw attribute from the original
+            // buffer. Keep the escaped spelling and the exact byte range.
+            let value = src.value.as_ref();
+            if value.is_empty() {
+                continue;
+            }
+            let start = value.as_ptr().addr().checked_sub(html.as_ptr().addr())?;
+            let end = start.checked_add(value.len())?;
+            if html.get(start..end)?.as_bytes() == value {
+                return Some(start..end);
+            }
+        }
+        None
     })
 }
 
@@ -927,6 +975,38 @@ mod tests {
         assert!(
             rendered.pixels().any(|pixel| pixel[3] > 0),
             "SVG text disappeared into a fully transparent image"
+        );
+    }
+
+    #[test]
+    fn embeds_only_image_sources_and_leaves_markdown_examples_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbaImage::from_pixel(12, 6, image::Rgba([5, 100, 210, 255]))
+            .save(dir.path().join("a.png"))
+            .unwrap();
+        let source = "![a](a.png)\n\n普通文字 src=\"a.png\"。\n\n~~~html\n<img src=\"a.png\" alt=\"demo\">\n~~~\n";
+        let images = load_local_images(source, Some(dir.path())).unwrap();
+        let html = markdown::render_html_document(source, "文本", false);
+        let embedded = embed_local_images(&html, &images).unwrap();
+        assert_eq!(
+            embedded.matches("data:image/png;base64,").count(),
+            1,
+            "{}",
+            embedded.split_once("<body>").unwrap().1
+        );
+        let pdf = pdf_images::PdfImages::prepare(&html, &images).unwrap();
+        assert_eq!(pdf.html.matches("ruporaimage0").count(), 1);
+        let after = html.split_once("</p>").unwrap().1;
+        assert!(embedded.ends_with(after) && pdf.html.ends_with(after));
+    }
+
+    #[test]
+    fn image_replacement_skips_comments_labels_and_other_attributes() {
+        let src = r#"<!-- <img src="a.png"> --><img alt=">" data-src="a.png" src="a.png"><p title='src="a.png"'>src="a.png"</p>"#;
+        let replacements = BTreeMap::from([("a.png".to_owned(), "x".to_owned())]);
+        assert_eq!(
+            rewrite_image_sources(src, &replacements),
+            src.replace(" src=\"a.png\"><p", " src=\"x\"><p")
         );
     }
 
@@ -1260,6 +1340,7 @@ mod tests {
             LocalImage {
                 bytes: vec![0; 1024 * 1024],
                 mime: "image/png",
+                dimensions: (32, 32),
             },
         );
         let html = r#"<img src="large.png">"#.repeat(96);
@@ -1364,6 +1445,7 @@ mod tests {
             LocalImage {
                 bytes: bytes.clone(),
                 mime: "image/png",
+                dimensions: (32, 32),
             },
         );
         images.insert(
@@ -1371,6 +1453,7 @@ mod tests {
             LocalImage {
                 bytes,
                 mime: "image/png",
+                dimensions: (32, 32),
             },
         );
 

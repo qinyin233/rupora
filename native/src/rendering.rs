@@ -80,6 +80,8 @@ struct BlockPreviewContext<'a> {
     palette: AppPalette,
     references: Arc<markdown::ReferenceDefinitions>,
     image: Option<&'a PreparedImage>,
+    image_width: Option<u16>,
+    pane: BlockPane,
     grid: Option<&'a grid::Table>,
 }
 
@@ -97,6 +99,14 @@ impl RenderCache {
         if state.block_heights.len() > MAX_BLOCK_HEIGHT_CACHE {
             state.block_heights.clear();
         }
+    }
+
+    pub(crate) fn request_image_check(&self, document: u64, block: BlockId) {
+        self.state
+            .borrow_mut()
+            .resources
+            .local_images
+            .request_check((document, block));
     }
 
     /// Discard layout measurements for a closed or reloaded document. Generated
@@ -309,6 +319,10 @@ impl TextProjectionPreview {
 pub(crate) enum NativePointerMapping {
     Text(TextProjectionPreview),
     Table(Rc<grid::TablePreview>),
+    Image {
+        source_range: std::ops::Range<usize>,
+        layout: ImageLayout,
+    },
     Atomic {
         source_range: std::ops::Range<usize>,
     },
@@ -324,7 +338,7 @@ impl NativePointerMapping {
         match self {
             Self::Text(preview) => preview.source_byte_at_position(source, position),
             Self::Table(preview) => preview.source_byte(position),
-            Self::Atomic { source_range } => {
+            Self::Atomic { source_range } | Self::Image { source_range, .. } => {
                 if position.y < rect.center().y
                     || (position.y == rect.center().y && position.x < rect.center().x)
                 {
@@ -335,6 +349,15 @@ impl NativePointerMapping {
             }
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct ImageLayout {
+    pub rect: egui::Rect,
+    pub max_width: f32,
+    pub toolbar: egui::Rect,
+    pub size: markdown::image_size::ImageSize,
+    pub revision: u64,
 }
 
 #[derive(Clone)]
@@ -687,11 +710,52 @@ fn show_native_block_preview(
             palette,
             references: Default::default(),
             image: None,
+            image_width: None,
+            pane: BlockPane::Preview,
             grid: grid.as_deref(),
         },
     );
     *svg_cache = resources.generated_svg;
     preview
+}
+
+// Keep controls in the caption row so no part of the picture is obscured.
+// The row precedes the picture, so repeated clicks stay under the pointer.
+fn image_header(ui: &mut Ui, label: &str, palette: AppPalette) -> egui::Rect {
+    let width = ui.available_width().max(0.0);
+    let buttons = if width >= 214.0 {
+        116.0
+    } else {
+        60.0_f32.min(width)
+    };
+    let stacked = width < 136.0;
+    let space = if stacked {
+        width
+    } else {
+        width - buttons - 10.0
+    };
+    let text = ui.painter().layout(
+        label.to_owned(),
+        FontId::proportional(12.0),
+        palette.secondary,
+        space,
+    );
+    let line = text.size().y.max(22.0);
+    let height = if stacked { line + 30.0 } else { line };
+    let (row, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    ui.painter().galley(
+        row.left_top() + egui::vec2(0.0, (line - text.size().y) * 0.5),
+        text,
+        palette.secondary,
+    );
+    ui.add_space(6.0);
+    egui::Rect::from_center_size(
+        egui::pos2(
+            row.right() - buttons * 0.5,
+            row.top() + if stacked { line + 15.0 } else { 11.0 },
+        ),
+        egui::vec2(buttons, 28.0),
+    )
 }
 
 fn show_native_block_preview_with_context(
@@ -707,6 +771,8 @@ fn show_native_block_preview_with_context(
         palette,
         references,
         image: prepared_image,
+        image_width,
+        pane,
         grid,
     } = context;
     if let Some(table) = grid {
@@ -771,6 +837,7 @@ fn show_native_block_preview_with_context(
             },
             |prepared| prepared.resource.clone(),
         );
+        let mut layout = None;
         let response = egui::Frame::new()
             .fill(palette.code_bg.gamma_multiply(0.35))
             .stroke(Stroke::new(1.0, palette.border))
@@ -779,18 +846,57 @@ fn show_native_block_preview_with_context(
             .show(ui, |ui| match resource.uri {
                 Ok(uri) => {
                     ui.vertical_centered(|ui| {
-                        ui.add(
-                            egui::Image::from_uri(uri)
-                                .alt_text(if image.alt.trim().is_empty() {
-                                    "文档图片"
+                        // Reuse the original texture for the whole gesture.
+                        // In particular a drag must not rasterize an SVG at
+                        // a different size for every single pointer position.
+                        let limit = ui.available_width();
+                        let max_height = 520.0;
+                        let original = egui::Image::from_uri(uri)
+                            .fit_to_original_size(1.0)
+                            .max_width(limit)
+                            .max_height(max_height);
+                        let alt = if image.alt.trim().is_empty() {
+                            "文档图片"
+                        } else {
+                            &image.alt
+                        };
+                        if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                            original.load_for_size(ui.ctx(), ui.available_size())
+                            && texture.size.x > 0.0
+                            && texture.size.y > 0.0
+                        {
+                            let toolbar = (pane == BlockPane::Writing).then(|| {
+                                let label = if image.alt.trim().is_empty() {
+                                    image.destination.rsplit(['/', '\\']).next().unwrap_or(alt)
                                 } else {
-                                    &image.alt
-                                })
-                                .fit_to_original_size(1.0)
-                                .max_width(ui.available_width())
-                                .max_height(520.0),
-                        );
-                        if !image.alt.trim().is_empty() {
+                                    alt
+                                };
+                                image_header(ui, label, palette)
+                            });
+                            let max_width = limit.min(max_height * texture.size.x / texture.size.y);
+                            let width = image_width
+                                .or(image.size.width)
+                                .map_or(texture.size.x, f32::from)
+                                .min(max_width);
+                            let size = texture.size * (width / texture.size.x);
+                            let rect = ui
+                                .add(
+                                    egui::Image::from_texture(texture)
+                                        .fit_to_exact_size(size)
+                                        .alt_text(alt),
+                                )
+                                .rect;
+                            layout = toolbar.map(|toolbar| ImageLayout {
+                                toolbar,
+                                rect,
+                                max_width,
+                                size: image.size.clone(),
+                                revision: resource.revision,
+                            });
+                        } else {
+                            ui.add(original.alt_text(alt));
+                        }
+                        if layout.is_none() && !image.alt.trim().is_empty() {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(&image.alt)
@@ -821,8 +927,17 @@ fn show_native_block_preview_with_context(
             .response;
         return NativeBlockPreview {
             rect: response.rect,
-            mapping: NativePointerMapping::Atomic {
-                source_range: image.range,
+            mapping: if let Some(layout) = layout
+                && !resource.initializing
+            {
+                NativePointerMapping::Image {
+                    source_range: image.range,
+                    layout,
+                }
+            } else {
+                NativePointerMapping::Atomic {
+                    source_range: image.range,
+                }
             },
             atomic: true,
         };

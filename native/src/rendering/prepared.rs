@@ -346,6 +346,17 @@ impl PreparedBlock<'_> {
     }
 
     pub(crate) fn show(&self, ui: &mut Ui) -> NativeBlockPreview {
+        self.show_at_width(ui, None)
+    }
+
+    pub(crate) fn show_at_width(
+        &self,
+        ui: &mut Ui,
+        preview: Option<(u64, u16)>,
+    ) -> NativeBlockPreview {
+        let image_width = preview.and_then(|(revision, width)| {
+            (self.image.as_ref()?.resource.revision == revision).then_some(width)
+        });
         show_native_block_preview_with_context(
             ui,
             self.preview_source(),
@@ -357,6 +368,8 @@ impl PreparedBlock<'_> {
                 palette: app_palette(self.dark),
                 references: self.references.clone(),
                 image: self.image.as_ref(),
+                image_width,
+                pane: self.key.page.pane,
                 grid: self.data.grid.as_deref(),
             },
         )

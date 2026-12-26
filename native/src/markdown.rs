@@ -1,3 +1,5 @@
+pub(crate) mod image_size;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
@@ -14,7 +16,7 @@ const MAX_GENERATED_SVG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GENERATED_SVG_EDGE: f32 = 8_192.0;
 const MAX_GENERATED_SVG_PIXELS: f64 = 16.0 * 1024.0 * 1024.0;
 const MAX_GENERATED_SVG_ASPECT_RATIO: f32 = 512.0;
-const MAX_GENERATED_BLOCKS: usize = 128;
+pub(crate) const MAX_GENERATED_BLOCKS: usize = 128;
 /// Combined budget for generated math/diagram fragments in one HTML document.
 pub const MAX_GENERATED_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOC_BYTES: usize = 1024 * 1024;
@@ -639,11 +641,23 @@ pub fn is_toc_marker(source: &str, range: Range<usize>) -> bool {
 }
 
 pub fn render_math_svg(source: &str, inline: bool) -> Result<String, String> {
+    themed_math_svg(source, inline, false)
+}
+
+pub(crate) fn themed_math_svg(source: &str, inline: bool, dark: bool) -> Result<String, String> {
     if source.len() > MAX_MATH_BYTES {
         return Err(format!("公式超过 {} KiB 渲染上限", MAX_MATH_BYTES / 1024));
     }
     let nodes = ratex_parser::parse(source).map_err(|error| error.to_string())?;
-    let layout = ratex_layout::layout(&nodes, &ratex_layout::LayoutOptions::default());
+    let mut options = ratex_layout::LayoutOptions::default();
+    if dark {
+        // Set the inherited foreground at layout time, so explicit TeX
+        // colors still work and HTML normalization cannot undo the theme.
+        options.color.r = 232.0 / 255.0;
+        options.color.g = 234.0 / 255.0;
+        options.color.b = 240.0 / 255.0;
+    }
+    let layout = ratex_layout::layout(&nodes, &options);
     let display_list = ratex_layout::to_display_list(&layout);
     let options = ratex_svg::SvgOptions {
         font_size: if inline { 24.0 } else { 34.0 },
@@ -1337,7 +1351,23 @@ fn render_html_with_generated(source: &str, dark: bool) -> (String, String, Vec<
     let mut events = Vec::<Event<'static>>::new();
     let mut parser = Parser::new_ext(&expanded, parser_options()).into_offset_iter();
 
-    while let Some((event, _)) = parser.next() {
+    let mut paragraph: Option<Range<usize>> = None;
+    while let Some((event, range)) = parser.next() {
+        // Only the first inline item of an otherwise empty paragraph can
+        // be a resizable image. Inline images retain their normal behavior.
+        if let Some(parent) = paragraph.take()
+            && let Event::Start(Tag::Image { link_type, .. }) = &event
+            && parent.start == range.start
+            && let Some(width) =
+                image_size::ImageSize::after(&expanded[..parent.end], range.end, *link_type)
+                    .and_then(|size| size.width)
+        {
+            events.push(image_size::sized_image(event, &mut parser, width));
+            continue;
+        }
+        if matches!(event, Event::Start(Tag::Paragraph)) {
+            paragraph = Some(range);
+        }
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
                 if info
@@ -1382,7 +1412,7 @@ fn render_html_with_generated(source: &str, dark: bool) -> (String, String, Vec<
                     events.push(Event::Html(CowStr::Borrowed(GENERATED_LIMIT_HTML)));
                     continue;
                 }
-                let rendered = render_math_svg(&math, true)
+                let rendered = themed_math_svg(&math, true, dark)
                     .and_then(|svg| static_svg_for_html(&svg))
                     .unwrap_or_else(|error| {
                         format!(
@@ -1407,7 +1437,7 @@ fn render_html_with_generated(source: &str, dark: bool) -> (String, String, Vec<
                     events.push(Event::Html(CowStr::Borrowed(GENERATED_LIMIT_HTML)));
                     continue;
                 }
-                let rendered = render_math_svg(&math, false)
+                let rendered = themed_math_svg(&math, false, dark)
                     .and_then(|svg| static_svg_for_html(&svg))
                     .unwrap_or_else(|error| {
                         format!(
@@ -1517,15 +1547,21 @@ fn restore_generated_html(body: &str, token_prefix: &str, generated: &[String]) 
 }
 
 fn bound_generated_svg(svg: String, kind: &str) -> Result<String, String> {
+    generated_svg_tree(&svg, kind)?;
+    Ok(svg)
+}
+
+pub(crate) fn generated_svg_tree(svg: &str, kind: &str) -> Result<usvg::Tree, String> {
     if svg.len() > MAX_GENERATED_SVG_BYTES {
         return Err(format!(
             "{kind} SVG 超过 {} MiB 输出上限",
             MAX_GENERATED_SVG_BYTES / 1024 / 1024
         ));
     }
-    let tree = parse_generated_svg(&svg)?;
+    let tree = usvg::Tree::from_str(svg, &generated_svg_options())
+        .map_err(|error| format!("无法安全解析生成的 SVG：{error}"))?;
     validate_generated_svg_size(&tree, kind)?;
-    Ok(svg)
+    Ok(tree)
 }
 
 fn generated_svg_options() -> usvg::Options<'static> {
@@ -1537,11 +1573,6 @@ fn generated_svg_options() -> usvg::Options<'static> {
         resolve_string: Box::new(|_, _| None),
     };
     options
-}
-
-fn parse_generated_svg(svg: &str) -> Result<usvg::Tree, String> {
-    usvg::Tree::from_str(svg, &generated_svg_options())
-        .map_err(|error| format!("无法安全解析生成的 SVG：{error}"))
 }
 
 fn validate_generated_svg_size(tree: &usvg::Tree, kind: &str) -> Result<(), String> {
@@ -1571,8 +1602,7 @@ fn validate_generated_svg_size(tree: &usvg::Tree, kind: &str) -> Result<(), Stri
 }
 
 fn static_svg_for_html(svg: &str) -> Result<String, String> {
-    let tree = parse_generated_svg(svg)?;
-    validate_generated_svg_size(&tree, "静态")?;
+    let tree = generated_svg_tree(svg, "静态")?;
     let static_svg = tree.to_string(&usvg::WriteOptions::default());
     bound_generated_svg(static_svg, "静态")
 }
@@ -1863,6 +1893,24 @@ mod tests {
         assert!(preview.contains("文档元数据"));
         assert!(preview.contains("title"));
         assert!(!preview.contains("---"));
+    }
+
+    #[test]
+    fn dark_math_has_a_legible_foreground_after_static_svg_conversion() {
+        let source = "Consider $x$.\n\n$$\n\\frac{1}{2}\n$$";
+        let light = render_html_document(source, "Math", false);
+        let dark = render_html_document(source, "Math", true);
+        for (html, color) in [(&light, "#000000"), (&dark, "#e8eaf0")] {
+            assert_eq!(html.matches("<svg ").count(), 2);
+            for svg in html.split("<svg ").skip(1) {
+                let first = svg.split_once("</svg>").unwrap().0;
+                assert!(
+                    first.contains(&format!("fill=\"{color}\"")),
+                    "{}",
+                    first.chars().take(220).collect::<String>()
+                );
+            }
+        }
     }
 
     #[test]

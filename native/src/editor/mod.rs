@@ -19,6 +19,7 @@ use eframe::egui::{
 };
 use std::{collections::HashMap, path::Path, sync::Arc};
 mod hybrid;
+mod image_resize;
 mod input;
 mod preview;
 mod source;
@@ -194,6 +195,7 @@ pub(crate) struct EditorSurface {
     preview_jump: Option<BlockId>,
     ime_interrupted_frame: Option<u64>,
     hybrid_pointer_anchor: Option<HybridPointerAnchor>,
+    image_drag: Option<image_resize::Drag>,
     hybrid_cross_selection: Option<HybridCrossSelection>,
     split_scroll_ratio: f32,
     split_scroll_driver: SplitScrollDriver,
@@ -279,6 +281,7 @@ impl EditorSurface {
         )
     }
     pub(crate) fn change_mode(&mut self, mode: ViewMode) {
+        self.image_drag = None;
         self.omitted_cell = None;
         self.inline_cell_id = None;
         self.visible_line = None;
@@ -293,6 +296,7 @@ impl EditorSurface {
         }
     }
     pub(crate) fn invalidate_content(&mut self) {
+        self.image_drag = None;
         self.omitted_cell = None;
         self.inline_cell_id = None;
         self.visible_line = None;

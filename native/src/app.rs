@@ -691,8 +691,8 @@ impl RuporaApp {
             return;
         };
         let document = &self.session[index];
-        let html =
-            markdown::render_html_document(&document.content, &document.title(), self.state.dark);
+        // A dark editing theme should not fill the paper with ink.
+        let html = markdown::render_html_document(&document.content, &document.title(), false);
         let resource_base = self.preview_base_path(index);
         let images = match export::load_local_images(&document.content, Some(&resource_base)) {
             Ok(images) => images,

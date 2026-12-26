@@ -3971,6 +3971,7 @@ dependencies = [
  "printpdf",
  "pulldown-cmark",
  "pulldown-cmark-escape",
+ "quick-xml",
  "ratex-layout",
  "ratex-parser",
  "ratex-svg",
