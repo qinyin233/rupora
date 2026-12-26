@@ -6,15 +6,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::session::DocumentSession;
+use crate::{
+    document::watch::{Change, FileCheck, Observed, Review},
+    session::DocumentSession,
+};
+
+mod reader;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_RESULTS_PER_FRAME: usize = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ExternalEvent {
     Reloaded { document_id: u64, path: PathBuf },
     Conflict { document_id: u64, path: PathBuf },
     Error { document_id: u64, error: String },
+    Unavailable(String),
 }
 
 pub(crate) enum ExternalResolution {
@@ -32,26 +39,45 @@ pub(crate) struct ExternalResolutionResult {
 }
 
 pub(crate) struct ExternalChanges {
-    conflicts: HashSet<u64>,
+    conflicts: HashMap<u64, Change>,
     reported_errors: HashMap<u64, String>,
     last_scan: Instant,
+    reader: Option<reader::Reader>,
 }
 
 impl ExternalChanges {
     pub fn new(now: Instant) -> Self {
         Self {
-            conflicts: HashSet::new(),
+            conflicts: HashMap::new(),
             reported_errors: HashMap::new(),
             last_scan: now,
+            reader: None,
         }
     }
 
     pub fn has_conflict(&self, document_id: u64) -> bool {
-        self.conflicts.contains(&document_id)
+        self.conflicts.contains_key(&document_id)
     }
 
     pub fn mark_conflict(&mut self, document_id: u64) {
-        self.conflicts.insert(document_id);
+        self.conflicts
+            .entry(document_id)
+            .or_insert(Change::Modified);
+    }
+
+    pub fn missing(&self, document_id: u64) -> bool {
+        self.conflicts.get(&document_id) == Some(&Change::Missing)
+    }
+
+    pub fn mark_save_conflict(&mut self, document_id: u64, exists: bool) {
+        self.conflicts.insert(
+            document_id,
+            if exists {
+                Change::Modified
+            } else {
+                Change::Missing
+            },
+        );
     }
 
     /// Call after a document is closed or saved, including a successful Save As.
@@ -60,49 +86,132 @@ impl ExternalChanges {
         self.reported_errors.remove(&document_id);
     }
 
-    /// Clean documents reload automatically; dirty documents retain their local content.
-    ///
-    /// Each unchanged failure is reported once for its own document. Recovery clears that
-    /// document's error so a subsequent failure can be reported again. Closed or untitled
-    /// documents lose tracked state even when the disk scan is not due yet.
-    pub fn scan(&mut self, session: &mut DocumentSession, now: Instant) -> Vec<ExternalEvent> {
-        let tracked = session
+    pub fn pending(&self) -> bool {
+        self.reader.as_ref().is_some_and(|reader| reader.busy)
+    }
+
+    /// Read only on the worker. Recheck each result against the live tab before
+    /// committing it. Bound work per frame even if many tabs changed at once.
+    pub fn poll(
+        &mut self,
+        session: &mut DocumentSession,
+        now: Instant,
+        wake: impl Fn() + Send + 'static,
+    ) -> Vec<ExternalEvent> {
+        if !self.conflicts.is_empty() || !self.reported_errors.is_empty() {
+            let tracked = session
+                .documents()
+                .iter()
+                .filter(|document| document.path.is_some())
+                .map(|document| document.id())
+                .collect::<HashSet<_>>();
+            self.conflicts.retain(|id, _| tracked.contains(id));
+            self.reported_errors.retain(|id, _| tracked.contains(id));
+        }
+        let mut events = Vec::new();
+        if let Some(mut reader) = self.reader.take_if(|reader| reader.busy) {
+            for _ in 0..MAX_RESULTS_PER_FRAME {
+                match reader.poll() {
+                    Ok(Some(review)) => self.apply(session, review, &mut events),
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.last_scan = now;
+                        events.push(ExternalEvent::Unavailable(error));
+                        return events;
+                    }
+                }
+            }
+            self.reader = Some(reader);
+        } else if now.saturating_duration_since(self.last_scan) >= SCAN_INTERVAL {
+            self.last_scan = now;
+            if let Err(error) = self.submit(session, wake) {
+                events.push(ExternalEvent::Unavailable(error));
+            }
+        }
+        events
+    }
+
+    fn submit(
+        &mut self,
+        session: &DocumentSession,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<(), String> {
+        let batch: Vec<_> = session
             .documents()
             .iter()
-            .filter(|document| document.path.is_some())
-            .map(|document| document.id())
-            .collect::<HashSet<_>>();
-        self.conflicts.retain(|id| tracked.contains(id));
-        self.reported_errors.retain(|id, _| tracked.contains(id));
-        if now.saturating_duration_since(self.last_scan) < SCAN_INTERVAL {
-            return Vec::new();
+            .filter_map(FileCheck::capture)
+            .map(|check| {
+                let id = check.id();
+                // Previously reported errors and conflicts also need a
+                // notification when the file returns to its saved state.
+                let tracked = self.has_conflict(id) || self.reported_errors.contains_key(&id);
+                (check, tracked)
+            })
+            .collect();
+        if batch.is_empty() {
+            return Ok(());
         }
-        self.last_scan = now;
+        let mut reader = match self.reader.take() {
+            Some(reader) => reader,
+            None => reader::Reader::start(wake)?,
+        };
+        reader.submit(batch)?;
+        self.reader = Some(reader);
+        Ok(())
+    }
 
-        let mut events = Vec::new();
-        for document in session.documents_mut() {
-            let Some(path) = document.path.clone() else {
-                continue;
-            };
-            let document_id = document.id();
-            match document.external_change_hint() {
-                Ok(false) => self.forget(document_id),
-                Ok(true) if document.dirty => {
+    fn apply(
+        &mut self,
+        session: &mut DocumentSession,
+        review: Review,
+        events: &mut Vec<ExternalEvent>,
+    ) {
+        let document_id = review.check.id();
+        let Some(document) = session.get_mut(document_id) else {
+            self.forget(document_id);
+            return;
+        };
+        let Some(observed) = review.reconcile(document) else {
+            return;
+        };
+        let Some(path) = document.path.clone() else {
+            return;
+        };
+        match observed {
+            Observed::Unchanged => self.forget(document_id),
+            Observed::Conflict(change) => {
+                if change == Change::Missing && !document.dirty {
+                    self.record_error(
+                        document_id,
+                        format!("磁盘文件已被移动或删除：{}", path.display()),
+                        events,
+                    );
+                } else {
                     self.reported_errors.remove(&document_id);
-                    self.record_conflict(document_id, path, &mut events);
                 }
-                Ok(true) => match document.reload() {
-                    Ok(()) => {
-                        self.forget(document_id);
-                        events.push(ExternalEvent::Reloaded { document_id, path });
-                    }
-                    Err(error) => {
-                        self.record_conflict(document_id, path, &mut events);
-                        self.record_error(document_id, error, &mut events);
-                    }
-                },
-                Err(error) => self.record_error(document_id, error, &mut events),
+                self.record_conflict(document_id, path, change, events);
             }
+            Observed::Reload(Ok(replacement)) => {
+                document.install_reload(*replacement);
+                self.forget(document_id);
+                events.push(ExternalEvent::Reloaded { document_id, path });
+            }
+            Observed::Reload(Err(error)) => {
+                self.record_conflict(document_id, path, Change::Modified, events);
+                self.record_error(document_id, error, events);
+            }
+            Observed::Error(error) => self.record_error(document_id, error, events),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn scan(&mut self, session: &mut DocumentSession, now: Instant) -> Vec<ExternalEvent> {
+        let mut events = self.poll(session, now, || {});
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.pending() {
+            assert!(Instant::now() < deadline, "file scan timed out");
+            std::thread::sleep(Duration::from_millis(1));
+            events.extend(self.poll(session, now, || {}));
         }
         events
     }
@@ -152,9 +261,10 @@ impl ExternalChanges {
         &mut self,
         document_id: u64,
         path: PathBuf,
+        change: Change,
         events: &mut Vec<ExternalEvent>,
     ) {
-        if self.conflicts.insert(document_id) {
+        if self.conflicts.insert(document_id, change).is_none() {
             events.push(ExternalEvent::Conflict { document_id, path });
         }
     }
@@ -196,6 +306,200 @@ mod tests {
             .collect::<Vec<_>>();
         ids.sort_unstable();
         ids
+    }
+
+    fn inspect(session: &DocumentSession, id: u64) -> Review {
+        FileCheck::capture(session.get(id).unwrap())
+            .unwrap()
+            .inspect()
+    }
+
+    #[test]
+    fn in_flight_reload_becomes_a_conflict_if_the_user_edited_the_tab() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("race.md");
+        let mut session = DocumentSession::default();
+        let id = open(&mut session, &path, "saved");
+        fs::write(&path, "external update").unwrap();
+        let pending = inspect(&session, id);
+        edit(&mut session, id, "new local draft");
+        let mut changes = ExternalChanges::new(Instant::now());
+        let mut events = Vec::new();
+        changes.apply(&mut session, pending, &mut events);
+        assert!(
+            matches!(events.as_slice(), [ExternalEvent::Conflict { document_id, .. }] if *document_id == id)
+        );
+        assert!(changes.has_conflict(id));
+        let document = session.get_mut(id).unwrap();
+        assert_eq!(document.content, "new local draft");
+        assert!(document.dirty);
+        assert!(document.save(false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external update");
+        document.undo().unwrap();
+        assert_eq!(document.content, "saved");
+    }
+
+    #[test]
+    fn a_completed_save_invalidates_an_older_read_even_without_a_text_revision_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = DocumentSession::default();
+        let path = directory.path().join("saved.md");
+        let id = open(&mut session, &path, "preserve");
+        let token = session.get(id).unwrap().snapshot_token();
+        fs::write(&path, "external text").unwrap();
+        let stale = inspect(&session, id);
+        session.get_mut(id).unwrap().save(true).unwrap();
+        assert_eq!(session.get(id).unwrap().snapshot_token(), token);
+        let mut changes = ExternalChanges::new(Instant::now());
+        let mut events = Vec::new();
+        changes.apply(&mut session, stale, &mut events);
+        assert!(events.is_empty());
+        assert!(!changes.has_conflict(id));
+        assert_eq!(session.get(id).unwrap().content, "preserve");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "preserve");
+    }
+
+    #[test]
+    fn old_paths_cannot_target_a_saved_as_or_reopened_document() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("original.md");
+        let target = directory.path().join("new.md");
+        let mut session = DocumentSession::default();
+        let id = open(&mut session, &path, "original");
+        fs::write(&path, "old external update").unwrap();
+        let stale = inspect(&session, id);
+        session
+            .get_mut(id)
+            .unwrap()
+            .save_as(target.clone(), false)
+            .unwrap();
+        let mut changes = ExternalChanges::new(Instant::now());
+        let mut events = Vec::new();
+        changes.apply(&mut session, stale, &mut events);
+        assert!(events.is_empty());
+        assert_eq!(session.get(id).unwrap().content, "original");
+        assert!(Document::open(&target).is_err());
+        fs::remove_file(&target).unwrap();
+        let stale = inspect(&session, id);
+        drop(session.remove(id).unwrap());
+        let fresh = open(&mut session, &target, "新稿");
+        changes.apply(&mut session, stale, &mut events);
+        assert!(events.is_empty());
+        assert_ne!(fresh, id);
+        assert!(!changes.has_conflict(id));
+        assert!(!changes.has_conflict(fresh));
+        assert_eq!(session.get(fresh).unwrap().content, "新稿");
+    }
+
+    #[test]
+    fn an_old_failure_cannot_revive_a_resolved_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("original.md");
+        let mut session = DocumentSession::default();
+        let id = open(&mut session, &path, "before");
+        fs::remove_file(&path).unwrap();
+        let stale = inspect(&session, id);
+        let mut changes = ExternalChanges::new(Instant::now());
+        let mut events = Vec::new();
+        let missing = inspect(&session, id);
+        changes.apply(&mut session, missing, &mut events);
+        assert!(changes.missing(id));
+        fs::write(&path, "restored").unwrap();
+        changes
+            .resolve(&mut session, id, ExternalResolution::Reload)
+            .unwrap();
+        events.clear();
+        changes.apply(&mut session, stale, &mut events);
+        assert!(events.is_empty());
+        assert!(!changes.has_conflict(id));
+        assert_eq!(session.get(id).unwrap().content, "restored");
+        assert!(Document::open(&path).is_err());
+    }
+
+    #[test]
+    fn missing_dirty_file_can_reappear_without_a_second_conflict_or_polling_from_the_banner() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("removed.md");
+        let mut session = DocumentSession::default();
+        let id = open(&mut session, &path, "before");
+        edit(&mut session, id, "local");
+        let now = Instant::now();
+        let mut changes = ExternalChanges::new(now);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(changes.scan(&mut session, now + SCAN_INTERVAL).len(), 1);
+        assert!(changes.missing(id));
+        fs::write(&path, "different disk text").unwrap();
+        assert!(
+            changes
+                .scan(&mut session, now + SCAN_INTERVAL * 2)
+                .is_empty()
+        );
+        assert!(changes.has_conflict(id));
+        assert!(!changes.missing(id));
+        assert_eq!(session.get(id).unwrap().content, "local");
+    }
+
+    #[test]
+    fn a_batch_returns_before_applying_results_and_keeps_identity_and_locks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = DocumentSession::default();
+        let now = Instant::now();
+        let mut changes = ExternalChanges::new(now);
+        let files = (0..10)
+            .map(|n| {
+                let path = directory.path().join(format!("doc-{n}.md"));
+                let id = open(&mut session, &path, "old");
+                let token = session.get(id).unwrap().snapshot_token();
+                fs::write(&path, format!("revised {n}")).unwrap();
+                (id, token, path)
+            })
+            .collect::<Vec<_>>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let due = now + SCAN_INTERVAL;
+        assert!(
+            changes
+                .poll(&mut session, due, move || {
+                    let _ = tx.send(());
+                })
+                .is_empty()
+        );
+        assert!(changes.pending());
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(session.documents().iter().all(|d| d.content == "old"));
+        let first = changes.poll(&mut session, due, || {});
+        assert!(!first.is_empty() && first.len() <= MAX_RESULTS_PER_FRAME);
+        let tail = changes.scan(&mut session, due);
+        assert_eq!(first.len() + tail.len(), files.len());
+        assert!(!changes.pending());
+        for (n, (id, token, path)) in files.into_iter().enumerate() {
+            let doc = session.get(id).unwrap();
+            assert_ne!(doc.snapshot_token(), token);
+            assert_eq!(doc.content, format!("revised {n}"));
+            assert!(!doc.dirty);
+            assert!(Document::open(&path).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_redirected_path_cannot_silently_transfer_its_document_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("original.md");
+        let other = directory.path().join("other.md");
+        let mut session = DocumentSession::default();
+        let id = open(&mut session, &path, "original");
+        fs::write(&other, "different file").unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let now = Instant::now();
+        let mut changes = ExternalChanges::new(now);
+        assert_eq!(
+            error_ids(&changes.scan(&mut session, now + SCAN_INTERVAL)),
+            vec![id]
+        );
+        assert!(changes.has_conflict(id));
+        assert_eq!(session.get(id).unwrap().content, "original");
+        assert!(Document::open(&other).is_ok());
     }
 
     #[test]

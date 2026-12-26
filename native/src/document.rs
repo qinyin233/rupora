@@ -6,7 +6,10 @@ use std::{
     io::{Read, Write},
     ops::Range,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -20,6 +23,7 @@ use crate::{
 };
 
 pub(crate) mod loader;
+pub(crate) mod watch;
 
 const MAX_HISTORY_ENTRIES: usize = 256;
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
@@ -165,7 +169,9 @@ pub struct Document {
     pub analysis: MarkdownAnalysis,
     untitled_id: usize,
     saved_content: String,
-    file_fingerprint: Option<FileFingerprint>,
+    // A fresh allocation identifies each saved baseline even if a filesystem
+    // with coarse timestamps reports identical metadata and content.
+    file_fingerprint: Option<Arc<FileFingerprint>>,
     undo_history: Vec<EditTransaction>,
     redo_history: Vec<EditTransaction>,
     typing_group_open: bool,
@@ -236,7 +242,7 @@ impl Document {
             line_ending,
             dirty: false,
             untitled_id: 0,
-            file_fingerprint: Some(file_fingerprint),
+            file_fingerprint: Some(Arc::new(file_fingerprint)),
             undo_history: Vec::new(),
             redo_history: Vec::new(),
             typing_group_open: false,
@@ -517,7 +523,7 @@ impl Document {
         let Some(path) = self.path.as_deref() else {
             return Ok(false);
         };
-        let Some(expected) = self.file_fingerprint.as_ref() else {
+        let Some(expected) = self.file_fingerprint.as_deref() else {
             return Ok(path.exists());
         };
         let current = fingerprint(path)?;
@@ -525,20 +531,10 @@ impl Document {
     }
 
     pub fn external_change_hint(&self) -> Result<bool, String> {
-        let Some(path) = self.path.as_deref() else {
-            return Ok(false);
-        };
-        let Some(expected) = self.file_fingerprint.as_ref() else {
-            return Ok(path.exists());
-        };
-        let metadata = match fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => {
-                return Err(format!("无法检查 {}：{error}", path.display()));
-            }
-        };
-        Ok(metadata.len() != expected.length || metadata.modified().ok() != expected.modified)
+        self.path.as_deref().map_or(Ok(false), |path| {
+            watch::change_hint(path, self.file_fingerprint.as_deref())
+                .map(|change| change.is_some())
+        })
     }
 
     pub fn external_diff(&self) -> Result<String, String> {
@@ -616,7 +612,7 @@ impl Document {
             .as_ref()
             .ok_or_else(|| "文档尚未选择保存路径".to_owned())?;
         let target_fingerprint = fingerprint(path)?;
-        if target_fingerprint != self.file_fingerprint
+        if target_fingerprint.as_ref() != self.file_fingerprint.as_deref()
             && !confirm(path, target_fingerprint.is_some())?
         {
             return Ok(false);
@@ -625,7 +621,7 @@ impl Document {
         let bytes = encode_text(&content, &encoding)?;
         ensure_document_size(bytes.len())?;
         write_atomically(path, &bytes, &target_fingerprint)?;
-        self.file_fingerprint = Some(fingerprint_from_bytes(path, &bytes));
+        self.file_fingerprint = Some(Arc::new(fingerprint_from_bytes(path, &bytes)));
         self.saved_content.clone_from(&self.content);
         self.dirty = false;
         self.typing_group_open = false;
@@ -673,7 +669,7 @@ impl Document {
         self.path = Some(path.clone());
         self.lock = Some(new_lock);
         self.encoding = encoding;
-        self.file_fingerprint = Some(fingerprint_from_bytes(&path, &bytes));
+        self.file_fingerprint = Some(Arc::new(fingerprint_from_bytes(&path, &bytes)));
         self.saved_content.clone_from(&self.content);
         self.dirty = false;
         self.typing_group_open = false;
@@ -686,14 +682,31 @@ impl Document {
             .path
             .clone()
             .ok_or_else(|| "未命名文档无法从磁盘重新加载".to_owned())?;
-        let mut reloaded = Self::open_unlocked(path)?;
-        // Reload replaces content, not the identity used by tabs and pending jobs.
+        let reloaded = Self::read_replacement(&path)?;
+        self.install_reload(reloaded);
+        Ok(())
+    }
+
+    fn read_replacement(path: &Path) -> Result<Self, String> {
+        let canonical = canonical_document_path(path)?;
+        // The existing lock belongs to this path. If a directory or leaf
+        // was redirected, it does not authorize editing the new target.
+        if canonical != path {
+            return Err(format!(
+                "文档路径已指向其他文件，请重新关联：{}",
+                path.display()
+            ));
+        }
+        Self::open_with_lock(&canonical, None)
+    }
+
+    pub(crate) fn install_reload(&mut self, mut reloaded: Self) {
+        // A reload preserves the tab identity and advances its revision.
         reloaded.id = self.id;
         reloaded.revision = self.revision;
         reloaded.advance_revision();
         reloaded.lock = self.lock.take();
         *self = reloaded;
-        Ok(())
     }
 
     pub fn recover(

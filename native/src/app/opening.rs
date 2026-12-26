@@ -337,23 +337,7 @@ impl RuporaApp {
         if !self.opening.loader.pending() {
             return;
         }
-        let interacting = ctx.input(|input| {
-            input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key { pressed: true, .. }
-                        | egui::Event::Text(_)
-                        | egui::Event::Cut
-                        | egui::Event::Paste(_)
-                        | egui::Event::Ime(
-                            egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_)
-                        )
-                        | egui::Event::PointerButton { pressed: true, .. }
-                        | egui::Event::MouseWheel { .. }
-                        | egui::Event::AccessKitActionRequest(_)
-                )
-            })
-        });
+        let interacting = Self::interacting(ctx);
         if self.dialog_open()
             || self.editor_surface.composing()
             || interacting

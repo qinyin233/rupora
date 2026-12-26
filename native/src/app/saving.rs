@@ -96,7 +96,7 @@ impl RuporaApp {
         let document = &mut self.session[index];
         let id = document.id();
         document.save_with_conflict_check(document.encoding.clone(), |path, exists| {
-            self.external_changes.mark_conflict(id);
+            self.external_changes.mark_save_conflict(id, exists);
             Ok(confirm(path, exists))
         })
     }

@@ -1643,6 +1643,47 @@ impl RuporaApp {
         }
     }
 
+    fn interacting(ctx: &Context) -> bool {
+        ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                        | egui::Event::Ime(
+                            egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_)
+                        )
+                        | egui::Event::PointerButton { pressed: true, .. }
+                        | egui::Event::MouseWheel { .. }
+                        | egui::Event::AccessKitActionRequest(_)
+                )
+            })
+        })
+    }
+
+    fn poll_external_changes(&mut self, ctx: &Context) {
+        // The editor consumes text and IME events later in this same frame.
+        // Do not rebind it underneath a pending edit or composition. A table
+        // dialog also has an unapplied draft outside the document buffer.
+        if self.table_editor.is_some() || self.editor_surface.composing() || Self::interacting(ctx)
+        {
+            return;
+        }
+        let repaint = ctx.clone();
+        let events = self
+            .external_changes
+            .poll(&mut self.session, Instant::now(), move || {
+                repaint.request_repaint()
+            });
+        self.apply_external_events(events);
+        if self.external_changes.pending() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(test)]
     fn check_external_changes_if_due(&mut self) {
         let events = self
             .external_changes
@@ -1659,14 +1700,23 @@ impl RuporaApp {
                     self.reconcile_reloaded_document(document_id);
                     last_reloaded = Some(path);
                 }
-                ExternalEvent::Error { error, .. } => errors.push(error),
+                ExternalEvent::Error { error, .. } | ExternalEvent::Unavailable(error) => {
+                    errors.push(error)
+                }
                 ExternalEvent::Conflict { .. } => {}
             }
         }
         if !errors.is_empty() {
             self.status = errors.join("；");
         } else if let Some(path) = last_reloaded {
-            self.status = format!("已自动重新加载外部修改：{}", path.display());
+            // A narrow status bar truncates the right edge. Lead with the
+            // filename and keep its directory available in the full tooltip.
+            self.status = match (path.file_name(), path.parent()) {
+                (Some(name), Some(parent)) => {
+                    format!("已重载 {} · {}", name.to_string_lossy(), parent.display())
+                }
+                _ => format!("已重载 {}", path.display()),
+            };
         }
     }
 
@@ -1695,7 +1745,7 @@ impl RuporaApp {
         let mut compare = false;
         let mut merge = false;
         let mut relink = false;
-        let missing = !path.exists();
+        let missing = self.external_changes.missing(document_id);
         let palette = app_palette(self.state.dark);
         Panel::top(egui::Id::new(("external-change", document_id)))
             .frame(
@@ -1707,7 +1757,7 @@ impl RuporaApp {
                 ui.colored_label(
                     palette.accent,
                     if missing {
-                        "磁盘文件已被移动或删除。"
+                        "磁盘文件已移动或删除。可重新定位，或将当前内容另存为新文件。"
                     } else {
                         "磁盘文件已发生变化，当前编辑内容尚未覆盖。"
                     },
@@ -1716,13 +1766,22 @@ impl RuporaApp {
                     if missing && ui.button("重新定位…").command_clicked() {
                         relink = true;
                     }
-                    if ui.button("从磁盘重新加载").command_clicked() {
+                    if ui
+                        .add_enabled(!missing, Button::new("从磁盘重新加载"))
+                        .command_clicked()
+                    {
                         reload = true;
                     }
-                    if ui.button("比较").command_clicked() {
+                    if ui
+                        .add_enabled(!missing, Button::new("比较"))
+                        .command_clicked()
+                    {
                         compare = true;
                     }
-                    if ui.button("三方合并").command_clicked() {
+                    if ui
+                        .add_enabled(!missing, Button::new("三方合并"))
+                        .command_clicked()
+                    {
                         merge = true;
                     }
                     if ui.button("另存为…").command_clicked() {
@@ -2308,7 +2367,7 @@ impl eframe::App for RuporaApp {
         self.handle_dropped_files(ctx);
         self.save_recovery_snapshot_if_due();
         if !self.replaying_input && self.ordered_raw_input.is_empty() {
-            self.check_external_changes_if_due();
+            self.poll_external_changes(ctx);
         }
         let close_sent = self.confirm_application_close(ctx);
         // One native close request may span several egui passes, but should

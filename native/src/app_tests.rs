@@ -3051,7 +3051,6 @@ fn conflict_actions_fit_beside_the_widest_library() {
     app.open_paths([path.clone()]);
     let id = app.session.active_id().unwrap();
     app.session[0].dirty = true;
-    app.external_changes.mark_conflict(id);
     let ctx = Context::default();
     ctx.enable_accesskit();
     install_fonts(&ctx);
@@ -3062,6 +3061,10 @@ fn conflict_actions_fit_beside_the_widest_library() {
         } else {
             fs::write(&path, "external change").unwrap();
         }
+        app.external_changes = ExternalChanges::new(Instant::now() - Duration::from_secs(3));
+        app.check_external_changes_if_due();
+        assert!(app.external_changes.has_conflict(id));
+        assert_eq!(app.external_changes.missing(id), missing);
         let mut remaining = egui::Rect::NOTHING;
         let output = ctx.run_ui(
             egui::RawInput {
@@ -3090,11 +3093,10 @@ fn conflict_actions_fit_beside_the_widest_library() {
                 assert!(button.is_none());
                 continue;
             }
-            let rect = button
-                .unwrap_or_else(|| panic!("missing {name}"))
-                .1
-                .bounds()
-                .unwrap();
+            let node = &button.unwrap_or_else(|| panic!("missing {name}")).1;
+            let needs_original = matches!(name, "从磁盘重新加载" | "比较" | "三方合并");
+            assert_eq!(node.is_disabled(), missing && needs_original, "{name}");
+            let rect = node.bounds().unwrap();
             assert!(
                 rect.x0 >= 320.0 && rect.x1 <= 820.0 && rect.y1 <= f64::from(remaining.top()),
                 "{name} {rect:?}"
@@ -5367,6 +5369,110 @@ fn audit_closing_an_inactive_tab_preserves_the_active_selection() {
     app.close_document(0);
     assert_eq!(app.session.active_index(), Some(0));
     assert_eq!(app.active_selection(0), 0..2);
+}
+
+fn queue_disk_reload(app: &mut RuporaApp, path: &Path) {
+    fs::write(path, "external text arrived").unwrap();
+    let now = Instant::now();
+    app.external_changes = ExternalChanges::new(now - Duration::from_secs(3));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let result = app.external_changes.poll(&mut app.session, now, move || {
+        let _ = tx.send(());
+    });
+    assert!(result.is_empty());
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+#[test]
+fn disk_reload_never_invalidates_an_open_table_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("table.md");
+    let saved = "| Old |\n| --- |\n| Row |\n";
+    fs::write(&path, saved).unwrap();
+    let mut app = isolated_app(dir.path());
+    app.open_paths([path.clone()]);
+    let id = app.session[0].id();
+    app.queue_editor_selection(2..2);
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    app.open_table_editor();
+    app.table_editor.as_mut().unwrap().table.headers[0] = "本地表头".into();
+    queue_disk_reload(&mut app, &path);
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session[0].content, saved);
+    app.apply_table_editor();
+    assert!(app.table_editor.is_none());
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    assert!(app.session[0].content.contains("本地表头"));
+    assert!(app.session[0].dirty);
+    assert!(app.external_changes.has_conflict(id));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external text arrived");
+}
+
+#[test]
+fn disk_reload_waits_for_the_same_input_frame_and_for_ime_commit() {
+    for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
+        for ime in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("external.md");
+            fs::write(&path, "AB").unwrap();
+            let mut app = isolated_app(dir.path());
+            app.state.view_mode = mode;
+            app.open_paths(vec![path.clone()]);
+            let id = app.session[0].id();
+            app.queue_editor_selection(1..1);
+            let ctx = Context::default();
+            install_fonts(&ctx);
+            shortcut_editor_frame(&mut app, &ctx, vec![]);
+            queue_disk_reload(&mut app, &path);
+            let input = if ime {
+                shortcut_editor_frame(
+                    &mut app,
+                    &ctx,
+                    vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                        text: "hao".into(),
+                        active_range_chars: Some(0..3),
+                    })],
+                );
+                shortcut_editor_frame(&mut app, &ctx, vec![]);
+                assert!(app.editor_surface.composing(), "{mode:?}");
+                assert_eq!(app.session[0].content, "AB");
+                egui::Event::Ime(egui::ImeEvent::Commit("好".into()))
+            } else {
+                egui::Event::Text("好".into())
+            };
+            shortcut_editor_frame(&mut app, &ctx, vec![input]);
+            shortcut_editor_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.session[0].content, "A好B", "mode={mode:?} ime={ime}");
+            assert!(app.session[0].dirty);
+            assert!(app.external_changes.has_conflict(id));
+            app.undo_active();
+            assert_eq!(app.session[0].content, "AB");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "external text arrived");
+        }
+    }
+}
+
+#[test]
+fn disk_reload_applies_to_an_idle_occluded_window_without_changing_tab_or_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("idle.md");
+    fs::write(&path, "AB").unwrap();
+    let mut app = isolated_app(dir.path());
+    app.open_paths(vec![path.clone()]);
+    let id = app.session[0].id();
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    queue_disk_reload(&mut app, &path);
+    shortcut_raw_frame(&mut app, &ctx, egui::RawInput::default(), false);
+    assert_eq!(app.session[0].content, "external text arrived");
+    assert!(app.status.starts_with("已重载 idle.md · "));
+    assert_eq!(app.session.active_id(), Some(id));
+    assert!(!app.session[0].dirty);
+    assert!(!app.external_changes.has_conflict(id));
+    assert!(Document::open(&path).is_err());
 }
 
 #[test]
