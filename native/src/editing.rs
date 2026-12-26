@@ -440,6 +440,8 @@ struct FoldedSearch {
 }
 
 impl FoldedSearch {
+    // Keep the window machinery out of the hot path for short terms.
+    #[inline(never)]
     fn next(&mut self, text: &str) -> Option<Range<usize>> {
         let width = self.needle.len();
         while text.len() - self.cursor >= width {
@@ -451,7 +453,14 @@ impl FoldedSearch {
                 self.window.push_str(&text[self.base..end]);
                 self.window.make_ascii_lowercase();
             }
-            if let Some(offset) = self.window[self.cursor - self.base..].find(&self.needle) {
+            // Avoid rebuilding the substring searcher for adjacent hits.
+            let rest = &self.window[self.cursor - self.base..];
+            let offset = if rest.starts_with(&self.needle) {
+                Some(0)
+            } else {
+                rest.find(&self.needle)
+            };
+            if let Some(offset) = offset {
                 let start = self.cursor + offset;
                 self.cursor = start + width;
                 return Some(start..self.cursor);
