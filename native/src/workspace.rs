@@ -82,15 +82,13 @@ fn scan_directory(
         if should_ignore(&name) {
             continue;
         }
-        let path = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
+        // Directory enumeration usually has this information already. Like
+        // symlink_metadata, file_type does not follow symbolic links.
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-
-        if metadata.is_dir() {
+        let path = entry.path();
+        if file_type.is_dir() {
             let children =
                 scan_child_directory(&path, depth + 1, count, truncated, skipped_directories);
             if !children.is_empty() {
@@ -101,7 +99,7 @@ fn scan_directory(
                     children,
                 });
             }
-        } else if metadata.is_file() && is_markdown_path(&path) {
+        } else if file_type.is_file() && is_markdown_path(&path) {
             entries.push(WorkspaceEntry {
                 name,
                 path,
@@ -111,12 +109,7 @@ fn scan_directory(
         }
     }
 
-    entries.sort_by(|left, right| {
-        right
-            .is_dir
-            .cmp(&left.is_dir)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
     Ok(entries)
 }
 
@@ -180,6 +173,59 @@ mod tests {
         assert_eq!(workspace.entries[1].name, "README.md");
         assert!(!workspace.truncated);
         assert_eq!(workspace.skipped_directories, 0);
+    }
+
+    #[test]
+    fn lists_directories_first_and_orders_names_case_insensitively() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["zeta", "Beta"] {
+            let folder = directory.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("note.md"), "").unwrap();
+        }
+        for name in [
+            "Alpha.txt",
+            "ZEIT.MD",
+            "beta.markdown",
+            "Øresund.mkd",
+            "中文.mdown",
+        ] {
+            fs::write(directory.path().join(name), "").unwrap();
+        }
+        let workspace = Workspace::open(directory.path().to_owned()).unwrap();
+        let names: Vec<_> = workspace
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Beta",
+                "zeta",
+                "Alpha.txt",
+                "beta.markdown",
+                "ZEIT.MD",
+                "Øresund.mkd",
+                "中文.mdown"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_list_symlinked_files_or_descend_into_symlinked_directories() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().join("notes");
+        fs::create_dir(&notes).unwrap();
+        let outside = directory.path().join("external.md");
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, notes.join("alias.md")).unwrap();
+        symlink(directory.path(), notes.join("loop")).unwrap();
+        let workspace = Workspace::open(notes).unwrap();
+        assert!(workspace.entries.is_empty());
+        assert!(!workspace.truncated);
     }
 
     #[test]
