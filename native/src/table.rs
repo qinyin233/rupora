@@ -58,40 +58,43 @@ impl MarkdownTable {
     }
 
     pub fn to_markdown(&self) -> String {
-        let mut table = self.clone();
-        table.normalize();
-        let mut widths = table
-            .headers
-            .iter()
-            .map(|cell| escaped_cell(cell).chars().count().max(3))
-            .collect::<Vec<_>>();
-        for row in &table.rows {
-            for (index, cell) in row.iter().enumerate() {
-                widths[index] = widths[index].max(escaped_cell(cell).chars().count());
+        // Keep ordinary tables aligned in source. A single long URL must not
+        // add its length in spaces to every other row in the column.
+        const MAX_PADDED_WIDTH: usize = 32;
+        let mut widths = vec![3; self.headers.len().max(1)];
+        for row in std::iter::once(&self.headers).chain(&self.rows) {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                if *width <= MAX_PADDED_WIDTH {
+                    *width = (*width).max(escaped_cell(cell).take(MAX_PADDED_WIDTH + 1).count());
+                }
+            }
+        }
+        for width in &mut widths {
+            if *width > MAX_PADDED_WIDTH {
+                *width = 3;
             }
         }
 
         let mut output = String::new();
-        push_row(&mut output, &table.headers, &widths);
-        output.push('|');
-        for (index, alignment) in table.alignments.iter().enumerate() {
-            let width = widths[index].max(3);
-            let separator = match alignment {
-                Alignment::None => "-".repeat(width),
-                Alignment::Left => format!(":{}", "-".repeat(width)),
-                Alignment::Center => format!(":{}:", "-".repeat(width)),
-                Alignment::Right => format!("{}:", "-".repeat(width)),
-            };
+        push_row(&mut output, &self.headers, &widths);
+        output.push_str("\n|");
+        for (index, &width) in widths.iter().enumerate() {
+            let alignment = self.alignments.get(index).copied().unwrap_or_default();
             output.push(' ');
-            output.push_str(&separator);
-            output.push(' ');
-            output.push('|');
+            if matches!(alignment, Alignment::Left | Alignment::Center) {
+                output.push(':');
+            }
+            output.extend(std::iter::repeat_n('-', width));
+            if matches!(alignment, Alignment::Right | Alignment::Center) {
+                output.push(':');
+            }
+            output.push_str(" |");
         }
-        output.push('\n');
-        for row in &table.rows {
+        for row in &self.rows {
+            output.push('\n');
             push_row(&mut output, row, &widths);
         }
-        output.trim_end_matches('\n').to_owned()
+        output
     }
 }
 
@@ -187,43 +190,73 @@ fn parse_row(line: &str) -> Vec<String> {
     cells
 }
 
-fn escaped_cell(cell: &str) -> String {
-    let mut escaped = String::new();
-    let mut backslashes = 0;
-    for character in cell.chars() {
-        if character == '|' && backslashes % 2 == 0 {
-            escaped.push('\\');
-        }
-        escaped.push(if matches!(character, '\r' | '\n') {
-            ' '
-        } else {
-            character
-        });
-        backslashes = if character == '\\' {
-            backslashes + 1
-        } else {
-            0
-        };
-    }
-    escaped
+fn escaped_cell(cell: &str) -> impl Iterator<Item = char> {
+    let mut escaped = false;
+    cell.chars().flat_map(move |ch| {
+        let escape_pipe = ch == '|' && !escaped;
+        escaped = ch == '\\' && !escaped;
+        let ch = if matches!(ch, '\r' | '\n') { ' ' } else { ch };
+        escape_pipe
+            .then_some('\\')
+            .into_iter()
+            .chain(std::iter::once(ch))
+    })
 }
 
 fn push_row(output: &mut String, cells: &[String], widths: &[usize]) {
     output.push('|');
-    for (index, cell) in cells.iter().enumerate() {
-        let escaped = escaped_cell(cell);
+    for (index, &width) in widths.iter().enumerate() {
+        let cell = cells.get(index).map_or("", String::as_str);
         output.push(' ');
-        output.push_str(&escaped);
-        output.push_str(&" ".repeat(widths[index].saturating_sub(escaped.chars().count())));
-        output.push(' ');
-        output.push('|');
+        let mut used = 0;
+        for ch in escaped_cell(cell) {
+            output.push(ch);
+            used += 1;
+        }
+        output.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
+        output.push_str(" |");
     }
-    output.push('\n');
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_cell_does_not_pad_an_entire_column_to_its_length() {
+        let mut table = new_table(0);
+        table.alignments = vec![Alignment::Right, Alignment::Center];
+        table.rows = vec![vec!["短".into(), r"a|b".into()]; 1_000];
+        table.rows[100][0] = "长🙂".repeat(2_048);
+
+        let text = table.to_markdown();
+        assert!(text.len() < 80_000, "{} bytes", text.len());
+        let parsed = find_table(&text, 0).unwrap();
+        assert_eq!(parsed.headers, table.headers);
+        assert_eq!(parsed.alignments, table.alignments);
+        assert_eq!(parsed.rows, table.rows);
+    }
+
+    #[test]
+    fn formatting_borrows_ragged_rows_without_changing_ordinary_output() {
+        let table = MarkdownTable {
+            range: 0..0,
+            headers: vec!["姓名".into(), "备注".into()],
+            alignments: vec![Alignment::Left],
+            rows: vec![
+                vec!["甲".into()],
+                vec!["乙".into(), "a|b".into(), "extra".into()],
+            ],
+        };
+        let mut normalized = table.clone();
+        normalized.normalize();
+        assert_eq!(table.to_markdown(), normalized.to_markdown());
+        assert_eq!(
+            table.to_markdown(),
+            "| 姓名  | 备注   |\n| :--- | ---- |\n| 甲   |      |\n| 乙   | a\\|b |"
+        );
+        assert_eq!(table.rows[0].len(), 1);
+    }
 
     #[test]
     fn source_audit_table_editor_roundtrip_preserves_markdown_escapes() {
