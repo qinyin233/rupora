@@ -110,7 +110,7 @@ pub(super) fn parse_shortcut(specification: &str) -> Option<egui::KeyboardShortc
     })
 }
 
-fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 16] {
+fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 17] {
     [
         ("新建", &mut keys.new_document),
         ("关闭当前文稿", &mut keys.close_document),
@@ -118,6 +118,7 @@ fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 16] {
         ("上一篇文稿", &mut keys.previous_document),
         ("打开", &mut keys.open_file),
         ("打开工作区", &mut keys.open_folder),
+        ("快速打开", &mut keys.quick_open),
         ("保存", &mut keys.save),
         ("另存为", &mut keys.save_as),
         ("撤销", &mut keys.undo),
@@ -129,6 +130,34 @@ fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 16] {
         ("斜体", &mut keys.italic),
         ("链接", &mut keys.link),
     ]
+}
+
+/// A saved configuration from before Quick Open may already use Ctrl+P.
+pub(super) fn preserve_existing_bindings(keys: &mut KeyBindings) {
+    if keys.quick_open != "Ctrl+P" {
+        return;
+    }
+    let bindings: Vec<_> = shortcut_rows(keys)
+        .into_iter()
+        .filter_map(|(_, value)| parse_shortcut(value))
+        .collect();
+    let default = parse_shortcut("Ctrl+P").unwrap();
+    if bindings
+        .iter()
+        .filter(|shortcut| **shortcut == default)
+        .count()
+        < 2
+    {
+        return;
+    }
+    // There are fewer configurable commands than available Shift bindings.
+    if let Some(free) = ('A'..='Z')
+        .filter(|c| !matches!(c, 'C' | 'V' | 'X'))
+        .map(|letter| format!("Ctrl+Shift+{letter}"))
+        .find(|binding| !bindings.contains(&parse_shortcut(binding).unwrap()))
+    {
+        keys.quick_open = free;
+    }
 }
 
 pub(super) fn shortcut_error(keys: &mut KeyBindings) -> Option<String> {
@@ -171,7 +200,7 @@ impl RuporaApp {
         let row_height = root.spacing().interact_size.y + root.spacing().item_spacing.y;
         let rows = ((root.ctx().content_rect().height() - 226.0) / row_height)
             .floor()
-            .clamp(3.0, 16.0);
+            .clamp(3.0, 17.0);
         let max_height = rows * row_height - root.spacing().item_spacing.y;
         let mut apply = false;
         let modal = egui::Modal::new(settings_id())

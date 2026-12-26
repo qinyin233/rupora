@@ -402,7 +402,20 @@ pub(crate) fn app_action_button(
     palette: AppPalette,
     width: f32,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+    let (_, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+    paint_action_button(ui, response, icon, label, selected, palette)
+}
+
+pub(crate) fn paint_action_button(
+    ui: &Ui,
+    response: egui::Response,
+    icon: AppIcon,
+    label: &str,
+    selected: bool,
+    palette: AppPalette,
+) -> egui::Response {
+    let rect = response.rect;
+    let width = rect.width();
     let enabled = ui.is_enabled();
     let fill = if enabled && (selected || response.is_pointer_button_down_on()) {
         palette.accent_soft
@@ -601,6 +614,31 @@ pub(crate) fn library_section(ui: &mut Ui, label: &str, palette: AppPalette) {
         );
     });
     ui.add_space(6.0);
+}
+
+pub(crate) fn library_section_action(
+    ui: &mut Ui,
+    heading: &str,
+    action: &str,
+    tooltip: &str,
+    palette: AppPalette,
+) -> bool {
+    let clicked = ui
+        .horizontal(|ui| {
+            ui.add_space(3.0);
+            ui.label(RichText::new(heading).size(12.0).color(palette.secondary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = RichText::new(action).size(12.0).color(palette.accent);
+                ui.add(egui::Button::new(label).frame(false).truncate())
+                    .on_hover_text(tooltip)
+                    .reveal_on_focus()
+                    .command_clicked()
+            })
+            .inner
+        })
+        .inner;
+    ui.add_space(6.0);
+    clicked
 }
 
 pub(crate) fn outline_row(ui: &mut Ui, heading: &Heading, palette: AppPalette) -> bool {

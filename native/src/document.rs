@@ -863,7 +863,7 @@ fn next_document_id() -> u64 {
     NEXT_DOCUMENT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-fn canonical_document_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn canonical_document_path(path: &Path) -> Result<PathBuf, String> {
     let canonical = path
         .canonicalize()
         .map_err(|error| format!("无法解析文档路径 {}：{error}", path.display()))?;

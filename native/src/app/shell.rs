@@ -255,6 +255,17 @@ impl RuporaApp {
                     self.execute(AppCommand::Open);
                 }
                 if ui
+                    .add(
+                        Button::new("快速打开").shortcut_text(shortcuts::display_shortcut(
+                            ui,
+                            &self.state.key_bindings.quick_open,
+                        )),
+                    )
+                    .command_clicked()
+                {
+                    self.execute(AppCommand::QuickOpen);
+                }
+                if ui
                     .button("文件夹")
                     .on_hover_text(shortcuts::display_shortcut(
                         ui,
@@ -584,28 +595,15 @@ impl RuporaApp {
             library_section(ui, "正在编辑", palette);
             return;
         }
-        ui.horizontal(|ui| {
-            ui.add_space(3.0);
-            ui.label(
-                RichText::new("正在编辑")
-                    .size(12.0)
-                    .color(palette.secondary),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = RichText::new(format!("全部保存 · {dirty}"))
-                    .size(12.0)
-                    .color(palette.accent);
-                if ui
-                    .add(Button::new(label).frame(false).truncate())
-                    .on_hover_text(format!("保存全部 {dirty} 篇已修改的文稿"))
-                    .reveal_on_focus()
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::SaveAll);
-                }
-            });
-        });
-        ui.add_space(6.0);
+        if library_section_action(
+            ui,
+            "正在编辑",
+            &format!("全部保存 · {dirty}"),
+            &format!("保存全部 {dirty} 篇已修改的文稿"),
+            palette,
+        ) {
+            self.execute(AppCommand::SaveAll);
+        }
     }
 
     pub(super) fn sidebar(&mut self, root: &mut Ui) {
@@ -624,9 +622,7 @@ impl RuporaApp {
         let maximum_width =
             (root.available_width() - editor_width - outline_width).clamp(192.0, 320.0);
         let mut open_path = None;
-        let mut refresh_workspace = false;
-        let mut close_workspace = false;
-        let mut open_folder = false;
+        let mut workspace_action = None;
         Panel::left("documents")
             .default_size(if root.available_width() < 960.0 {
                 208.0
@@ -757,72 +753,7 @@ impl RuporaApp {
                             }
                             ui.add_space(22.0);
                         }
-                        library_section(ui, "工作区", palette);
-                        if let Some(workspace) = self.workspace.as_ref() {
-                            ui.horizontal(|ui| {
-                                let root_name = workspace
-                                    .root
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy())
-                                    .unwrap_or_else(|| {
-                                        workspace.root.as_os_str().to_string_lossy()
-                                    });
-                                ui.add_sized(
-                                    [(ui.available_width() - 64.0).max(24.0), 28.0],
-                                    egui::Label::new(RichText::new(root_name).strong().size(13.0))
-                                        .halign(Align::Min)
-                                        .truncate(),
-                                )
-                                .on_hover_text(workspace.root.display().to_string());
-                                if ui
-                                    .add(AppIconButton {
-                                        icon: AppIcon::Refresh,
-                                        selected: false,
-                                        palette,
-                                        size: 24.0,
-                                    })
-                                    .on_hover_text("刷新工作区")
-                                    .reveal_on_focus()
-                                    .command_clicked()
-                                {
-                                    refresh_workspace = true;
-                                }
-                                if ui
-                                    .add(AppIconButton {
-                                        icon: AppIcon::Close,
-                                        selected: false,
-                                        palette,
-                                        size: 24.0,
-                                    })
-                                    .on_hover_text("关闭工作区")
-                                    .reveal_on_focus()
-                                    .command_clicked()
-                                {
-                                    close_workspace = true;
-                                }
-                            });
-                            let active_path = self
-                                .session
-                                .active()
-                                .and_then(|document| document.path.as_deref());
-                            open_path = workspace_entries_ui(ui, &workspace.entries, active_path);
-                        } else if app_action_button(
-                            ui,
-                            AppIcon::Folder,
-                            "打开文件夹",
-                            false,
-                            palette,
-                            ui.available_width(),
-                        )
-                        .on_hover_text(shortcuts::display_shortcut(
-                            ui,
-                            &self.state.key_bindings.open_folder,
-                        ))
-                        .reveal_on_focus()
-                        .command_clicked()
-                        {
-                            open_folder = true;
-                        }
+                        workspace_action = self.workspace_section(ui, palette);
                         let mut recent = self
                             .state
                             .recent_files
@@ -888,18 +819,8 @@ impl RuporaApp {
                     self.close_document(index);
                 }
             });
-        if close_workspace {
-            self.workspace = None;
-            self.state.workspace_root = None;
-            self.status = "已关闭工作区".to_owned();
-        } else if refresh_workspace && let Some(workspace) = self.workspace.as_mut() {
-            self.status = match workspace.refresh() {
-                Ok(()) => "工作区已刷新".to_owned(),
-                Err(error) => error,
-            };
-        }
-        if open_folder {
-            self.execute(AppCommand::OpenFolder);
+        if let Some(action) = workspace_action {
+            self.handle_workspace_action(action);
         }
         if let Some(path) = open_path {
             self.open_paths([path]);
@@ -1111,66 +1032,4 @@ impl RuporaApp {
                 });
             });
     }
-}
-
-fn workspace_entries_ui(
-    ui: &mut Ui,
-    entries: &[WorkspaceEntry],
-    active_path: Option<&Path>,
-) -> Option<PathBuf> {
-    let mut selected = None;
-    for entry in entries {
-        if entry.is_dir {
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                entry.name.clone(),
-                egui::FontId::proportional(13.0),
-                ui.visuals().text_color(),
-            );
-            job.wrap.max_width =
-                (ui.available_width() - ui.spacing().indent - 2.0 * ui.spacing().button_padding.x)
-                    .max(1.0);
-            job.wrap.max_rows = 1;
-            let label = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            let response = egui::CollapsingHeader::new(label)
-                .id_salt(&entry.path)
-                .default_open(false)
-                .icon(|ui, openness, response| {
-                    paint_app_icon(
-                        ui.painter(),
-                        response.rect.shrink(1.0),
-                        if openness > 0.5 {
-                            AppIcon::ChevronDown
-                        } else {
-                            AppIcon::ChevronRight
-                        },
-                        ui.visuals().weak_text_color(),
-                    );
-                })
-                .show(ui, |ui| {
-                    workspace_entries_ui(ui, &entry.children, active_path)
-                });
-            response
-                .header_response
-                .reveal_on_focus()
-                .on_hover_text(entry.path.display().to_string());
-            if let Some(path) = response.body_returned.flatten() {
-                selected = Some(path);
-            }
-        } else if ui
-            .add_sized(
-                [ui.available_width(), 28.0],
-                Button::new("")
-                    .left_text(&entry.name)
-                    .selected(active_path == Some(entry.path.as_path()))
-                    .frame(false)
-                    .truncate(),
-            )
-            .on_hover_text(entry.path.display().to_string())
-            .reveal_on_focus()
-            .command_clicked()
-        {
-            selected = Some(entry.path.clone());
-        }
-    }
-    selected
 }

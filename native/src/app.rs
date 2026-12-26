@@ -44,7 +44,9 @@ use std::{
 };
 
 mod find;
+mod library;
 mod palette;
+mod quick_open;
 mod saving;
 mod shell;
 mod shortcuts;
@@ -67,6 +69,7 @@ fn restore_persisted_state(storage: Option<&dyn Storage>) -> PersistedState {
         state.view_mode = ViewMode::Hybrid;
         state.show_outline = false;
     }
+    shortcuts::preserve_existing_bindings(&mut state.key_bindings);
     state
 }
 
@@ -297,8 +300,10 @@ pub struct RuporaApp {
     find_match_case: bool,
     find_focus_requested: Option<FindField>,
     workspace: Option<Workspace>,
+    library: library::Library,
     external_changes: ExternalChanges,
     command_palette_open: bool,
+    quick_open: Option<quick_open::QuickOpen>,
     command_query: String,
     command_selected: Option<usize>,
     command_focus_requested: bool,
@@ -347,10 +352,6 @@ impl RuporaApp {
         apply_theme(&creation_context.egui_ctx, state.dark);
         let recovery_store = RecoveryStore::for_app("RUPORA");
         let recovered_entries = recovery_store.load();
-        let workspace = state
-            .workspace_root
-            .as_ref()
-            .and_then(|root| Workspace::open(root.clone()).ok());
         let extension_path = eframe::storage_dir("RUPORA")
             .unwrap_or_else(std::env::temp_dir)
             .join("extensions.json");
@@ -363,10 +364,14 @@ impl RuporaApp {
         let mut app = Self::from_state(
             state,
             recovery_store,
-            workspace,
+            None,
             extension_registry,
             instance_coordinator,
         );
+        if let Some(root) = app.state.workspace_root.clone() {
+            app.library.loader.request(root);
+            app.poll_workspace();
+        }
         if let Some(error) = extension_error {
             app.status = error;
         }
@@ -488,8 +493,10 @@ impl RuporaApp {
             find_match_case: false,
             find_focus_requested: None,
             workspace,
+            library: library::Library::default(),
             external_changes: ExternalChanges::new(Instant::now()),
             command_palette_open: false,
+            quick_open: None,
             command_query: String::new(),
             command_selected: None,
             command_focus_requested: false,
@@ -606,33 +613,6 @@ impl RuporaApp {
     fn open_folder_dialog(&mut self) {
         if let Some(path) = FileDialog::new().pick_folder() {
             self.open_workspace(path);
-        }
-    }
-
-    fn open_workspace(&mut self, path: PathBuf) {
-        match Workspace::open(path.clone()) {
-            Ok(workspace) => {
-                let mut notices = Vec::new();
-                if workspace.truncated {
-                    notices.push("文件过多，列表已截断".to_owned());
-                }
-                if workspace.skipped_directories > 0 {
-                    notices.push(format!(
-                        "已跳过 {} 个不可读目录",
-                        workspace.skipped_directories
-                    ));
-                }
-                let suffix = (!notices.is_empty()).then(|| format!("（{}）", notices.join("；")));
-                self.workspace = Some(workspace);
-                self.state.workspace_root = Some(path.clone());
-                self.state.show_sidebar = true;
-                self.status = format!(
-                    "已打开工作区：{}{}",
-                    path.display(),
-                    suffix.as_deref().unwrap_or_default()
-                );
-            }
-            Err(error) => self.show_error("打开工作区失败", &error),
         }
     }
 
@@ -1040,6 +1020,7 @@ impl RuporaApp {
             (&bindings.close_document, AppCommand::CloseDocument),
             (&bindings.previous_document, AppCommand::PreviousDocument),
             (&bindings.next_document, AppCommand::NextDocument),
+            (&bindings.quick_open, AppCommand::QuickOpen),
         ]
         .into_iter()
         .find_map(|(binding, action)| {
@@ -1294,6 +1275,7 @@ impl RuporaApp {
             AppCommand::Find => self.open_find(FindField::Query),
             AppCommand::Replace => self.open_find(FindField::Replacement),
             AppCommand::Palette => self.open_command_palette(),
+            AppCommand::QuickOpen => self.open_quick_open(),
             AppCommand::ShortcutSettings => {
                 self.editor_surface.cancel_focus_request();
                 self.shortcut_draft = Some(self.state.key_bindings.clone());
@@ -1340,6 +1322,7 @@ impl RuporaApp {
     }
 
     fn poll_background(&mut self) {
+        self.poll_workspace();
         for event in self.background.poll() {
             match event {
                 BackgroundEvent::UpdateChecked(result) => self.apply_update_result(result),
@@ -1571,23 +1554,27 @@ impl RuporaApp {
         if !paths.is_empty() {
             let mut documents = Vec::new();
             let mut resources = Vec::new();
+            let mut dropped_root = None;
             for path in paths {
                 if path.is_dir() {
-                    self.open_workspace(path);
+                    dropped_root = Some(path);
                 } else if is_markdown_path(&path) {
                     documents.push(path);
                 } else {
                     resources.push(path);
                 }
             }
+            if let Some(root) = &dropped_root {
+                self.open_workspace(root.clone());
+            }
             self.open_paths(documents);
             for path in resources {
-                self.insert_resource(path);
+                self.insert_resource(path, dropped_root.as_deref());
             }
         }
     }
 
-    fn insert_resource(&mut self, path: PathBuf) {
+    fn insert_resource(&mut self, path: PathBuf, dropped_root: Option<&Path>) {
         let Some(index) = self.session.active_index() else {
             return;
         };
@@ -1600,6 +1587,7 @@ impl RuporaApp {
             .path
             .as_deref()
             .and_then(Path::parent)
+            .or(dropped_root)
             .or_else(|| {
                 self.workspace
                     .as_ref()
@@ -1682,7 +1670,7 @@ impl RuporaApp {
             image::ImageFormat::Png,
         );
         match result {
-            Ok(()) => self.insert_resource(path),
+            Ok(()) => self.insert_resource(path, None),
             Err(error) => self.show_error(
                 "粘贴图片失败",
                 &format!("无法写入 {}：{error}", path.display()),
@@ -2368,6 +2356,7 @@ impl eframe::App for RuporaApp {
         if (self.command_palette_open || self.find_open)
             && ctx.memory(|memory| memory.focused()).is_some_and(|id| {
                 id == palette::query_id()
+                    || id == quick_open::query_id()
                     || id == FindField::Query.id()
                     || id == FindField::Replacement.id()
             })
@@ -2506,6 +2495,9 @@ impl eframe::App for RuporaApp {
         if !self.replaying_input && self.ordered_raw_input.is_empty() {
             self.poll_instance_requests(ctx);
             self.poll_background();
+            if self.library.loader.target().is_some() {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            }
         }
         self.handle_shortcuts(ctx);
         if self.ordered_input_pass.is_some() {

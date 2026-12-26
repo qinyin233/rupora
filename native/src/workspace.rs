@@ -1,7 +1,16 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+mod loader;
+mod search;
+pub(crate) use loader::WorkspaceLoader;
+pub(crate) use search::{FileIndex, FileQuery};
 
 const MAX_DEPTH: usize = 32;
 const MAX_ENTRIES: usize = 20_000;
@@ -24,24 +33,22 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn open(root: PathBuf) -> Result<Self, String> {
+        Self::read(root, Scan::default())
+    }
+
+    fn read(root: PathBuf, mut scan: Scan) -> Result<Self, String> {
         if !root.is_dir() {
             return Err(format!("工作区不是目录：{}", root.display()));
         }
-        let mut count = 0;
-        let mut truncated = false;
-        let mut skipped_directories = 0;
-        let entries = scan_directory(
-            &root,
-            0,
-            &mut count,
-            &mut truncated,
-            &mut skipped_directories,
-        )?;
+        let entries = scan.directory(&root, 0)?;
+        if scan.cancelled() {
+            return Err("工作区扫描已取消".to_owned());
+        }
         Ok(Self {
             root,
             entries,
-            truncated,
-            skipped_directories,
+            truncated: scan.truncated,
+            skipped_directories: scan.skipped_directories,
         })
     }
 
@@ -52,79 +59,86 @@ impl Workspace {
     }
 }
 
-fn scan_directory(
-    directory: &Path,
-    depth: usize,
-    count: &mut usize,
-    truncated: &mut bool,
-    skipped_directories: &mut usize,
-) -> Result<Vec<WorkspaceEntry>, String> {
-    if depth >= MAX_DEPTH || *count >= MAX_ENTRIES {
-        *truncated = true;
-        return Ok(Vec::new());
+#[derive(Default)]
+struct Scan {
+    count: usize,
+    truncated: bool,
+    skipped_directories: usize,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Scan {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
     }
 
-    let read_dir = fs::read_dir(directory)
-        .map_err(|error| format!("无法读取目录 {}：{error}", directory.display()))?;
-    let mut entries = Vec::new();
-    for result in read_dir {
-        if *count >= MAX_ENTRIES {
-            *truncated = true;
-            break;
+    fn directory(&mut self, directory: &Path, depth: usize) -> Result<Vec<WorkspaceEntry>, String> {
+        if self.cancelled() {
+            return Ok(Vec::new());
         }
-        // Bound filesystem work, including entries that will not be shown.
-        // Charge directories before recursion so ancestors cannot exceed it.
-        *count += 1;
-        let Ok(entry) = result else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if should_ignore(&name) {
-            continue;
+        if depth >= MAX_DEPTH || self.count >= MAX_ENTRIES {
+            self.truncated = true;
+            return Ok(Vec::new());
         }
-        // Directory enumeration usually has this information already. Like
-        // symlink_metadata, file_type does not follow symbolic links.
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() {
-            let children =
-                scan_child_directory(&path, depth + 1, count, truncated, skipped_directories);
-            if !children.is_empty() {
+
+        let read_dir = fs::read_dir(directory)
+            .map_err(|error| format!("无法读取目录 {}：{error}", directory.display()))?;
+        let mut entries = Vec::new();
+        for result in read_dir {
+            if self.cancelled() {
+                return Ok(Vec::new());
+            }
+            if self.count >= MAX_ENTRIES {
+                self.truncated = true;
+                break;
+            }
+            // Bound filesystem work, including entries that will not be shown.
+            // Charge directories before recursion so ancestors cannot exceed it.
+            self.count += 1;
+            let Ok(entry) = result else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if should_ignore(&name) {
+                continue;
+            }
+            // Directory enumeration usually has this information already. Like
+            // symlink_metadata, file_type does not follow symbolic links.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                let children = self.child(&path, depth + 1);
+                if !children.is_empty() {
+                    entries.push(WorkspaceEntry {
+                        name,
+                        path,
+                        is_dir: true,
+                        children,
+                    });
+                }
+            } else if file_type.is_file() && is_markdown_path(&path) {
                 entries.push(WorkspaceEntry {
                     name,
                     path,
-                    is_dir: true,
-                    children,
+                    is_dir: false,
+                    children: Vec::new(),
                 });
             }
-        } else if file_type.is_file() && is_markdown_path(&path) {
-            entries.push(WorkspaceEntry {
-                name,
-                path,
-                is_dir: false,
-                children: Vec::new(),
-            });
         }
+
+        entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+        Ok(entries)
     }
 
-    entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
-    Ok(entries)
-}
-
-fn scan_child_directory(
-    directory: &Path,
-    depth: usize,
-    count: &mut usize,
-    truncated: &mut bool,
-    skipped_directories: &mut usize,
-) -> Vec<WorkspaceEntry> {
-    match scan_directory(directory, depth, count, truncated, skipped_directories) {
-        Ok(children) => children,
-        Err(_) => {
-            *skipped_directories = (*skipped_directories).saturating_add(1);
-            Vec::new()
+    fn child(&mut self, directory: &Path, depth: usize) -> Vec<WorkspaceEntry> {
+        match self.directory(directory, depth) {
+            Ok(children) => children,
+            Err(_) => {
+                self.skipped_directories += 1;
+                Vec::new()
+            }
         }
     }
 }
@@ -242,18 +256,10 @@ mod tests {
     #[test]
     fn unreadable_or_disappearing_child_directories_do_not_abort_the_scan() {
         let directory = tempfile::tempdir().unwrap();
-        let mut count = 0;
-        let mut truncated = false;
-        let mut skipped = 0;
-        let entries = scan_child_directory(
-            &directory.path().join("missing"),
-            1,
-            &mut count,
-            &mut truncated,
-            &mut skipped,
-        );
+        let mut scan = Scan::default();
+        let entries = scan.child(&directory.path().join("missing"), 1);
         assert!(entries.is_empty());
-        assert_eq!(skipped, 1);
+        assert_eq!(scan.skipped_directories, 1);
     }
 
     #[test]
@@ -268,21 +274,15 @@ mod tests {
                     fs::write(path, "image").unwrap();
                 }
             }
-            let mut count = MAX_ENTRIES - 2;
-            let mut truncated = false;
-            let mut skipped = 0;
-            let entries = scan_directory(
-                directory.path(),
-                0,
-                &mut count,
-                &mut truncated,
-                &mut skipped,
-            )
-            .unwrap();
+            let mut scan = Scan {
+                count: MAX_ENTRIES - 2,
+                ..Default::default()
+            };
+            let entries = scan.directory(directory.path(), 0).unwrap();
             assert!(entries.is_empty());
-            assert_eq!(count, MAX_ENTRIES);
-            assert!(truncated);
-            assert_eq!(skipped, 0);
+            assert_eq!(scan.count, MAX_ENTRIES);
+            assert!(scan.truncated);
+            assert_eq!(scan.skipped_directories, 0);
         }
     }
 
@@ -294,21 +294,15 @@ mod tests {
         for index in 0..3 {
             fs::write(images.join(format!("image-{index}.png")), "image").unwrap();
         }
-        let mut count = MAX_ENTRIES - 3;
-        let mut truncated = false;
-        let mut skipped = 0;
-        let entries = scan_directory(
-            directory.path(),
-            0,
-            &mut count,
-            &mut truncated,
-            &mut skipped,
-        )
-        .unwrap();
+        let mut scan = Scan {
+            count: MAX_ENTRIES - 3,
+            ..Default::default()
+        };
+        let entries = scan.directory(directory.path(), 0).unwrap();
         assert!(entries.is_empty());
-        assert_eq!(count, MAX_ENTRIES);
-        assert!(truncated);
-        assert_eq!(skipped, 0);
+        assert_eq!(scan.count, MAX_ENTRIES);
+        assert!(scan.truncated);
+        assert_eq!(scan.skipped_directories, 0);
     }
 
     #[test]
@@ -318,19 +312,13 @@ mod tests {
         fs::create_dir(&notes).unwrap();
         fs::write(notes.join("last.md"), "# last").unwrap();
         for remaining in [1, 2] {
-            let mut count = MAX_ENTRIES - remaining;
-            let mut truncated = false;
-            let mut skipped = 0;
-            let entries = scan_directory(
-                directory.path(),
-                0,
-                &mut count,
-                &mut truncated,
-                &mut skipped,
-            )
-            .unwrap();
-            assert_eq!(count, MAX_ENTRIES);
-            assert_eq!(truncated, remaining == 1);
+            let mut scan = Scan {
+                count: MAX_ENTRIES - remaining,
+                ..Default::default()
+            };
+            let entries = scan.directory(directory.path(), 0).unwrap();
+            assert_eq!(scan.count, MAX_ENTRIES);
+            assert_eq!(scan.truncated, remaining == 1);
             assert_eq!(entries.len(), usize::from(remaining == 2));
             if remaining == 2 {
                 assert_eq!(entries[0].children[0].name, "last.md");

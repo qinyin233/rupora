@@ -8,6 +8,7 @@ pub(super) fn query_id() -> egui::Id {
 const COMMANDS: &[(&str, AppCommand)] = &[
     ("新建文档", AppCommand::New),
     ("打开文件", AppCommand::Open),
+    ("快速打开", AppCommand::QuickOpen),
     ("打开工作区", AppCommand::OpenFolder),
     ("保存", AppCommand::Save),
     ("全部保存", AppCommand::SaveAll),
@@ -51,6 +52,7 @@ fn shortcut_label(command: AppCommand, bindings: &KeyBindings) -> Option<&str> {
     Some(match command {
         AppCommand::New => &bindings.new_document,
         AppCommand::Open => &bindings.open_file,
+        AppCommand::QuickOpen => &bindings.quick_open,
         AppCommand::OpenFolder => &bindings.open_folder,
         AppCommand::Save => &bindings.save,
         AppCommand::SaveAs => &bindings.save_as,
@@ -68,13 +70,59 @@ fn shortcut_label(command: AppCommand, bindings: &KeyBindings) -> Option<&str> {
     })
 }
 
+/// Handle list navigation while keeping the search field focused.
+pub(super) fn navigate(
+    ui: &Ui,
+    count: usize,
+    selected: &mut Option<usize>,
+    reveal: &mut bool,
+) -> Option<usize> {
+    let mut execute = None;
+    ui.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if !modifiers.is_none() || !matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Enter) {
+                return true;
+            }
+            if count > 0 && execute.is_none() {
+                match key {
+                    Key::ArrowDown => *selected = Some(selected.map_or(0, |i| (i + 1) % count)),
+                    Key::ArrowUp => {
+                        *selected = Some(selected.map_or(count - 1, |i| (i + count - 1) % count))
+                    }
+                    Key::Enter if !repeat => execute = *selected,
+                    _ => {}
+                }
+                *reveal = true;
+            }
+            // Do not deliver Enter to the newly focused editor.
+            false
+        });
+    });
+    execute
+}
+
 impl RuporaApp {
     pub(super) fn open_command_palette(&mut self) {
+        if self.quick_open.take().is_some() {
+            self.command_selected = None;
+            self.command_query.clear();
+        }
         self.command_palette_open = true;
         self.command_focus_requested = true;
     }
 
     pub(super) fn close_command_palette(&mut self) {
+        self.quick_open = None;
         self.command_palette_open = false;
         self.command_focus_requested = false;
         self.command_query.clear();
@@ -84,6 +132,10 @@ impl RuporaApp {
 
     pub(super) fn command_palette(&mut self, root: &mut Ui) {
         if !self.command_palette_open {
+            return;
+        }
+        if self.quick_open.is_some() {
+            self.quick_open_window(root);
             return;
         }
         let mut open = true;
@@ -126,48 +178,10 @@ impl RuporaApp {
                         (!query.is_empty() && !filtered.is_empty()).then_some(0);
                 }
                 let count = filtered.len();
-                if response.has_focus() {
-                    // Do not deliver this Enter to the newly focused editor.
-                    ui.input_mut(|input| {
-                        input.events.retain(|event| {
-                            let egui::Event::Key {
-                                key,
-                                modifiers,
-                                pressed: true,
-                                repeat,
-                                ..
-                            } = event
-                            else {
-                                return true;
-                            };
-                            if !modifiers.is_none()
-                                || !matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Enter)
-                            {
-                                return true;
-                            }
-                            if count == 0 || command.is_some() {
-                                return false;
-                            }
-                            match key {
-                                Key::ArrowDown => {
-                                    self.command_selected =
-                                        Some(self.command_selected.map_or(0, |i| (i + 1) % count))
-                                }
-                                Key::ArrowUp => {
-                                    self.command_selected = Some(
-                                        self.command_selected
-                                            .map_or(count - 1, |i| (i + count - 1) % count),
-                                    )
-                                }
-                                Key::Enter if !repeat => {
-                                    command = self.command_selected.map(|i| filtered[i].1)
-                                }
-                                _ => {}
-                            }
-                            reveal = true;
-                            false
-                        });
-                    });
+                if response.has_focus()
+                    && let Some(i) = navigate(ui, count, &mut self.command_selected, &mut reveal)
+                {
+                    command = Some(filtered[i].1);
                 }
                 ui.separator();
                 if count == 0 {

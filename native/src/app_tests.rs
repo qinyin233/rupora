@@ -1,4 +1,7 @@
 //! Shell integration regressions: menus, file lifecycle and editor wiring.
+#[path = "app/library_tests.rs"]
+mod library_tests;
+
 #[derive(Default)]
 struct TestAppStorage(std::collections::HashMap<String, String>);
 
