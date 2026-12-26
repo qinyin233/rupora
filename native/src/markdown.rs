@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     path::Path,
 };
@@ -83,7 +82,8 @@ impl BlockIndex {
         let mut next_id = 1;
         let mut previous_start = 0usize;
         let mut line = 1usize;
-        let blocks = block_ranges(source)
+        let (ranges, references) = block_ranges(source);
+        let blocks = ranges
             .into_iter()
             .map(|range| {
                 let id = BlockId(next_id);
@@ -98,7 +98,7 @@ impl BlockIndex {
             .collect();
         Self {
             source: source.to_owned(),
-            references: reference_definitions(source),
+            references,
             blocks,
             next_id,
         }
@@ -117,51 +117,11 @@ impl BlockIndex {
             return;
         }
 
-        self.references = reference_definitions(source);
-
-        let new_ranges = block_ranges(source);
-        let mut assigned = vec![None; new_ranges.len()];
-        let mut exact_positions = HashMap::<u64, VecDeque<usize>>::new();
-        for (index, block) in self.blocks.iter().enumerate() {
-            exact_positions
-                .entry(block_hash(&self.source[block.range.clone()]))
-                .or_default()
-                .push_back(index);
+        let (new_ranges, references) = block_ranges(source);
+        if self.references != references {
+            self.references = references;
         }
-
-        let mut old_used = vec![false; self.blocks.len()];
-        let mut last_old = 0usize;
-        for (new_index, range) in new_ranges.iter().enumerate() {
-            let text = &source[range.clone()];
-            let hash = block_hash(text);
-            let Some(candidates) = exact_positions.get_mut(&hash) else {
-                continue;
-            };
-            while candidates.front().is_some_and(|index| *index < last_old) {
-                candidates.pop_front();
-            }
-            let Some(old_index) = candidates.iter().copied().find(|old_index| {
-                !old_used[*old_index] && self.source[self.blocks[*old_index].range.clone()] == *text
-            }) else {
-                continue;
-            };
-            while candidates.front().is_some_and(|index| *index <= old_index) {
-                candidates.pop_front();
-            }
-            assigned[new_index] = Some(self.blocks[old_index].id);
-            old_used[old_index] = true;
-            last_old = old_index + 1;
-        }
-
-        reconcile_changed_gaps(
-            &self.source,
-            &self.blocks,
-            source,
-            &new_ranges,
-            &mut old_used,
-            &mut assigned,
-        );
-
+        let assigned = self.assign_block_ids(source, &new_ranges);
         let mut next_id = self.next_id;
         let mut previous_start = 0usize;
         let mut line = 1usize;
@@ -186,6 +146,88 @@ impl BlockIndex {
         self.source.clear();
         self.source.push_str(source);
     }
+
+    fn assign_block_ids(&self, source: &str, ranges: &[Range<usize>]) -> Vec<Option<BlockId>> {
+        // A keystroke usually changes just one block. Reuse identities in order
+        // unless an exact match could move to another occurrence.
+        if self.preserves_block_order(source, ranges) {
+            return self.blocks.iter().map(|block| Some(block.id)).collect();
+        }
+
+        let mut exact_positions = HashMap::<&str, VecDeque<usize>>::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            exact_positions
+                .entry(&self.source[block.range.clone()])
+                .or_default()
+                .push_back(index);
+        }
+
+        // Exact matches form ordered anchors. Keep only intervening gaps
+        // instead of reconstructing the old positions from the assigned IDs.
+        let mut gaps = Vec::new();
+        let mut assigned = vec![None; ranges.len()];
+        let mut old_used = vec![false; self.blocks.len()];
+        let mut previous_old = 0;
+        let mut previous_new = 0;
+        for (new_index, range) in ranges.iter().enumerate() {
+            let Some(candidates) = exact_positions.get_mut(&source[range.clone()]) else {
+                continue;
+            };
+            while candidates
+                .front()
+                .is_some_and(|index| *index < previous_old)
+            {
+                candidates.pop_front();
+            }
+            let Some(old_index) = candidates.pop_front() else {
+                continue;
+            };
+            if previous_old < old_index && previous_new < new_index {
+                gaps.push((previous_old..old_index, previous_new..new_index));
+            }
+            assigned[new_index] = Some(self.blocks[old_index].id);
+            old_used[old_index] = true;
+            previous_old = old_index + 1;
+            previous_new = new_index + 1;
+        }
+        if previous_old < self.blocks.len() && previous_new < ranges.len() {
+            gaps.push((previous_old..self.blocks.len(), previous_new..ranges.len()));
+        }
+        for (old_gap, new_gap) in gaps {
+            match_changed_gap(
+                &self.source,
+                &self.blocks,
+                old_gap,
+                source,
+                ranges,
+                new_gap,
+                &mut old_used,
+                &mut assigned,
+            );
+        }
+        assigned
+    }
+
+    fn preserves_block_order(&self, source: &str, ranges: &[Range<usize>]) -> bool {
+        if self.blocks.len() != ranges.len() {
+            return false;
+        }
+        let mut changed = None;
+        for (block, range) in self.blocks.iter().zip(ranges) {
+            let previous = &self.source[block.range.clone()];
+            let next = &source[range.clone()];
+            if let Some((removed, inserted)) = changed {
+                // Repeated text on either side can change which occurrence
+                // the ordered exact matcher selects.
+                if previous != next || previous == removed || previous == inserted {
+                    return false;
+                }
+            } else if previous != next {
+                changed = Some((previous, next));
+            }
+        }
+        true
+    }
 }
 
 /// Document-wide link definitions shared by block previews and edit projections.
@@ -195,7 +237,10 @@ pub struct ReferenceDefinitions(HashMap<unicase::UniCase<String>, (String, Strin
 impl ReferenceDefinitions {
     fn from_source(source: &str) -> Self {
         let source = parse_front_matter(source).map_or(source, |front| &source[front.body_start..]);
-        let parser = Parser::new_ext(source, parser_options());
+        Self::from_parser(&Parser::new_ext(source, parser_options()))
+    }
+
+    fn from_parser(parser: &Parser<'_>) -> Self {
         Self(
             parser
                 .reference_definitions()
@@ -597,11 +642,7 @@ fn task_markers(source: &str) -> Vec<(Range<usize>, bool)> {
         .collect()
 }
 
-fn block_ranges(source: &str) -> Vec<Range<usize>> {
-    if source.is_empty() {
-        return std::iter::once(0..0).collect();
-    }
-
+fn block_ranges(source: &str) -> (Vec<Range<usize>>, std::sync::Arc<ReferenceDefinitions>) {
     let mut ranges = Vec::<Range<usize>>::new();
     let body_start = parse_front_matter(source).map_or(0, |front| front.body_start);
     if body_start > 0 {
@@ -616,8 +657,11 @@ fn block_ranges(source: &str) -> Vec<Range<usize>> {
     let body = &source[body_start..];
     let mut depth = 0usize;
     let mut block_start = None;
-
-    for (event, range) in Parser::new_ext(body, parser_options()).into_offset_iter() {
+    // Pulldown collects definitions before yielding the first event. Share
+    // that parse with the block walk so both describe precisely the same body.
+    let parser = Parser::new_ext(body, parser_options());
+    let references = std::sync::Arc::new(ReferenceDefinitions::from_parser(&parser));
+    for (event, range) in parser.into_offset_iter() {
         let range = range.start + body_start..range.end + body_start;
         match event {
             Event::Start(tag) => {
@@ -668,7 +712,7 @@ fn block_ranges(source: &str) -> Vec<Range<usize>> {
         merged.push(range);
     }
 
-    editable_paragraph_ranges(source, merged)
+    (editable_paragraph_ranges(source, merged), references)
 }
 
 /// Empty paragraphs need their own cursor targets. They are omitted by the
@@ -726,19 +770,17 @@ fn editable_paragraph_ranges(source: &str, mut blocks: Vec<Range<usize>>) -> Vec
         }
         blocks[index].end = end;
     }
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(blocks.len());
     let mut previous_end = 0;
     for (index, block) in blocks.into_iter().enumerate() {
         let gap = previous_end..block.start;
         if source[gap.clone()].chars().all(char::is_whitespace) {
-            let lines = breaks(source, gap).collect::<Vec<_>>();
-            if index == 0 && !lines.is_empty() {
+            let mut lines = breaks(source, gap);
+            if lines.next().is_some() && index == 0 {
                 result.push(0..0);
             }
             result.extend(
                 lines
-                    .into_iter()
-                    .skip(1)
                     .step_by(2)
                     .filter(|at| *at < block.start)
                     .map(|at| at..at),
@@ -752,59 +794,6 @@ fn editable_paragraph_ranges(source: &str, mut blocks: Vec<Range<usize>>) -> Vec
         result.extend(breaks(source, tail).skip(1).step_by(2).map(|at| at..at));
     }
     result
-}
-
-fn block_hash(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn reconcile_changed_gaps(
-    old_source: &str,
-    old_blocks: &[MarkdownBlock],
-    new_source: &str,
-    new_ranges: &[Range<usize>],
-    old_used: &mut [bool],
-    assigned: &mut [Option<BlockId>],
-) {
-    let old_positions = old_blocks
-        .iter()
-        .enumerate()
-        .map(|(index, block)| (block.id, index))
-        .collect::<HashMap<_, _>>();
-    let anchors = assigned
-        .iter()
-        .enumerate()
-        .filter_map(|(new_index, id)| {
-            id.and_then(|id| {
-                old_positions
-                    .get(&id)
-                    .copied()
-                    .map(|old_index| (old_index, new_index))
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let mut previous_old = 0usize;
-    let mut previous_new = 0usize;
-    for (next_old, next_new) in anchors
-        .into_iter()
-        .chain(std::iter::once((old_blocks.len(), new_ranges.len())))
-    {
-        match_changed_gap(
-            old_source,
-            old_blocks,
-            previous_old..next_old,
-            new_source,
-            new_ranges,
-            previous_new..next_new,
-            old_used,
-            assigned,
-        );
-        previous_old = next_old.saturating_add(1);
-        previous_new = next_new.saturating_add(1);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2044,6 +2033,62 @@ mod tests {
             assert_eq!(blocks.len(), 2, "source: {source:?}");
             assert_eq!(blocks[1].range, source.len()..source.len());
         }
+    }
+
+    #[test]
+    fn block_index_shares_definitions_until_the_body_changes_a_target() {
+        let source = "---\n[id]: /metadata\n---\n\n[Doc][ID]\n\n[id]: /one \"link\"\n";
+        let mut index = BlockIndex::new(source);
+        let definitions = index.references();
+        assert_eq!(definitions, reference_definitions(source));
+        let block_ids = index
+            .blocks()
+            .iter()
+            .map(|block| block.id)
+            .collect::<Vec<_>>();
+
+        let updated = source.replace("Doc", "说明 🙂");
+        index.update(&updated);
+        assert!(std::sync::Arc::ptr_eq(&definitions, &index.references()));
+        assert_eq!(
+            index
+                .blocks()
+                .iter()
+                .map(|block| block.id)
+                .collect::<Vec<_>>(),
+            block_ids
+        );
+        let updated = updated.replace("/one", "/two");
+        index.update(&updated);
+        assert_ne!(index.references(), definitions);
+        assert_eq!(index.references(), reference_definitions(&updated));
+        for (actual, parsed) in index
+            .blocks()
+            .iter()
+            .zip(BlockIndex::new(&updated).blocks())
+        {
+            assert_eq!(
+                (actual.range.clone(), actual.line),
+                (parsed.range.clone(), parsed.line)
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_single_edits_keep_ordered_duplicate_anchors() {
+        let mut index = BlockIndex::new("X\n\nX\n\nend");
+        let first = index.blocks()[0].id;
+        let end = index.blocks()[2].id;
+        index.update("Y\n\nX\n\nend");
+        assert_eq!(index.blocks()[1].id, first);
+        assert_eq!(index.blocks()[2].id, end);
+        assert_ne!(index.blocks()[0].id, first);
+
+        let mut index = BlockIndex::new("Y\n\nX\n\nend");
+        let second = index.blocks()[1].id;
+        index.update("X\n\nX\n\nend");
+        assert_eq!(index.blocks()[0].id, second);
+        assert_ne!(index.blocks()[1].id, second);
     }
 
     #[test]
