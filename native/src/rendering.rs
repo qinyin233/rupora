@@ -788,22 +788,10 @@ fn show_native_block_preview_with_context(
         };
     }
 
-    let styled_container = is_native_table_block(source) || is_native_quote_block(source);
-    let shown = styled_container.then(|| {
-        egui::Frame::new()
-            .fill(if is_native_quote_block(source) {
-                palette.accent_soft.gamma_multiply(0.42)
-            } else {
-                palette.code_bg.gamma_multiply(0.38)
-            })
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(if is_native_quote_block(source) { 6 } else { 8 })
-            .inner_margin(Margin::symmetric(14, 9))
-            .show(ui, |ui| {
-                show_text_projection_preview_with_context(ui, source, palette, references.clone())
-            })
-    });
-    let (rect, preview) = if let Some(shown) = shown {
+    let (rect, preview) = if let Some(frame) = text_block_frame(source, palette) {
+        let shown = frame.show(ui, |ui| {
+            show_text_projection_preview_with_context(ui, source, palette, references)
+        });
         (shown.response.rect, shown.inner)
     } else {
         let preview = show_text_projection_preview_with_context(ui, source, palette, references);
@@ -816,12 +804,26 @@ fn show_native_block_preview_with_context(
     }
 }
 
-pub(crate) fn is_native_table_block(source: &str) -> bool {
-    table::find_table(source, 0).is_some()
-}
-
-pub(crate) fn is_native_quote_block(source: &str) -> bool {
-    source.trim_start().starts_with('>')
+/// Keep editing, hit testing and preview on the same inner text width.
+pub(crate) fn text_block_frame(source: &str, palette: AppPalette) -> Option<egui::Frame> {
+    if source.trim_start().starts_with('>') {
+        // The projected quote marker already identifies this paragraph.
+        Some(
+            egui::Frame::new()
+                .fill(palette.canvas)
+                .inner_margin(Margin::symmetric(12, 6)),
+        )
+    } else if table::find_table(source, 0).is_some() {
+        Some(
+            egui::Frame::new()
+                .fill(palette.code_bg.gamma_multiply(0.38))
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(8)
+                .inner_margin(Margin::symmetric(14, 9)),
+        )
+    } else {
+        None
+    }
 }
 
 fn accessible_markdown_block_text(

@@ -27,8 +27,8 @@ use eframe::egui::{FontDefinitions, FontFamily};
 use eframe::{
     CreationContext, Frame, Storage,
     egui::{
-        self, Align, Button, CentralPanel, Color32, Context, Key, Layout, Margin, Panel, RichText,
-        ScrollArea, Stroke, TextEdit, Ui, Vec2, ViewportCommand,
+        self, Align, Button, CentralPanel, Context, Key, Layout, Margin, Panel, RichText,
+        ScrollArea, TextEdit, Ui, Vec2, ViewportCommand,
         text::{CCursor, CCursorRange},
     },
 };
@@ -46,6 +46,7 @@ use std::{
 const APP_STATE_KEY: &str = "rupora-native-state";
 const UI_EXPERIENCE_KEY: &str = "rupora-native-ui-experience";
 const CURRENT_UI_EXPERIENCE: u32 = 3;
+const TAB_STRIDE: f32 = 154.0; // 152 pt minimum tab and a 2 pt gap.
 
 fn restore_persisted_state(storage: Option<&dyn Storage>) -> PersistedState {
     let mut state: PersistedState = storage
@@ -356,7 +357,7 @@ impl RuporaApp {
             editor_surface: EditorSurface::default(),
             session: DocumentSession::default(),
             state,
-            status: "纯 Rust 原生内核已就绪".to_owned(),
+            status: String::new(),
             allow_close: false,
             discard_recovery_on_exit: false,
             recovery_store,
@@ -499,11 +500,13 @@ impl RuporaApp {
                 Ok(document) => {
                     self.status =
                         format!("已打开：{} · {}", path.display(), document.encoding.label());
+                    // Match the path stored in the session, including relative opens.
+                    let recent = document.path.clone().unwrap_or(path);
                     self.remove_initial_placeholder();
                     self.store_active_view_state();
                     self.session.insert(document);
                     self.restore_active_view_state();
-                    self.remember_recent(path);
+                    self.remember_recent(recent);
                 }
                 Err(error) => self.show_error("打开失败", &error),
             }
@@ -811,7 +814,12 @@ impl RuporaApp {
             return;
         }
         if self.session[index].dirty {
-            match prompt_to_save(&self.session[index].title()) {
+            let document = &self.session[index];
+            let name = document
+                .path
+                .as_deref()
+                .map_or_else(|| document.title(), |path| path.display().to_string());
+            match prompt_to_save(&name) {
                 MessageDialogResult::Yes => {
                     self.activate_document(index);
                     self.save_active(false);
@@ -1808,11 +1816,11 @@ impl RuporaApp {
                 match self.external_changes.resolve(
                     &mut self.session,
                     document_id,
-                    ExternalResolution::Relink(new_path.clone()),
+                    ExternalResolution::Relink(new_path),
                 ) {
                     Ok(result) => {
                         let conflicts = result.conflicts;
-                        self.remember_recent(new_path);
+                        self.remember_recent(result.path);
                         self.reconcile_reloaded_document(document_id);
                         self.status = if conflicts == 0 {
                             "已重新关联移动后的文件".to_owned()
@@ -2065,180 +2073,141 @@ impl RuporaApp {
         }
     }
 
-    fn navigation_rail(&mut self, root: &mut Ui) {
-        let palette = app_palette(self.state.dark);
-        Panel::left("workspace-rail")
-            .exact_size(64.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.sidebar)
-                    .inner_margin(Margin::symmetric(12, 14)),
-            )
-            .show(root, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                let (brand, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
-                ui.painter().text(
-                    brand.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "R",
-                    egui::FontId::proportional(27.0),
-                    palette.text,
-                );
-                ui.add_space(18.0);
-                let rail_button = |ui: &mut Ui, icon, selected, tooltip: &str| {
-                    ui.add(AppIconButton {
-                        icon,
-                        selected,
-                        palette,
-                        size: 40.0,
-                    })
-                    .on_hover_text(tooltip)
-                };
-                if rail_button(
-                    ui,
-                    AppIcon::Sidebar,
-                    self.state.show_sidebar,
-                    "文稿架：显示 / 隐藏文稿与文件夹",
-                )
-                .clicked()
-                {
-                    self.state.show_sidebar = !self.state.show_sidebar;
-                }
-                if rail_button(ui, AppIcon::Search, self.find_open, "查找文稿内容 · Ctrl+F")
-                    .clicked()
-                {
-                    self.find_open = !self.find_open;
-                    self.find_focus_requested = self.find_open;
-                }
-                ui.add_space(8.0);
-                if rail_button(ui, AppIcon::New, false, "新建文稿 · Ctrl+N").clicked() {
-                    self.execute(AppCommand::New);
-                }
-                if rail_button(ui, AppIcon::Folder, false, "打开 Markdown 文件 · Ctrl+O").clicked()
-                {
-                    self.execute(AppCommand::Open);
-                }
-                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    if rail_button(ui, AppIcon::Theme, false, "切换浅色 / 深色外观").clicked()
-                    {
-                        self.state.dark = !self.state.dark;
-                        apply_theme(ui.ctx(), self.state.dark);
-                    }
-                });
-            });
-    }
-
     fn top_bar(&mut self, root: &mut Ui) {
         let palette = app_palette(self.state.dark);
-        let document = self.session.active();
-        let title = document
-            .map(Document::title)
-            .unwrap_or_else(|| "RUPORA".to_owned());
-        let identity = document
-            .map(|document| {
-                if document.dirty {
-                    "有未保存的修改".to_owned()
-                } else if let Some(path) = document.path.as_deref() {
-                    path.parent()
-                        .map(|parent| parent.display().to_string())
-                        .unwrap_or_else(|| "已保存".to_owned())
-                } else {
-                    "开始新的文稿".to_owned()
-                }
-            })
-            .unwrap_or_else(|| "你的写作空间".to_owned());
-        let document_exists = document.is_some();
         Panel::top("toolbar")
-            .exact_size(76.0)
+            .exact_size(54.0)
             .frame(
                 egui::Frame::new()
                     .fill(palette.surface)
-                    .inner_margin(Margin::symmetric(24, 14)),
+                    .inner_margin(Margin::symmetric(14, 7)),
             )
             .show(root, |ui| {
-                let labelled_modes = ui.available_width() >= 720.0;
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.more_menu(ui);
-                    if ui
-                        .add_enabled(
-                            document_exists,
-                            icon_button_widget(AppIcon::Save, false, palette),
-                        )
-                        .on_hover_text("保存当前文稿 · Ctrl+S")
-                        .clicked()
-                    {
-                        self.execute(AppCommand::Save);
-                    }
+                let width = ui.available_width();
+                let labelled_modes =
+                    width >= 760.0 && (self.session.documents().len() <= 1 || width >= 920.0);
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if app_icon_button(
                         ui,
-                        AppIcon::Outline,
-                        self.state.show_outline,
-                        "显示 / 隐藏文稿大纲",
+                        AppIcon::Sidebar,
+                        self.state.show_sidebar,
+                        "显示或隐藏工作区与最近文件",
                         palette,
                     )
                     .clicked()
                     {
-                        self.state.show_outline = !self.state.show_outline;
+                        self.state.show_sidebar = !self.state.show_sidebar;
                     }
-                    ui.add_space(8.0);
-                    egui::Frame::new()
-                        .fill(palette.canvas)
-                        .corner_radius(8)
-                        .inner_margin(3)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                for (mode, icon, label) in [
-                                    (ViewMode::Preview, AppIcon::Read, "阅读"),
-                                    (ViewMode::Split, AppIcon::Split, "分栏"),
-                                    (ViewMode::Edit, AppIcon::Source, "源码"),
-                                    (ViewMode::Hybrid, AppIcon::Write, "写作"),
-                                ] {
-                                    let selected = self.state.view_mode == mode;
-                                    let response = if labelled_modes {
-                                        app_action_button(ui, icon, label, selected, palette, 76.0)
-                                    } else {
-                                        app_icon_button(ui, icon, selected, label, palette)
-                                    };
-                                    if response
-                                        .on_hover_text(format!("切换到{label}视图"))
-                                        .clicked()
-                                    {
-                                        self.execute(AppCommand::SetView(mode));
+                    if width >= 550.0 && self.session.active().is_some() {
+                        if app_icon_button(
+                            ui,
+                            AppIcon::New,
+                            false,
+                            &format!("新建文稿  {}", self.state.key_bindings.new_document),
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.execute(AppCommand::New);
+                        }
+                        if app_icon_button(
+                            ui,
+                            AppIcon::Folder,
+                            false,
+                            &format!("打开文件  {}", self.state.key_bindings.open_file),
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.execute(AppCommand::Open);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    // Reserve the actions first so long names scroll inside the
+                    // remaining width without pushing the view switcher away.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.more_menu(ui);
+                        if self.session.active().is_none() {
+                            return;
+                        }
+                        if width >= 550.0
+                            && app_icon_button(
+                                ui,
+                                AppIcon::Outline,
+                                self.state.show_outline,
+                                "显示或隐藏大纲",
+                                palette,
+                            )
+                            .clicked()
+                        {
+                            self.state.show_outline = !self.state.show_outline;
+                        }
+                        if app_icon_button(
+                            ui,
+                            AppIcon::Search,
+                            self.find_open,
+                            &format!("查找  {}", self.state.key_bindings.find),
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.find_open = !self.find_open;
+                            self.find_focus_requested = self.find_open;
+                        }
+                        if app_icon_button(
+                            ui,
+                            AppIcon::Save,
+                            false,
+                            &format!("保存文稿  {}", self.state.key_bindings.save),
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.execute(AppCommand::Save);
+                        }
+                        ui.add_space(9.0);
+                        egui::Frame::new()
+                            .fill(palette.canvas)
+                            .corner_radius(8)
+                            .inner_margin(2)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 1.0;
+                                    for (mode, icon, label) in [
+                                        (ViewMode::Preview, AppIcon::Read, "阅读"),
+                                        (ViewMode::Split, AppIcon::Split, "分栏"),
+                                        (ViewMode::Edit, AppIcon::Source, "源码"),
+                                        (ViewMode::Hybrid, AppIcon::Write, "写作"),
+                                    ] {
+                                        let selected = self.state.view_mode == mode;
+                                        let response = if labelled_modes {
+                                            app_action_button(
+                                                ui, icon, label, selected, palette, 74.0,
+                                            )
+                                            .on_hover_text(format!("切换到{label}视图"))
+                                        } else {
+                                            app_icon_button(ui, icon, selected, label, palette)
+                                        };
+                                        if response.clicked() {
+                                            self.execute(AppCommand::SetView(mode));
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
-                    ui.add_space(12.0);
-                    let identity_width = ui.available_width().max(32.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(identity_width, 46.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_min_size(Vec2::new(identity_width, 46.0));
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&title)
-                                        .size(17.0)
-                                        .strong()
-                                        .color(palette.text),
-                                )
-                                .halign(Align::Min)
-                                .truncate(),
-                            )
-                            .on_hover_text(&title);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&identity).size(12.0).color(palette.secondary),
-                                )
-                                .halign(Align::Min)
-                                .truncate(),
-                            )
-                            .on_hover_text(&identity);
-                        },
-                    );
+                        ui.add_space(10.0);
+                        let count = self.session.documents().len();
+                        if count > 1 && ui.available_width() + 2.0 < count as f32 * TAB_STRIDE {
+                            self.document_menu(ui, palette);
+                        }
+                        ui.allocate_ui_with_layout(
+                            ui.available_size(),
+                            Layout::top_down(Align::Min),
+                            |ui| self.editor_tabs(ui),
+                        );
+                    });
                 });
             });
     }
@@ -2255,21 +2224,39 @@ impl RuporaApp {
         let response = app_icon_button(ui, AppIcon::More, false, "更多操作与设置", palette);
         egui::Popup::menu(&response).width(248.0).show(|ui| {
             Self::compact_menu_contents(ui, "more-menu-scroll", |ui| {
-                ui.label(RichText::new("全部操作").small().color(palette.secondary));
-                ui.separator();
-                if ui.button("新建").on_hover_text("Ctrl+N").clicked() {
+                if ui
+                    .button("新建")
+                    .on_hover_text(&self.state.key_bindings.new_document)
+                    .clicked()
+                {
                     self.execute(AppCommand::New);
                 }
-                if ui.button("打开").on_hover_text("Ctrl+O").clicked() {
+                if ui
+                    .button("打开")
+                    .on_hover_text(&self.state.key_bindings.open_file)
+                    .clicked()
+                {
                     self.execute(AppCommand::Open);
                 }
-                if ui.button("文件夹").on_hover_text("Ctrl+Shift+O").clicked() {
+                if ui
+                    .button("文件夹")
+                    .on_hover_text(&self.state.key_bindings.open_folder)
+                    .clicked()
+                {
                     self.execute(AppCommand::OpenFolder);
                 }
-                if ui.button("保存").on_hover_text("Ctrl+S").clicked() {
+                if ui
+                    .button("保存")
+                    .on_hover_text(&self.state.key_bindings.save)
+                    .clicked()
+                {
                     self.execute(AppCommand::Save);
                 }
-                if ui.button("另存为").on_hover_text("Ctrl+Shift+S").clicked() {
+                if ui
+                    .button("另存为")
+                    .on_hover_text(&self.state.key_bindings.save_as)
+                    .clicked()
+                {
                     self.execute(AppCommand::SaveAs);
                 }
                 if ui.button("另存为 UTF-8…").clicked() {
@@ -2278,7 +2265,7 @@ impl RuporaApp {
                 let can_undo = self.session.active().is_some_and(Document::can_undo);
                 if ui
                     .add_enabled(can_undo, Button::new("撤销"))
-                    .on_hover_text("Ctrl+Z")
+                    .on_hover_text(&self.state.key_bindings.undo)
                     .clicked()
                 {
                     self.execute(AppCommand::Undo);
@@ -2286,7 +2273,7 @@ impl RuporaApp {
                 let can_redo = self.session.active().is_some_and(Document::can_redo);
                 if ui
                     .add_enabled(can_redo, Button::new("重做"))
-                    .on_hover_text("Ctrl+Shift+Z / Ctrl+Y")
+                    .on_hover_text(&self.state.key_bindings.redo)
                     .clicked()
                 {
                     self.execute(AppCommand::Redo);
@@ -2458,11 +2445,19 @@ impl RuporaApp {
                         });
                     });
                 });
-                if ui.button("查找").on_hover_text("Ctrl+F").clicked() {
+                if ui
+                    .button("查找")
+                    .on_hover_text(&self.state.key_bindings.find)
+                    .clicked()
+                {
                     self.find_open = true;
                     self.find_focus_requested = true;
                 }
-                if ui.button("命令").on_hover_text("Ctrl+Shift+P").clicked() {
+                if ui
+                    .button("命令")
+                    .on_hover_text(&self.state.key_bindings.command_palette)
+                    .clicked()
+                {
                     self.command_palette_open = true;
                     self.command_focus_requested = true;
                 }
@@ -2770,8 +2765,6 @@ impl RuporaApp {
         let outline_width = if self.state.show_outline { 160.0 } else { 0.0 };
         let maximum_width =
             (root.available_width() - editor_width - outline_width).clamp(180.0, 320.0);
-        let mut activate = None;
-        let mut close = None;
         let mut open_path = None;
         let mut refresh_workspace = false;
         let mut close_workspace = false;
@@ -2782,150 +2775,14 @@ impl RuporaApp {
             .resizable(true)
             .frame(
                 egui::Frame::new()
-                    .fill(palette.canvas)
-                    .inner_margin(Margin::symmetric(14, 22)),
+                    .fill(palette.sidebar)
+                    .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(root, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("文稿")
-                            .size(20.0)
-                            .strong()
-                            .color(palette.text),
-                    );
-                    ui.label(
-                        RichText::new(self.session.documents().len().to_string())
-                            .size(12.0)
-                            .color(palette.secondary),
-                    );
-                });
-                ui.add_space(18.0);
-                if app_action_button(
-                    ui,
-                    AppIcon::Write,
-                    "新建文稿",
-                    true,
-                    palette,
-                    ui.available_width(),
-                )
-                .on_hover_text("Ctrl+N")
-                .clicked()
-                {
-                    self.new_document();
-                }
-                ui.add_space(20.0);
                 ScrollArea::vertical()
                     .id_salt("document-shelf")
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("打开的文稿")
-                                .size(12.0)
-                                .color(palette.secondary),
-                        );
-                        ui.add_space(8.0);
-                        for (index, document) in self.session.documents().iter().enumerate() {
-                            let selected = self.session.active_id() == Some(document.id());
-                            let row = egui::Frame::new()
-                                .fill(if selected {
-                                    palette.surface
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .corner_radius(6)
-                                .inner_margin(Margin::symmetric(6, 5))
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.horizontal(|ui| {
-                                        let (marker, _) = ui.allocate_exact_size(
-                                            Vec2::new(18.0, 28.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        if document.dirty {
-                                            ui.painter().circle_filled(
-                                                marker.center(),
-                                                3.0,
-                                                palette.accent,
-                                            );
-                                        } else {
-                                            paint_app_icon(
-                                                ui.painter(),
-                                                egui::Rect::from_center_size(
-                                                    marker.center(),
-                                                    Vec2::splat(16.0),
-                                                ),
-                                                AppIcon::File,
-                                                if selected {
-                                                    palette.accent
-                                                } else {
-                                                    palette.secondary
-                                                },
-                                            );
-                                        }
-                                        let title = document.title();
-                                        let title_width = (ui.available_width() - 29.0).max(24.0);
-                                        let response = ui
-                                            .add_sized(
-                                                [title_width, 28.0],
-                                                Button::new("")
-                                                    .left_text(
-                                                        RichText::new(&title)
-                                                            .size(13.0)
-                                                            .color(palette.text),
-                                                    )
-                                                    .frame(false)
-                                                    .truncate(),
-                                            )
-                                            .on_hover_text(format!(
-                                                "{}\n{}",
-                                                title,
-                                                document
-                                                    .path
-                                                    .as_deref()
-                                                    .map(Path::display)
-                                                    .map(|display| display.to_string())
-                                                    .unwrap_or_else(|| "尚未保存".to_owned())
-                                            ));
-                                        response.widget_info(|| {
-                                            egui::WidgetInfo::selected(
-                                                egui::WidgetType::Button,
-                                                ui.is_enabled(),
-                                                selected,
-                                                &title,
-                                            )
-                                        });
-                                        if response.clicked() {
-                                            activate = Some(index);
-                                        }
-                                        if ui
-                                            .add(AppIconButton {
-                                                icon: AppIcon::Close,
-                                                selected: false,
-                                                palette,
-                                                size: 24.0,
-                                            })
-                                            .on_hover_text(format!("关闭 {title}"))
-                                            .clicked()
-                                        {
-                                            close = Some(index);
-                                        }
-                                    });
-                                });
-                            if selected {
-                                let rect = row.response.rect;
-                                ui.painter().rect_filled(
-                                    egui::Rect::from_center_size(
-                                        egui::pos2(rect.left(), rect.center().y),
-                                        Vec2::new(2.0, 18.0),
-                                    ),
-                                    1.0,
-                                    palette.accent,
-                                );
-                            }
-                            ui.add_space(2.0);
-                        }
-                        ui.add_space(22.0);
-                        ui.label(RichText::new("文件夹").size(12.0).color(palette.secondary));
-                        ui.add_space(8.0);
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         if let Some(workspace) = self.workspace.as_ref() {
                             ui.horizontal(|ui| {
                                 let root_name = workspace
@@ -2936,7 +2793,7 @@ impl RuporaApp {
                                         workspace.root.as_os_str().to_string_lossy()
                                     });
                                 ui.add_sized(
-                                    [(ui.available_width() - 61.0).max(24.0), 28.0],
+                                    [(ui.available_width() - 64.0).max(24.0), 28.0],
                                     egui::Label::new(RichText::new(root_name).strong().size(13.0))
                                         .halign(Align::Min)
                                         .truncate(),
@@ -2980,34 +2837,51 @@ impl RuporaApp {
                             palette,
                             ui.available_width(),
                         )
-                        .on_hover_text("Ctrl+Shift+O")
+                        .on_hover_text(&self.state.key_bindings.open_folder)
                         .clicked()
                         {
                             open_folder = true;
                         }
-                        if !self.state.recent_files.is_empty() {
-                            ui.add_space(22.0);
+                        let mut recent = self
+                            .state
+                            .recent_files
+                            .iter()
+                            .filter(|path| {
+                                !self
+                                    .session
+                                    .documents()
+                                    .iter()
+                                    .any(|open| open.path.as_ref() == Some(*path))
+                            })
+                            .take(6)
+                            .peekable();
+                        if recent.peek().is_some() {
+                            ui.add_space(20.0);
                             ui.label(
                                 RichText::new("最近打开")
                                     .size(12.0)
                                     .color(palette.secondary),
                             );
-                            ui.add_space(8.0);
-                            for path in self.state.recent_files.iter().take(6) {
+                            ui.add_space(5.0);
+                            for path in recent {
                                 let name = path
                                     .file_name()
                                     .map(|name| name.to_string_lossy())
                                     .unwrap_or_else(|| path.as_os_str().to_string_lossy());
-                                if app_action_button(
+                                let recent_file = app_action_button(
                                     ui,
                                     AppIcon::File,
                                     &name,
                                     false,
                                     palette,
                                     ui.available_width(),
-                                )
-                                .on_hover_text(path.display().to_string())
-                                .clicked()
+                                );
+                                ui.ctx().accesskit_node_builder(recent_file.id, |node| {
+                                    node.set_description(path.display().to_string());
+                                });
+                                if recent_file
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
                                 {
                                     open_path = Some(path.clone());
                                 }
@@ -3015,12 +2889,6 @@ impl RuporaApp {
                         }
                     });
             });
-        if let Some(index) = activate {
-            self.activate_document(index);
-        }
-        if let Some(index) = close {
-            self.close_document(index);
-        }
         if close_workspace {
             self.workspace = None;
             self.state.workspace_root = None;
@@ -3046,7 +2914,7 @@ impl RuporaApp {
         let headings = self
             .session
             .active()
-            .map(|document| document.analysis.headings.clone())
+            .map(|document| document.analysis.headings.as_slice())
             .unwrap_or_default();
 
         let mut jump_to_line = None;
@@ -3064,8 +2932,7 @@ impl RuporaApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette.surface)
-                    .inner_margin(Margin::symmetric(16, 18))
-                    .stroke(Stroke::new(0.5, palette.border)),
+                    .inner_margin(Margin::symmetric(16, 16)),
             )
             .show(root, |ui| {
                 ui.label(
@@ -3074,20 +2941,17 @@ impl RuporaApp {
                         .strong()
                         .color(palette.text),
                 );
-                ui.add_space(4.0);
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 if headings.is_empty() {
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("文档结构将在这里显示").color(palette.secondary));
                     ui.label(
-                        RichText::new("在正文中添加标题，即可快速跳转。")
+                        RichText::new("添加标题后可在这里跳转")
                             .small()
                             .color(palette.secondary),
                     );
                 } else {
                     ScrollArea::vertical().show(ui, |ui| {
                         for heading in headings {
-                            if outline_row(ui, &heading) {
+                            if outline_row(ui, heading, palette) {
                                 jump_to_line = Some(heading.line);
                             }
                         }
@@ -3099,68 +2963,102 @@ impl RuporaApp {
         }
     }
 
-    fn editor_tabs(&mut self, root: &mut Ui) {
-        if self.session.documents().len() <= 1 {
-            return;
+    fn document_menu(&mut self, ui: &mut Ui, palette: AppPalette) {
+        let response = app_icon_button(ui, AppIcon::ChevronDown, false, "所有文稿", palette);
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_label("所有文稿"));
+        let mut activate = None;
+        egui::Popup::menu(&response).width(248.0).show(|ui| {
+            Self::compact_menu_contents(ui, "document-menu-scroll", |ui| {
+                for (index, document) in self.session.documents().iter().enumerate() {
+                    let selected = self.session.active_id() == Some(document.id());
+                    let mut label = document.title();
+                    if document.dirty {
+                        label.push_str("  •");
+                    }
+                    let path = document.path.as_deref();
+                    if let Some(folder) = path.and_then(Path::parent).and_then(Path::file_name) {
+                        label.push_str("    ");
+                        label.push_str(&folder.to_string_lossy());
+                    }
+                    let item = ui.add(Button::selectable(selected, label));
+                    if item.gained_focus() {
+                        item.scroll_to_me(None);
+                    }
+                    if item.clicked() {
+                        activate = Some(index);
+                        ui.close();
+                    }
+                    if let Some(path) = path {
+                        ui.ctx().accesskit_node_builder(item.id, |node| {
+                            node.set_description(path.display().to_string());
+                        });
+                        item.on_hover_ui(|ui| {
+                            ui.label(path.display().to_string());
+                        });
+                    }
+                }
+            });
+        });
+        if let Some(index) = activate {
+            self.activate_document(index);
         }
-        let tabs = self
-            .session
-            .documents()
-            .iter()
-            .map(|document| (document.title(), document.dirty))
-            .collect::<Vec<_>>();
+    }
+
+    fn editor_tabs(&mut self, ui: &mut Ui) {
         let palette = app_palette(self.state.dark);
+        let count = self.session.documents().len();
         let mut activate = None;
         let mut close = None;
-        Panel::top("editor-tabs")
-            .exact_size(44.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.surface)
-                    .inner_margin(Margin::symmetric(14, 3)),
-            )
-            .show(root, |ui| {
-                let reveal_key = ui.id().with("visible-active-tab");
-                let active_layout = (self.session.active_id(), ui.available_width().to_bits());
-                let reveal_active = ui.data_mut(|data| {
-                    let previous = data.get_temp::<(Option<u64>, u32)>(reveal_key);
-                    data.insert_temp(reveal_key, active_layout);
-                    previous != Some(active_layout)
+        let reveal_key = ui.id().with("visible-active-tab");
+        let active_layout = (
+            self.session.active_id(),
+            ui.available_width().to_bits(),
+            count,
+        );
+        let reveal_active = ui.data_mut(|data| {
+            let previous = data.get_temp::<(Option<u64>, u32, usize)>(reveal_key);
+            data.insert_temp(reveal_key, active_layout);
+            previous != Some(active_layout)
+        });
+        let width = ui.available_width();
+        // Fit a whole number of tabs, including the close targets, before
+        // overflowing. Recompute on close even when the active ID is unchanged.
+        let slots = ((width + 2.0) / TAB_STRIDE)
+            .floor()
+            .min(count as f32)
+            .max(1.0);
+        let tab_width =
+            ((width + 2.0) / slots - 2.0)
+                .floor()
+                .min(if count == 1 { 264.0 } else { 210.0 });
+        ScrollArea::horizontal()
+            .id_salt("editor-tabs-scroll")
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (index, document) in self.session.documents().iter().enumerate() {
+                        let selected = self.session.active_id() == Some(document.id());
+                        let tab = document_tab(
+                            ui,
+                            &document.title(),
+                            document.path.as_deref(),
+                            document.dirty,
+                            selected,
+                            palette,
+                            tab_width,
+                        );
+                        if tab.activate {
+                            activate = Some(index);
+                        }
+                        if tab.close {
+                            close = Some(index);
+                        }
+                        if selected && reveal_active {
+                            tab.response.scroll_to_me(None);
+                        }
+                    }
                 });
-                let tab_width = (ui.available_width() * 0.3).clamp(160.0, 240.0);
-                ScrollArea::horizontal()
-                    .id_salt("editor-tabs-scroll")
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for (index, (title, dirty)) in tabs.iter().enumerate() {
-                                let selected = self.session.active_index() == Some(index);
-                                let tab =
-                                    document_tab(ui, title, *dirty, selected, palette, tab_width);
-                                if tab.activate {
-                                    activate = Some(index);
-                                }
-                                if tab.close {
-                                    close = Some(index);
-                                }
-                                if selected && reveal_active {
-                                    tab.response.scroll_to_me(Some(Align::Center));
-                                }
-                            }
-                            ui.add_space(5.0);
-                            if app_icon_button(
-                                ui,
-                                AppIcon::New,
-                                false,
-                                "新建文稿 · Ctrl+N",
-                                palette,
-                            )
-                            .clicked()
-                            {
-                                self.new_document();
-                            }
-                        });
-                    });
             });
         if let Some(index) = activate {
             self.activate_document(index);
@@ -3176,58 +3074,20 @@ impl RuporaApp {
             .frame(egui::Frame::new().fill(palette.surface))
             .show(root, |ui| {
                 let Some(index) = self.session.active_index() else {
-                    let gutter = (ui.available_width() * 0.12).clamp(24.0, 96.0);
-                    ui.add_space((ui.available_height() * 0.18).min(100.0));
-                    ui.horizontal(|ui| {
-                        ui.add_space(gutter);
-                        ui.vertical(|ui| {
-                            ui.set_max_width((ui.available_width() - gutter).max(100.0));
-                            ui.label(
-                                RichText::new("留一页给想法")
-                                    .size(30.0)
-                                    .strong()
-                                    .color(palette.text),
-                            );
-                            ui.add_space(12.0);
-                            ui.label(
-                                RichText::new("从一段文字开始，或打开已有的文稿。")
-                                    .size(15.0)
-                                    .color(palette.secondary),
-                            );
-                            ui.add_space(28.0);
-                            if app_action_button(
-                                ui,
-                                AppIcon::Write,
-                                "新建文稿",
-                                true,
-                                palette,
-                                180.0,
-                            )
-                            .on_hover_text("Ctrl+N")
+                    ui.add_space((ui.available_height() * 0.2).min(120.0));
+                    ui.vertical_centered(|ui| {
+                        if app_action_button(ui, AppIcon::New, "新建文稿", true, palette, 160.0)
+                            .on_hover_text(&self.state.key_bindings.new_document)
                             .clicked()
-                            {
-                                self.execute(AppCommand::New);
-                            }
-                            if app_action_button(
-                                ui,
-                                AppIcon::Folder,
-                                "打开 Markdown 文件",
-                                false,
-                                palette,
-                                220.0,
-                            )
-                            .on_hover_text("Ctrl+O")
+                        {
+                            self.execute(AppCommand::New);
+                        }
+                        if app_action_button(ui, AppIcon::Folder, "打开文件", false, palette, 160.0)
+                            .on_hover_text(&self.state.key_bindings.open_file)
                             .clicked()
-                            {
-                                self.execute(AppCommand::Open);
-                            }
-                            ui.add_space(24.0);
-                            ui.label(
-                                RichText::new("Ctrl+N 新建   Ctrl+O 打开   Ctrl+Shift+P 命令")
-                                    .size(12.0)
-                                    .color(palette.secondary),
-                            );
-                        });
+                        {
+                            self.execute(AppCommand::Open);
+                        }
                     });
                     return;
                 };
@@ -3373,95 +3233,36 @@ impl RuporaApp {
     }
 
     fn status_bar(&mut self, root: &mut Ui) {
-        let document_info = self
-            .session
-            .active()
-            .map(|document| {
-                format!(
-                    "{} 字符 · {} 词 · {} 行 · {} · {}",
-                    document.analysis.characters,
-                    document.analysis.words,
-                    document.analysis.lines,
-                    document.encoding.label(),
-                    document.line_ending.label()
-                )
-            })
-            .unwrap_or_default();
-
         let palette = app_palette(self.state.dark);
-        let source_mode = self.state.view_mode == ViewMode::Edit;
-        let mut toggle_source_mode = false;
         Panel::bottom("status")
-            .exact_size(30.0)
+            .exact_size(28.0)
             .frame(
                 egui::Frame::new()
                     .fill(palette.surface)
-                    .inner_margin(Margin::symmetric(24, 2)),
+                    .inner_margin(Margin::symmetric(20, 2)),
             )
             .show(root, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(AppIconButton {
-                            icon: AppIcon::Source,
-                            selected: source_mode,
-                            palette,
-                            size: 24.0,
-                        })
-                        .on_hover_text(if source_mode {
-                            "返回所见即所得模式"
-                        } else {
-                            "切换到 Markdown 源码模式"
-                        })
-                        .clicked()
-                    {
-                        toggle_source_mode = true;
+                    let caption =
+                        |text: &str| RichText::new(text).size(12.0).color(palette.secondary);
+                    if let Some(document) = self.session.active() {
+                        let analysis = &document.analysis;
+                        let info = format!(
+                            "{} 字符    {} 行    {}    {}",
+                            analysis.characters,
+                            analysis.lines,
+                            document.encoding.label(),
+                            document.line_ending.label()
+                        );
+                        ui.add(egui::Label::new(caption(&info)).truncate())
+                            .on_hover_text(format!("{} 词    {info}", analysis.words));
                     }
-                    ui.separator();
-                    let info_width = (ui.available_width() * 0.48).min(360.0);
-                    ui.add_sized(
-                        [info_width, 24.0],
-                        egui::Label::new(
-                            RichText::new(&document_info)
-                                .size(12.0)
-                                .color(palette.secondary),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&document_info);
-                    let status_width = ui.available_width().max(0.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(status_width, 24.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_min_width(status_width);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.status)
-                                        .size(12.0)
-                                        .color(palette.secondary),
-                                )
-                                .halign(Align::Min)
-                                .truncate(),
-                            )
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(caption(&self.status)).truncate())
                             .on_hover_text(&self.status);
-                        },
-                    );
+                    });
                 });
             });
-        if toggle_source_mode {
-            let next_mode = if source_mode {
-                ViewMode::Hybrid
-            } else {
-                ViewMode::Edit
-            };
-            self.execute(AppCommand::SetView(next_mode));
-            self.status = if next_mode == ViewMode::Edit {
-                "已切换到 Markdown 源码模式"
-            } else {
-                "已返回所见即所得模式"
-            }
-            .to_owned();
-        }
     }
 
     /// Returns whether this call already sent an explicit Close command.
@@ -3666,8 +3467,6 @@ impl eframe::App for RuporaApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
         let completing_shell_barrier = self.ordered_shell_pending;
-        self.navigation_rail(ui);
-        self.sidebar(ui);
         self.top_bar(ui);
         self.find_bar(ui);
         self.command_palette(ui);
@@ -3677,8 +3476,8 @@ impl eframe::App for RuporaApp {
         self.table_editor_window(ui);
         self.external_change_bar(ui);
         self.status_bar(ui);
+        self.sidebar(ui);
         self.outline(ui);
-        self.editor_tabs(ui);
         self.editor(ui);
         if completing_shell_barrier {
             self.ordered_shell_pending = false;

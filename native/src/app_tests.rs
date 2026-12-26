@@ -2040,27 +2040,27 @@ fn split_document_surfaces_start_at_the_same_height() {
 }
 
 #[test]
-fn workspace_identity_and_status_stay_left_aligned_at_different_widths() {
-    fn collect(shape: &egui::Shape, positions: &mut Vec<(String, f32)>) {
-        match shape {
-            egui::Shape::Text(text) => positions.push((text.galley.job.text.clone(), text.pos.x)),
-            egui::Shape::Vec(shapes) => {
-                for shape in shapes {
-                    collect(shape, positions);
-                }
-            }
-            _ => {}
-        }
-    }
-    for width in [820.0, 1440.0] {
+fn workspace_keeps_one_document_identity_and_one_switch_per_view() {
+    use egui::accesskit::{Role, Toggled};
+
+    for (width, dark) in [(520.0, false), (820.0, true), (1440.0, false)] {
         let directory = tempfile::tempdir().unwrap();
         let mut app = isolated_app(directory.path());
         app.new_document();
+        let title = "长文稿标题与中文测试🙂边界上的文字不能挤掉关闭和视图按钮.md";
+        let path = directory.path().join(title);
+        app.session[0].path = Some(path.clone());
+        app.session[0].dirty = true;
+        app.state.recent_files.push(path.clone());
+        let recent = ["甲", "乙"].map(|folder| directory.path().join(folder).join("README.md"));
+        app.state.recent_files.extend(recent.clone());
+        app.state.dark = dark;
         app.status = "已保存".to_owned();
-        let title = app.session[0].title();
         let context = Context::default();
+        context.enable_accesskit();
         install_fonts(&context);
-        apply_theme(&context, false);
+        apply_theme(&context, dark);
+        let mut remaining = egui::Rect::NOTHING;
         let output = context.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -2072,24 +2072,295 @@ fn workspace_identity_and_status_stay_left_aligned_at_different_widths() {
             |ui| {
                 app.top_bar(ui);
                 app.status_bar(ui);
+                remaining = ui.available_rect_before_wrap();
+                app.sidebar(ui);
             },
         );
-        let mut positions = Vec::new();
-        for shape in output.shapes {
-            collect(&shape.shape, &mut positions);
-        }
-        for label in [&title, "开始新的文稿", "已保存"] {
-            let x = positions
+        assert!(
+            remaining.top() <= 56.0 && remaining.height() >= 474.0,
+            "{remaining:?}"
+        );
+        let update = output.platform_output.accesskit_update.unwrap();
+        let buttons = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .filter(|node| node.role() == Role::Button)
+            .collect::<Vec<_>>();
+        let button = |name: &str| {
+            let matches = buttons
                 .iter()
-                .find(|(text, _)| text == label)
-                .expect("shell label must be visible")
-                .1;
-            assert!(
-                (x - 24.0).abs() <= 1.0,
-                "width={width}: {label:?} starts at {x}, expected the left inset"
+                .filter(|node| node.label() == Some(name))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                matches.len(),
+                1,
+                "{width} {name} {:?}",
+                buttons.iter().map(|n| n.label()).collect::<Vec<_>>()
+            );
+            *matches[0]
+        };
+        for mode in ["写作", "源码", "分栏", "阅读"] {
+            assert_eq!(
+                button(mode).toggled(),
+                Some(if mode == "写作" {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+            );
+        }
+        assert_eq!(
+            buttons
+                .iter()
+                .filter(|n| n.label().is_some_and(|l| l.starts_with(title)))
+                .count(),
+            1
+        );
+        let descriptions = buttons
+            .iter()
+            .filter(|node| node.label() == Some("README.md"))
+            .filter_map(|node| node.description())
+            .collect::<Vec<_>>();
+        assert_eq!(descriptions.len(), recent.len());
+        for file in recent {
+            assert!(descriptions.contains(&file.to_string_lossy().as_ref()));
+        }
+        let active = button(&format!("{title}，未保存")).bounds().unwrap();
+        let close = button(&format!("关闭 {}", path.display()))
+            .bounds()
+            .unwrap();
+        let modes = button("写作").bounds().unwrap();
+        assert!(
+            active.x1 <= close.x0 && close.x1 <= modes.x0,
+            "{width} {active:?}, {close:?}, {modes:?}"
+        );
+        assert!(button("更多操作").bounds().unwrap().x1 <= f64::from(width));
+        assert!(
+            !update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("开始新的文稿"))
+        );
+        let status = update
+            .nodes
+            .iter()
+            .find_map(|(_, n)| (n.value() == Some("已保存")).then(|| n.bounds().unwrap()))
+            .unwrap();
+        assert!((status.x0 - 20.0).abs() < 1.1, "{status:?}");
+    }
+}
+
+#[test]
+fn toolbar_switches_views_and_closes_only_the_intended_document() {
+    use egui::accesskit::{Role, Toggled};
+    fn frame(
+        app: &mut RuporaApp,
+        ctx: &Context,
+        events: Vec<egui::Event>,
+    ) -> egui::accesskit::TreeUpdate {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 560.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.top_bar(ui),
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+    }
+    fn click(app: &mut RuporaApp, ctx: &Context, label: &str) {
+        let tree = frame(app, ctx, vec![]);
+        let bounds = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() == Role::Button && node.label() == Some(label))
+                    .then(|| node.bounds().unwrap())
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let pos = egui::pos2(
+            (bounds.x0 + bounds.x1) as f32 / 2.0,
+            (bounds.y0 + bounds.y1) as f32 / 2.0,
+        );
+        for pressed in [true, false] {
+            frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
             );
         }
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    apply_theme(&ctx, false);
+    let paths = ["甲", "乙"].map(|folder| dir.path().join(folder).join("README.md"));
+    for path in &paths {
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(path, "正文🙂").unwrap();
+    }
+    let alias = dir
+        .path()
+        .join("乙")
+        .join("..")
+        .join("甲")
+        .join("README.md");
+    app.open_paths([alias, paths[1].clone()]);
+    let paths = [0, 1].map(|index| app.session[index].path.clone().unwrap());
+    assert_eq!(app.state.recent_files, [paths[1].clone(), paths[0].clone()]);
+    app.activate_document(1);
+    let id = app.session[1].id();
+    for (label, mode) in [
+        ("源码", ViewMode::Edit),
+        ("分栏", ViewMode::Split),
+        ("阅读", ViewMode::Preview),
+        ("写作", ViewMode::Hybrid),
+    ] {
+        click(&mut app, &ctx, label);
+        assert_eq!(app.state.view_mode, mode);
+        let tree = frame(&mut app, &ctx, vec![]);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label)
+                    && node.toggled() == Some(Toggled::True))
+        );
+        assert_eq!(app.session.active_id(), Some(id));
+        assert_eq!(app.session[1].content, "正文🙂");
+    }
+    click(&mut app, &ctx, &format!("关闭 {}", paths[0].display()));
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.session.active_id(), Some(id));
+    click(&mut app, &ctx, &format!("关闭 {}", paths[1].display()));
+    assert!(app.session.get(id).is_none());
+    assert!(app.session.active().unwrap().path.is_none());
+    for path in &paths {
+        assert_eq!(fs::read_to_string(path).unwrap(), "正文🙂");
+    }
+    app.open_paths(paths.clone());
+    for _ in 0..6 {
+        app.new_document();
+    }
+    click(&mut app, &ctx, "所有文稿");
+    frame(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, "README.md    甲");
+    assert_eq!(app.session.active().unwrap().path.as_ref(), Some(&paths[0]));
+}
+
+#[test]
+fn tab_reveals_an_overflowed_close_button_before_enter_closes_its_document() {
+    use egui::accesskit::{Role, TreeUpdate};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    for _ in 0..12 {
+        app.new_document();
+    }
+    app.activate_document(0);
+    app.execute(AppCommand::SetView(ViewMode::Preview));
+    let active = app.session.active_id();
+    let mut expected: Vec<_> = app.session.documents().iter().map(Document::id).collect();
+    expected.remove(4);
+    let title = app.session[4].title();
+    let close = format!("关闭 {title}");
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    apply_theme(&ctx, false);
+    let mut time = 0.0;
+    let mut frame = |app: &mut RuporaApp, events| {
+        time += 1.0; // Let animated scroll targets settle between keystrokes.
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820.0, 560.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| app.top_bar(ui),
+        )
+    };
+    let key = |key, pressed| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let bounds = |tree: &TreeUpdate, label: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .1
+            .bounds()
+            .unwrap()
+    };
+    let initial = frame(&mut app, vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(bounds(&initial, &title).x0 > bounds(&initial, "写作").x0);
+    for _ in 0..48 {
+        frame(&mut app, vec![key(Key::Tab, true)]);
+        frame(&mut app, vec![key(Key::Tab, false)]);
+        let output = frame(&mut app, vec![]);
+        let tree = output.platform_output.accesskit_update.unwrap();
+        if !tree
+            .nodes
+            .iter()
+            .any(|(id, node)| *id == tree.focus && node.label() == Some(close.as_str()))
+        {
+            continue;
+        }
+        let name = bounds(&tree, &title);
+        let button = bounds(&tree, &close);
+        let visible = output.shapes.iter().any(|shape| {
+            let clip = shape.clip_rect;
+            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == title)
+                && f64::from(clip.left()) <= name.x0
+                && button.x1 <= f64::from(clip.right())
+        });
+        assert_eq!(app.session.active_id(), active);
+        frame(&mut app, vec![key(Key::Enter, true)]);
+        let mut repeated = key(Key::Enter, true);
+        if let egui::Event::Key { repeat, .. } = &mut repeated {
+            *repeat = true;
+        }
+        frame(&mut app, vec![repeated]);
+        frame(&mut app, vec![key(Key::Enter, false)]);
+        assert_eq!(app.session.active_id(), active);
+        assert_eq!(
+            app.session
+                .documents()
+                .iter()
+                .map(Document::id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(visible, "Enter closed a hidden tab: {name:?}, {button:?}");
+        return;
+    }
+    panic!("Tab never reached {close}");
 }
 
 #[test]
@@ -2171,7 +2442,7 @@ fn full_audit_activating_an_overflowed_tab_reveals_its_title() {
                     )),
                     ..Default::default()
                 },
-                |ui| app.editor_tabs(ui),
+                |ui| app.top_bar(ui),
             );
             found |= output
                 .shapes

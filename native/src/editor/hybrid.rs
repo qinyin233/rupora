@@ -836,9 +836,6 @@ impl EditorSurface {
                                                     .map(str::to_owned);
                                             let frame = hybrid_editor_frame(&original_block, palette);
                                             let mut pending_scroll_rect = None;
-                                            if !block_is_code {
-                                                ui.add_space(6.0);
-                                            }
                                             let editor_frame = frame.show(ui, |ui| {
                                                 if !block_is_code {
                                                     ui.set_min_height(WYSIWYG_BODY_LINE_HEIGHT);
@@ -1405,9 +1402,6 @@ impl EditorSurface {
                                                     ));
                                                 }
                                             });
-                                            if !block_is_code {
-                                                ui.add_space(6.0);
-                                            }
                                             active_editor_rect = Some(editor_frame.response.rect);
                                             if pending_local_cursor.is_some() {
                                                 let target = pending_scroll_rect.unwrap_or(editor_frame.response.rect);
@@ -1429,13 +1423,7 @@ impl EditorSurface {
                                                 }
                                             }
                                         } else {
-                                            if !block_is_code {
-                                                ui.add_space(6.0);
-                                            }
                                             let preview = prepared_block.show(ui);
-                                            if !block_is_code {
-                                                ui.add_space(6.0);
-                                            }
                                             let activation_id =
                                                 ui.make_persistent_id(("activate-block", block.id));
                                             let response = ui
@@ -1725,19 +1713,7 @@ impl EditorSurface {
 fn hybrid_editor_frame(source: &str, palette: AppPalette) -> egui::Frame {
     if is_fenced_code_block(source) {
         code_block_frame(palette)
-    } else if is_native_table_block(source) {
-        egui::Frame::new()
-            .fill(palette.code_bg.gamma_multiply(0.38))
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(8)
-            .inner_margin(Margin::symmetric(14, 9))
-    } else if is_native_quote_block(source) {
-        egui::Frame::new()
-            .fill(palette.accent_soft.gamma_multiply(0.42))
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(6)
-            .inner_margin(Margin::symmetric(14, 9))
     } else {
-        egui::Frame::new()
+        text_block_frame(source, palette).unwrap_or_default()
     }
 }

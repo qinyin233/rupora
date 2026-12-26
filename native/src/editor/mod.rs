@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use eframe::egui::{
-    self, Align, FontId, Key, Layout, Margin, ScrollArea, Stroke, TextEdit, Ui, Vec2,
+    self, Align, FontId, Key, Layout, ScrollArea, Stroke, TextEdit, Ui, Vec2,
     text::{CCursor, CCursorRange},
 };
 use std::{collections::HashMap, path::Path, sync::Arc};

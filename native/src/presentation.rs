@@ -57,11 +57,11 @@ pub(crate) fn app_palette(dark: bool) -> AppPalette {
         AppPalette {
             canvas: Color32::from_rgb(243, 244, 246),
             surface: Color32::WHITE,
-            sidebar: Color32::from_rgb(236, 238, 242),
+            sidebar: Color32::from_rgb(246, 248, 251),
             text: Color32::from_rgb(32, 36, 44),
             secondary: Color32::from_rgb(89, 97, 112),
             border: Color32::from_rgb(217, 222, 230),
-            accent: Color32::from_rgb(0, 103, 217),
+            accent: Color32::from_rgb(0, 89, 189),
             accent_soft: Color32::from_rgb(225, 236, 252),
             code_bg: Color32::from_rgb(247, 248, 250),
             code_keyword: Color32::from_rgb(126, 65, 196),
@@ -101,8 +101,8 @@ pub(crate) fn document_page_layout(width: f32, height: f32) -> DocumentPageLayou
     } else {
         56
     };
-    let vertical_padding = if width < 640.0 { 24 } else { 40 };
-    let top_margin = if width < 640.0 { 12.0 } else { 24.0 };
+    let vertical_padding = if width < 640.0 { 16 } else { 24 };
+    let top_margin = if width < 640.0 { 8.0 } else { 12.0 };
     DocumentPageLayout {
         side_margin: ((width - page_width) * 0.5).max(0.0),
         top_margin,
@@ -163,7 +163,6 @@ pub(crate) enum AppIcon {
     Save,
     Sidebar,
     Outline,
-    Theme,
     Source,
     File,
     Close,
@@ -189,7 +188,6 @@ impl AppIcon {
             Self::Save => "保存",
             Self::Sidebar => "文稿架",
             Self::Outline => "文档大纲",
-            Self::Theme => "切换主题",
             Self::Source => "源码",
             Self::File => "Markdown 文档",
             Self::Close => "关闭",
@@ -385,6 +383,7 @@ pub(crate) struct DocumentTabResponse {
 pub(crate) fn document_tab(
     ui: &mut Ui,
     title: &str,
+    path: Option<&std::path::Path>,
     dirty: bool,
     selected: bool,
     palette: AppPalette,
@@ -392,13 +391,14 @@ pub(crate) fn document_tab(
 ) -> DocumentTabResponse {
     let mut activate = false;
     let mut close = false;
+    let mut reveal = false;
     let tab = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::new(0.5, Color32::TRANSPARENT))
         .inner_margin(Margin::symmetric(10, 3))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let (marker, _) =
                     ui.allocate_exact_size(Vec2::new(14.0, 28.0), egui::Sense::hover());
                 if dirty {
@@ -420,39 +420,76 @@ pub(crate) fn document_tab(
                     .add_sized(
                         [(width - 71.0).max(40.0), 28.0],
                         egui::Button::new("")
-                            .left_text(RichText::new(title).size(13.0).color(if selected {
-                                palette.text
+                            .left_text(if selected {
+                                RichText::new(title).size(14.0).strong().color(palette.text)
                             } else {
-                                palette.secondary
-                            }))
+                                RichText::new(title).size(13.0).color(palette.secondary)
+                            })
                             .frame(false)
                             .truncate(),
                     )
-                    .on_hover_text(if dirty {
-                        format!("{title}\n有未保存的修改")
-                    } else {
-                        title.to_owned()
+                    .on_hover_ui(|ui| {
+                        if let Some(path) = path {
+                            ui.label(path.display().to_string());
+                        } else {
+                            ui.label(title);
+                        }
+                        if dirty {
+                            ui.label("有未保存的修改");
+                        }
                     });
                 activate = response.clicked();
+                reveal = response.gained_focus();
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Button,
                         ui.is_enabled(),
                         selected,
-                        title,
+                        if dirty {
+                            format!("{title}，未保存")
+                        } else {
+                            title.to_owned()
+                        },
                     )
                 });
-                close = ui
-                    .add(AppIconButton {
-                        icon: AppIcon::Close,
-                        selected: false,
-                        palette,
-                        size: 24.0,
-                    })
-                    .on_hover_text(format!("关闭 {title}"))
-                    .clicked();
+                if let Some(path) = path {
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_description(path.display().to_string());
+                    });
+                }
+                // A clipped tab must not leave a standalone close button at
+                // the edge of the scroll area without a readable title.
+                if response.rect.left() < ui.clip_rect().left() - 1.0 {
+                    ui.allocate_space(Vec2::splat(24.0));
+                    return;
+                }
+                let close_button = ui.add(AppIconButton {
+                    icon: AppIcon::Close,
+                    selected: false,
+                    palette,
+                    size: 24.0,
+                });
+                reveal |= close_button.gained_focus();
+                close = close_button.clicked() && ui.clip_rect().contains_rect(close_button.rect);
+                if close {
+                    // A held Enter must not close the next tab at this position.
+                    close_button.surrender_focus();
+                }
+                let name = || match path {
+                    Some(path) => format!("关闭 {}", path.display()),
+                    None => format!("关闭 {title}"),
+                };
+                ui.ctx()
+                    .accesskit_node_builder(close_button.id, |node| node.set_label(name()));
+                close_button.on_hover_ui(|ui| {
+                    ui.label(name());
+                });
             });
         });
+    if reveal {
+        tab.response
+            .scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    }
     if selected {
         let rect = tab.response.rect;
         ui.painter().line_segment(
@@ -542,17 +579,6 @@ pub(crate) fn paint_app_icon(
             for y in [5.0, 10.0, 15.0] {
                 painter.circle_filled(point(3.5, y), scale, color);
                 line(&[(7.0, y), (17.0, y)]);
-            }
-        }
-        AppIcon::Theme => {
-            painter.circle_stroke(point(10.0, 10.0), 3.25 * scale, stroke);
-            for index in 0..8 {
-                let angle = index as f32 * std::f32::consts::TAU / 8.0;
-                let (x, y) = (angle.cos(), angle.sin());
-                line(&[
-                    (10.0 + x * 6.0, 10.0 + y * 6.0),
-                    (10.0 + x * 7.5, 10.0 + y * 7.5),
-                ]);
             }
         }
         AppIcon::Source => {
@@ -647,14 +673,20 @@ pub(crate) fn paint_app_icon(
     }
 }
 
-pub(crate) fn outline_row(ui: &mut Ui, heading: &Heading) -> bool {
-    let indent = (heading.level.saturating_sub(1) as f32) * 12.0;
+pub(crate) fn outline_row(ui: &mut Ui, heading: &Heading, palette: AppPalette) -> bool {
+    let indent = f32::from(heading.level.saturating_sub(1)) * 10.0;
+    let label = RichText::new(&heading.text).size(13.0);
+    let label = match heading.level {
+        1 => label.strong().color(palette.text),
+        2 => label.color(palette.text),
+        _ => label.color(palette.secondary),
+    };
     ui.horizontal(|ui| {
         ui.add_space(indent);
         ui.add_sized(
             [ui.available_width(), 28.0],
             egui::Button::new("")
-                .left_text(&heading.text)
+                .left_text(label)
                 .frame(false)
                 .truncate(),
         )
@@ -1013,7 +1045,7 @@ mod tests {
                     };
                     let _ = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                         ui.horizontal(|ui| {
-                            let tab = document_tab(ui, "An extremely long document title that must never hide the close control.md", dirty, selected, app_palette(false), 160.0);
+                            let tab = document_tab(ui, "An extremely long document title that must never hide the close control.md", None, dirty, selected, app_palette(false), 160.0);
                             tab_rect = tab.response.rect;
                             assert!(tab_rect.width() <= 161.0, "tab grew to {}", tab_rect.width());
                             assert_eq!(tab.close, phase == 2);
