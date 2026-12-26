@@ -2,7 +2,7 @@ use crate::background::{BackgroundEvent, BackgroundTasks, ExtensionJobResult};
 #[cfg(test)]
 use crate::wysiwyg::*;
 use crate::{
-    app_state::{AppCommand, KeyBindings, PersistedState, ShortcutAction, ViewMode},
+    app_state::{AppCommand, KeyBindings, PersistedState, ViewMode},
     diagnostics,
     document::{Document, DocumentSnapshot, EditKind, TextEncoding},
     editing::{self, MarkdownCommand, char_to_byte},
@@ -43,7 +43,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod find;
+mod palette;
+mod saving;
 mod shell;
+mod shortcuts;
+use shortcuts::event_matches_shortcut;
+#[cfg(test)]
+use shortcuts::parse_shortcut;
 
 const APP_STATE_KEY: &str = "rupora-native-state";
 const UI_EXPERIENCE_KEY: &str = "rupora-native-ui-experience";
@@ -74,9 +81,10 @@ struct TableEditorState {
 const MAX_ORDERED_INPUT_PASSES: usize = 8;
 
 enum InputShortcut {
-    App(ShortcutAction),
+    App(AppCommand),
     Escape,
     FindNext(bool),
+    Consumed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,9 +289,10 @@ pub struct RuporaApp {
     discard_recovery_on_exit: bool,
     recovery_store: RecoveryStore,
     last_recovery_write: Instant,
-    recovery_error_reported: bool,
+    recovery_error: Option<String>,
     find_open: bool,
     find_query: String,
+    find_count: find::MatchCount,
     replace_query: String,
     find_match_case: bool,
     find_focus_requested: Option<FindField>,
@@ -291,8 +300,9 @@ pub struct RuporaApp {
     external_changes: ExternalChanges,
     command_palette_open: bool,
     command_query: String,
+    command_selected: Option<usize>,
     command_focus_requested: bool,
-    shortcut_settings_open: bool,
+    shortcut_draft: Option<KeyBindings>,
     external_diff_view: Option<String>,
     table_editor: Option<TableEditorState>,
     instance_coordinator: Option<InstanceCoordinator>,
@@ -398,8 +408,8 @@ impl RuporaApp {
             }
             Ok(_) => {}
             Err(error) => {
-                app.status = error;
-                app.recovery_error_reported = true;
+                app.status.clone_from(&error);
+                app.recovery_error = Some(error);
             }
         }
 
@@ -444,6 +454,13 @@ impl RuporaApp {
             app.new_document();
         }
         app.restore_active_view_state();
+        if app
+            .session
+            .active()
+            .is_some_and(|document| document.path.is_none() && document.content.is_empty())
+        {
+            app.refocus_editor();
+        }
         app
     }
 
@@ -463,9 +480,10 @@ impl RuporaApp {
             discard_recovery_on_exit: false,
             recovery_store,
             last_recovery_write: Instant::now(),
-            recovery_error_reported: false,
+            recovery_error: None,
             find_open: false,
             find_query: String::new(),
+            find_count: find::MatchCount::default(),
             replace_query: String::new(),
             find_match_case: false,
             find_focus_requested: None,
@@ -473,8 +491,9 @@ impl RuporaApp {
             external_changes: ExternalChanges::new(Instant::now()),
             command_palette_open: false,
             command_query: String::new(),
+            command_selected: None,
             command_focus_requested: false,
-            shortcut_settings_open: false,
+            shortcut_draft: None,
             external_diff_view: None,
             table_editor: None,
             instance_coordinator,
@@ -544,6 +563,36 @@ impl RuporaApp {
         self.status = "已新建文档".to_owned();
     }
 
+    fn cycle_document(&mut self, forward: bool) {
+        let Some(current) = self.session.active_index() else {
+            return;
+        };
+        let count = self.session.documents().len();
+        if count < 2 {
+            return;
+        }
+        let offset = if forward { 1 } else { count - 1 };
+        self.select_document((current + offset) % count);
+    }
+
+    // A user-initiated switch should leave the editor ready for typing,
+    // including when this document has never had a selection.
+    fn select_document(&mut self, index: usize) {
+        self.activate_document(index);
+        let Some(document) = self.session.documents().get(index) else {
+            return;
+        };
+        self.status = format!(
+            "{} / {} · {}",
+            index + 1,
+            self.session.documents().len(),
+            document.title()
+        );
+        if !self.dialog_open() {
+            self.refocus_editor();
+        }
+    }
+
     fn open_dialog(&mut self) {
         let paths = FileDialog::new()
             .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
@@ -595,7 +644,7 @@ impl RuporaApp {
             }
 
             if let Some(id) = self.session.document_id_for_path(&path) {
-                self.activate_document(self.session.index_of(id).expect("session document exists"));
+                self.select_document(self.session.index_of(id).expect("session document exists"));
                 continue;
             }
 
@@ -633,112 +682,6 @@ impl RuporaApp {
         self.state.recent_files.retain(|existing| existing != &path);
         self.state.recent_files.insert(0, path);
         self.state.recent_files.truncate(12);
-    }
-
-    fn save_active(&mut self, force_dialog: bool) {
-        self.save_active_with_encoding(force_dialog, None);
-    }
-
-    fn save_active_with_encoding(&mut self, force_dialog: bool, encoding: Option<TextEncoding>) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
-
-        let needs_path = self.session[index].path.is_none() || force_dialog || encoding.is_some();
-        let selected_path = needs_path
-            .then(|| {
-                let title = self.session[index].title();
-                FileDialog::new()
-                    .set_title(if encoding.is_some() {
-                        "另存为 UTF-8"
-                    } else {
-                        "另存为"
-                    })
-                    .add_filter("Markdown", &["md", "markdown"])
-                    .set_file_name(title)
-                    .save_file()
-            })
-            .flatten();
-
-        if needs_path && selected_path.is_none() {
-            return;
-        }
-
-        let result = if let Some(path) = selected_path {
-            self.save_to_selected_path(index, path, encoding)
-                .map(|()| true)
-        } else {
-            self.save_current_path(index, |path, exists| {
-                let question = if exists {
-                    "文件已被其他程序修改。确定用 RUPORA 中的内容覆盖吗？"
-                } else {
-                    "原文件已被移走或删除。确定在原位置重新创建吗？"
-                };
-                MessageDialog::new()
-                    .set_level(MessageLevel::Warning)
-                    .set_title("检测到外部修改")
-                    .set_description(format!("{}\n\n{question}", path.display()))
-                    .set_buttons(MessageButtons::YesNo)
-                    .show()
-                    == MessageDialogResult::Yes
-            })
-        };
-
-        match result {
-            Ok(false) => {}
-            Ok(true) => {
-                let document = &self.session[index];
-                self.status = format!(
-                    "已保存：{} · {} · {}",
-                    document
-                        .path
-                        .as_deref()
-                        .map(Path::display)
-                        .map(|display| display.to_string())
-                        .unwrap_or_else(|| document.title()),
-                    document.encoding.label(),
-                    document.line_ending.label()
-                );
-                if let Some(path) = document.path.clone() {
-                    self.remember_recent(path);
-                }
-                self.external_changes.forget(self.session[index].id());
-                // A crash before the next timer must not restore the pre-save draft.
-                self.save_recovery_snapshot();
-            }
-            Err(error) => self.show_error("保存失败", &error),
-        }
-    }
-
-    fn save_current_path(
-        &mut self,
-        index: usize,
-        confirm: impl FnOnce(&Path, bool) -> bool,
-    ) -> Result<bool, String> {
-        let document = &mut self.session[index];
-        let id = document.id();
-        document.save_with_conflict_check(document.encoding.clone(), |path, exists| {
-            self.external_changes.mark_conflict(id);
-            Ok(confirm(path, exists))
-        })
-    }
-
-    fn save_to_selected_path(
-        &mut self,
-        index: usize,
-        path: PathBuf,
-        encoding: Option<TextEncoding>,
-    ) -> Result<(), String> {
-        // The native save dialog confirms replacement of an existing file.
-        // An absent target must still reject a creator racing the actual write.
-        let overwrite_existing = path
-            .try_exists()
-            .map_err(|error| format!("无法检查保存目标 {}：{error}", path.display()))?;
-        if let Some(encoding) = encoding {
-            self.session[index].save_as_with_encoding(path, overwrite_existing, encoding)
-        } else {
-            self.session[index].save_as(path, overwrite_existing)
-        }
     }
 
     fn export_html(&mut self) {
@@ -938,8 +881,10 @@ impl RuporaApp {
         self.session.remove(id);
         if self.session.documents().is_empty() {
             self.new_document();
+            self.refocus_editor();
         } else if was_active {
             self.restore_active_view_state();
+            self.select_document(self.session.active_index().expect("active successor"));
         }
         self.save_recovery_snapshot();
     }
@@ -999,8 +944,9 @@ impl RuporaApp {
                 if let Some(action) = self.input_shortcut_action(event, document_editing) {
                     // Closing find returns focus to the active editor. A second
                     // Escape there would immediately deactivate its block.
-                    let keep_native_escape =
-                        matches!(action, InputShortcut::Escape) && !self.find_open;
+                    let keep_native_escape = matches!(action, InputShortcut::Escape)
+                        && !self.find_open
+                        && !self.command_palette_open;
                     actions.push(action);
                     keep_native_escape
                 } else {
@@ -1014,6 +960,14 @@ impl RuporaApp {
         }
     }
 
+    fn dialog_open(&self) -> bool {
+        self.command_palette_open
+            || self.shortcut_draft.is_some()
+            || self.external_diff_view.is_some()
+            || self.table_editor.is_some()
+            || self.about_open
+    }
+
     fn editor_owns_keyboard(&self, ctx: &Context) -> bool {
         self.ordered_input_pass.is_none()
             && self.session.active_id().is_some()
@@ -1023,11 +977,7 @@ impl RuporaApp {
                 .widget_id()
                 .is_some_and(|id| ctx.memory(|memory| memory.focused()) == Some(id))
             && self.find_focus_requested.is_none()
-            && !self.command_palette_open
-            && !self.shortcut_settings_open
-            && self.external_diff_view.is_none()
-            && self.table_editor.is_none()
-            && !self.about_open
+            && !self.dialog_open()
             && !egui::Popup::is_any_open(ctx)
             && ctx.input(|input| !input.pointer.any_down() && !input.any_touches())
     }
@@ -1071,35 +1021,44 @@ impl RuporaApp {
         event: &egui::Event,
         document_editing: bool,
     ) -> Option<InputShortcut> {
-        if document_editing && let Some(command) = self.editor_input_command(event) {
-            return Some(InputShortcut::App(ShortcutAction::Command(command)));
+        if document_editing
+            && self.shortcut_draft.is_none()
+            && let Some(command) = self.editor_input_command(event)
+        {
+            return Some(InputShortcut::App(command));
         }
         let bindings = &self.state.key_bindings;
         [
-            (
-                &bindings.save_as,
-                ShortcutAction::Command(AppCommand::SaveAs),
-            ),
-            (&bindings.save, ShortcutAction::Command(AppCommand::Save)),
-            (
-                &bindings.open_folder,
-                ShortcutAction::Command(AppCommand::OpenFolder),
-            ),
-            (
-                &bindings.open_file,
-                ShortcutAction::Command(AppCommand::Open),
-            ),
-            (
-                &bindings.new_document,
-                ShortcutAction::Command(AppCommand::New),
-            ),
-            (&bindings.command_palette, ShortcutAction::Palette),
-            (&bindings.replace, ShortcutAction::Replace),
-            (&bindings.find, ShortcutAction::Find),
+            (&bindings.save_as, AppCommand::SaveAs),
+            (&bindings.save, AppCommand::Save),
+            (&bindings.open_folder, AppCommand::OpenFolder),
+            (&bindings.open_file, AppCommand::Open),
+            (&bindings.new_document, AppCommand::New),
+            (&bindings.command_palette, AppCommand::Palette),
+            (&bindings.replace, AppCommand::Replace),
+            (&bindings.find, AppCommand::Find),
+            (&bindings.close_document, AppCommand::CloseDocument),
+            (&bindings.previous_document, AppCommand::PreviousDocument),
+            (&bindings.next_document, AppCommand::NextDocument),
         ]
         .into_iter()
         .find_map(|(binding, action)| {
-            event_matches_shortcut(event, binding).then_some(InputShortcut::App(action))
+            if !event_matches_shortcut(event, binding) {
+                return None;
+            }
+            if self.shortcut_draft.is_some() {
+                return Some(InputShortcut::Consumed);
+            }
+            if let command @ (AppCommand::CloseDocument
+            | AppCommand::PreviousDocument
+            | AppCommand::NextDocument) = &action
+                && (self.dialog_open()
+                    || matches!(command, AppCommand::CloseDocument)
+                        && matches!(event, egui::Event::Key { repeat: true, .. }))
+            {
+                return Some(InputShortcut::Consumed);
+            }
+            Some(InputShortcut::App(action))
         })
         .or({
             if let egui::Event::Key {
@@ -1110,6 +1069,8 @@ impl RuporaApp {
             } = event
             {
                 match key {
+                    Key::Escape if self.shortcut_draft.is_some() => None,
+                    Key::F3 if self.shortcut_draft.is_some() => Some(InputShortcut::Consumed),
                     Key::Escape => Some(InputShortcut::Escape),
                     Key::F3 => Some(InputShortcut::FindNext(!modifiers.shift)),
                     _ => None,
@@ -1121,29 +1082,17 @@ impl RuporaApp {
     }
 
     fn execute_shortcut_action(&mut self, action: InputShortcut) {
-        let action = match action {
+        match action {
+            InputShortcut::Consumed => {}
             InputShortcut::Escape => {
                 if self.command_palette_open {
-                    self.command_palette_open = false;
+                    self.close_command_palette();
                 } else if self.find_open {
                     self.close_find();
                 }
-                return;
             }
-            InputShortcut::FindNext(forward) => {
-                self.find_match(forward);
-                return;
-            }
-            InputShortcut::App(action) => action,
-        };
-        match action {
-            ShortcutAction::Command(command) => self.execute(command),
-            ShortcutAction::Find => self.open_find(FindField::Query),
-            ShortcutAction::Replace => self.open_find(FindField::Replacement),
-            ShortcutAction::Palette => {
-                self.command_palette_open = true;
-                self.command_focus_requested = true;
-            }
+            InputShortcut::FindNext(forward) => self.find_match(forward),
+            InputShortcut::App(command) => self.execute(command),
         }
     }
 
@@ -1255,13 +1204,9 @@ impl RuporaApp {
         let stage = pending.stage.as_ref().expect("stage prepared");
         ctx.input_mut(|input| input.events.clone_from(&stage.events));
         match stage.command.as_ref() {
-            Some(InputShortcut::App(ShortcutAction::Command(AppCommand::Undo))) => {
-                self.editor_surface.defer_history(false)
-            }
-            Some(InputShortcut::App(ShortcutAction::Command(AppCommand::Redo))) => {
-                self.editor_surface.defer_history(true)
-            }
-            Some(InputShortcut::App(ShortcutAction::Command(AppCommand::Format(command)))) => {
+            Some(InputShortcut::App(AppCommand::Undo)) => self.editor_surface.defer_history(false),
+            Some(InputShortcut::App(AppCommand::Redo)) => self.editor_surface.defer_history(true),
+            Some(InputShortcut::App(AppCommand::Format(command))) => {
                 self.editor_surface.defer_format(*command)
             }
             _ => {} // Shell commands execute after the editor acknowledges the prefix.
@@ -1287,9 +1232,7 @@ impl RuporaApp {
         if let Some(action) = stage.command.as_ref()
             && !matches!(
                 action,
-                InputShortcut::App(ShortcutAction::Command(
-                    AppCommand::Undo | AppCommand::Redo | AppCommand::Format(_)
-                ))
+                InputShortcut::App(AppCommand::Undo | AppCommand::Redo | AppCommand::Format(_))
             )
         {
             let pending = self
@@ -1333,11 +1276,32 @@ impl RuporaApp {
 
     fn execute(&mut self, command: AppCommand) {
         match command {
-            AppCommand::New => self.new_document(),
+            AppCommand::New => {
+                self.new_document();
+                if !self.dialog_open() {
+                    self.refocus_editor();
+                }
+            }
+            AppCommand::CloseDocument => {
+                if let Some(index) = self.session.active_index() {
+                    self.close_document(index);
+                }
+            }
+            AppCommand::NextDocument => self.cycle_document(true),
+            AppCommand::PreviousDocument => self.cycle_document(false),
             AppCommand::Open => self.open_dialog(),
             AppCommand::OpenFolder => self.open_folder_dialog(),
-            AppCommand::ShortcutSettings => self.shortcut_settings_open = true,
+            AppCommand::Find => self.open_find(FindField::Query),
+            AppCommand::Replace => self.open_find(FindField::Replacement),
+            AppCommand::Palette => self.open_command_palette(),
+            AppCommand::ShortcutSettings => {
+                self.editor_surface.cancel_focus_request();
+                self.shortcut_draft = Some(self.state.key_bindings.clone());
+            }
             AppCommand::Save => self.save_active(false),
+            AppCommand::SaveAll => {
+                self.save_all();
+            }
             AppCommand::SaveAs => self.save_active(true),
             AppCommand::SaveAsUtf8 => {
                 self.save_active_with_encoding(true, Some(TextEncoding::Utf8))
@@ -1585,130 +1549,13 @@ impl RuporaApp {
         self.status = format!("已跳转到第 {one_based_line} 行");
     }
 
-    fn open_find(&mut self, field: FindField) {
-        self.find_open = true;
-        self.find_focus_requested = Some(if self.find_query.is_empty() {
-            FindField::Query
-        } else {
-            field
-        });
-    }
-
-    fn close_find(&mut self) {
-        self.find_open = false;
-        self.find_focus_requested = None;
+    fn refocus_editor(&mut self) {
         if self.state.view_mode != ViewMode::Preview && self.session.active_id().is_some() {
             let cursor = self
                 .editor_surface
                 .cursor()
                 .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
             self.editor_surface.select_cursor(cursor);
-        }
-    }
-
-    fn find_match(&mut self, forward: bool) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
-        if self.find_query.is_empty() {
-            self.status = "请输入查找内容".to_owned();
-            return;
-        }
-        let selection = self.active_selection(index);
-        let found = if forward {
-            editing::find_next(
-                &self.session[index].content,
-                &self.find_query,
-                selection.end,
-                self.find_match_case,
-            )
-        } else {
-            editing::find_previous(
-                &self.session[index].content,
-                &self.find_query,
-                selection.start,
-                self.find_match_case,
-            )
-        };
-
-        if let Some(range) = found {
-            self.queue_editor_selection(range);
-            if self.state.view_mode == ViewMode::Preview {
-                self.state.view_mode = ViewMode::Edit;
-            }
-            self.status = "已找到匹配项".to_owned();
-        } else {
-            self.status = format!("未找到“{}”", self.find_query);
-        }
-    }
-
-    fn replace_current(&mut self) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
-        let selection = self.active_selection(index);
-        if !editing::selection_matches(
-            &self.session[index].content,
-            selection.clone(),
-            &self.find_query,
-            self.find_match_case,
-        ) {
-            self.find_match(true);
-            return;
-        }
-        let mut cursor = selection.clone();
-        let changed =
-            self.session[index].edit(EditKind::Replace, Some(selection.clone()), |content| {
-                cursor = editing::replace_range(content, selection, &self.replace_query);
-                Some(cursor.clone())
-            });
-        self.finish_document_edit(self.session[index].id(), Some(cursor));
-        self.find_match(true);
-        self.status = if changed {
-            "已替换 1 处".to_owned()
-        } else {
-            "替换内容相同，文稿未变化".to_owned()
-        };
-    }
-
-    fn replace_all_matches(&mut self) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
-        if self.find_query.is_empty() {
-            self.status = "请输入查找内容".to_owned();
-            return;
-        }
-        let source = &self.session[index].content;
-        // Decoded text can already be larger than its encoded file. Allow
-        // shrinking it, but never amplify a replacement beyond the budget.
-        let limit = source
-            .len()
-            .max(crate::document::MAX_DOCUMENT_BYTES as usize);
-        let (output, count) = match editing::prepare_replace_all(
-            source,
-            &self.find_query,
-            &self.replace_query,
-            self.find_match_case,
-            limit,
-        ) {
-            Ok(Some(result)) => result,
-            Ok(None) => {
-                self.status = "未找到匹配项".to_owned();
-                return;
-            }
-            Err(error) => {
-                self.status = error;
-                return;
-            }
-        };
-        let selection_before = self.editor_surface.cursor().map(cursor_range_to_char_range);
-        if self.session[index].commit_edit(EditKind::Replace, selection_before, None, output) {
-            self.editor_surface.invalidate_content();
-            self.editor_surface.clear_selection();
-            self.status = format!("已替换 {count} 处");
-        } else {
-            self.status = "替换内容相同，文稿未变化".to_owned();
         }
     }
 
@@ -1856,12 +1703,17 @@ impl RuporaApp {
             .recovery_store
             .save_if_changed(self.session.documents())
         {
-            Ok(()) => self.recovery_error_reported = false,
-            Err(error) if !self.recovery_error_reported => {
-                self.status = error;
-                self.recovery_error_reported = true;
+            Ok(()) => {
+                if self.recovery_error.take().as_ref() == Some(&self.status) {
+                    self.status = "草稿恢复记录已更新".to_owned();
+                }
             }
-            Err(_) => {}
+            Err(error) => {
+                if self.recovery_error.as_ref() != Some(&error) {
+                    self.status.clone_from(&error);
+                    self.recovery_error = Some(error);
+                }
+            }
         }
     }
 
@@ -2258,141 +2110,6 @@ impl RuporaApp {
         self.about_open = open;
     }
 
-    fn command_palette(&mut self, root: &mut Ui) {
-        if !self.command_palette_open {
-            return;
-        }
-
-        let commands = [
-            ("新建文档", AppCommand::New),
-            ("打开文件", AppCommand::Open),
-            ("打开工作区", AppCommand::OpenFolder),
-            ("保存", AppCommand::Save),
-            ("另存为", AppCommand::SaveAs),
-            ("另存为 UTF-8…", AppCommand::SaveAsUtf8),
-            ("撤销", AppCommand::Undo),
-            ("重做", AppCommand::Redo),
-            ("导出 HTML", AppCommand::ExportHtml),
-            ("导出 PDF", AppCommand::ExportPdf),
-            ("打印", AppCommand::Print),
-            ("编辑表格", AppCommand::EditTable),
-            ("插入目录", AppCommand::InsertToc),
-            ("插入脚注", AppCommand::InsertFootnote),
-            ("粘贴剪贴板图片", AppCommand::PasteImage),
-            ("快捷键设置", AppCommand::ShortcutSettings),
-            ("检查更新", AppCommand::CheckUpdates),
-            ("打开诊断日志目录", AppCommand::OpenDiagnostics),
-            ("关于 RUPORA", AppCommand::About),
-            ("切换到源码模式", AppCommand::SetView(ViewMode::Edit)),
-            (
-                "切换到所见即所得模式",
-                AppCommand::SetView(ViewMode::Hybrid),
-            ),
-            ("格式：粗体", AppCommand::Format(MarkdownCommand::Bold)),
-            ("格式：斜体", AppCommand::Format(MarkdownCommand::Italic)),
-            ("格式：链接", AppCommand::Format(MarkdownCommand::Link)),
-            (
-                "格式：代码块",
-                AppCommand::Format(MarkdownCommand::CodeBlock),
-            ),
-        ];
-
-        let mut open = self.command_palette_open;
-        let mut selected = None;
-        egui::Window::new("命令面板")
-            .id(egui::Id::new("command-palette"))
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 80.0])
-            .default_width(460.0)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(root.ctx(), |ui| {
-                let response = ui.add_sized(
-                    [ui.available_width(), 28.0],
-                    TextEdit::singleline(&mut self.command_query)
-                        .hint_text("输入命令，例如：保存、所见即所得、粗体"),
-                );
-                if self.command_focus_requested {
-                    self.editor_surface.cancel_focus_request();
-                    response.request_focus();
-                    self.command_focus_requested = false;
-                }
-                ui.separator();
-
-                let query = self.command_query.trim().to_lowercase();
-                let filtered = commands
-                    .iter()
-                    .filter(|(label, _)| query.is_empty() || label.to_lowercase().contains(&query))
-                    .collect::<Vec<_>>();
-                if filtered.is_empty() {
-                    ui.label(RichText::new("没有匹配命令").weak());
-                    return;
-                }
-                if (response.has_focus() || response.lost_focus())
-                    && ui.input_mut(|input| input.consume_key(input.modifiers, Key::Enter))
-                {
-                    selected = Some(filtered[0].1);
-                }
-                for (label, command) in filtered.into_iter().take(12) {
-                    if ui.selectable_label(false, *label).command_clicked() {
-                        selected = Some(*command);
-                    }
-                }
-            });
-        self.command_palette_open = open;
-
-        if let Some(command) = selected {
-            self.command_palette_open = false;
-            self.command_query.clear();
-            self.execute(command);
-        }
-    }
-
-    fn shortcut_settings(&mut self, root: &mut Ui) {
-        if !self.shortcut_settings_open {
-            return;
-        }
-        let mut open = self.shortcut_settings_open;
-        egui::Window::new("快捷键设置")
-            .id(egui::Id::new("shortcut-settings"))
-            .default_width(420.0)
-            .collapsible(false)
-            .open(&mut open)
-            .show(root.ctx(), |ui| {
-                ui.label("使用 Ctrl、Shift、Alt 与字母组合；Ctrl 在 macOS 上对应 Command。");
-                ui.add_space(6.0);
-                egui::Grid::new("shortcut-grid")
-                    .num_columns(2)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        shortcut_row(ui, "新建", &mut self.state.key_bindings.new_document);
-                        shortcut_row(ui, "打开", &mut self.state.key_bindings.open_file);
-                        shortcut_row(ui, "打开工作区", &mut self.state.key_bindings.open_folder);
-                        shortcut_row(ui, "保存", &mut self.state.key_bindings.save);
-                        shortcut_row(ui, "另存为", &mut self.state.key_bindings.save_as);
-                        shortcut_row(ui, "撤销", &mut self.state.key_bindings.undo);
-                        shortcut_row(ui, "重做", &mut self.state.key_bindings.redo);
-                        shortcut_row(ui, "查找", &mut self.state.key_bindings.find);
-                        shortcut_row(ui, "替换", &mut self.state.key_bindings.replace);
-                        shortcut_row(ui, "命令面板", &mut self.state.key_bindings.command_palette);
-                        shortcut_row(ui, "粗体", &mut self.state.key_bindings.bold);
-                        shortcut_row(ui, "斜体", &mut self.state.key_bindings.italic);
-                        shortcut_row(ui, "链接", &mut self.state.key_bindings.link);
-                    });
-                ui.separator();
-                if duplicate_shortcuts(&self.state.key_bindings) {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "存在重复快捷键，前面的命令会优先。",
-                    );
-                }
-                if ui.button("恢复默认").command_clicked() {
-                    self.state.key_bindings = KeyBindings::default();
-                }
-            });
-        self.shortcut_settings_open = open;
-    }
-
     fn editor(&mut self, root: &mut Ui) {
         let palette = app_palette(self.state.dark);
         // Keep editor scroll areas out of the adjacent panels' resize handles.
@@ -2568,37 +2285,6 @@ impl RuporaApp {
             self.status = format!("找不到文档内锚点：#{anchor}");
         }
     }
-
-    /// Returns whether this call already sent an explicit Close command.
-    fn confirm_application_close(&mut self, ctx: &Context) -> bool {
-        if self.allow_close || !ctx.input(|input| input.viewport().close_requested()) {
-            return false;
-        }
-        if !self
-            .session
-            .documents()
-            .iter()
-            .any(|document| document.dirty)
-        {
-            self.allow_close = true;
-            return false;
-        }
-
-        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        let result = MessageDialog::new()
-            .set_level(MessageLevel::Warning)
-            .set_title("退出 RUPORA")
-            .set_description("仍有未保存的文档。确定放弃修改并退出吗？")
-            .set_buttons(MessageButtons::YesNo)
-            .show();
-        if result == MessageDialogResult::Yes {
-            self.allow_close = true;
-            self.discard_recovery_on_exit = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return true;
-        }
-        false
-    }
 }
 
 impl eframe::App for RuporaApp {
@@ -2676,6 +2362,36 @@ impl eframe::App for RuporaApp {
                 }
             }
         }
+        // Some IMEs deliver both a candidate and the key used to accept it.
+        // Once split into separate passes that Enter looks like a command.
+        // Only suppress the paired key in a single-line command field.
+        if (self.command_palette_open || self.find_open)
+            && ctx.memory(|memory| memory.focused()).is_some_and(|id| {
+                id == palette::query_id()
+                    || id == FindField::Query.id()
+                    || id == FindField::Replacement.id()
+            })
+        {
+            let mut candidate = false;
+            raw.events.retain(|event| {
+                match event {
+                    egui::Event::Ime(
+                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Preedit { .. },
+                    ) => candidate = true,
+                    egui::Event::Ime(_) | egui::Event::Key { pressed: false, .. } => {}
+                    egui::Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        ..
+                    } if candidate => {
+                        candidate = false;
+                        return false;
+                    }
+                    _ => candidate = false,
+                }
+                true
+            });
+        }
         // A keyboard-only editor packet can use the ordered pass scheduler.
         // Mixed packets need real native boundaries, including for a button
         // activated by Enter immediately before a save shortcut.
@@ -2701,11 +2417,9 @@ impl eframe::App for RuporaApp {
                 key, pressed: true, ..
             } if first
                 && !editor_focused
-                && (matches!(key, Key::Enter | Key::Tab)
+                && (matches!(key, Key::Enter | Key::Tab | Key::Escape)
                     || match self.input_shortcut_action(event, true) {
-                        Some(InputShortcut::App(ShortcutAction::Command(AppCommand::Format(
-                            _,
-                        )))) => !no_widget_focused,
+                        Some(InputShortcut::App(AppCommand::Format(_))) => !no_widget_focused,
                         action => action.is_some(),
                     }) =>
             {
@@ -2830,6 +2544,7 @@ impl eframe::App for RuporaApp {
         self.find_bar(ui);
         self.command_palette(ui);
         self.about_window(ui);
+        let settings_open = self.shortcut_draft.is_some();
         self.shortcut_settings(ui);
         self.external_diff_window(ui);
         self.table_editor_window(ui);
@@ -2840,6 +2555,19 @@ impl eframe::App for RuporaApp {
         if completing_shell_barrier {
             self.ordered_shell_pending = false;
             self.restore_ordered_input_budget(ui.ctx());
+            ui.ctx().request_repaint();
+        }
+        // A closing egui modal still blocks its underlying widgets for a
+        // pass. Queue the cursor after drawing the disabled editor, and
+        // hold subsequent keyboard input until it can accept focus again.
+        if self.shortcut_draft.is_none()
+            && (settings_open
+                || ui.memory(|m| m.top_modal_layer() == Some(shortcuts::settings_layer())))
+        {
+            self.refocus_editor();
+            self.ordered_shell_pending = true;
+            ui.ctx()
+                .request_discard("restore editor after closing shortcut settings");
             ui.ctx().request_repaint();
         }
     }
@@ -2875,118 +2603,6 @@ impl eframe::App for RuporaApp {
         }
         diagnostics::append_event("INFO", "RUPORA exited normally").ok();
     }
-}
-
-fn event_matches_shortcut(event: &egui::Event, binding: &str) -> bool {
-    if let egui::Event::Key {
-        key,
-        pressed: true,
-        modifiers,
-        ..
-    } = event
-    {
-        parse_shortcut(binding).is_some_and(|shortcut| {
-            *key == shortcut.logical_key && modifiers.matches_logically(shortcut.modifiers)
-        })
-    } else {
-        false
-    }
-}
-
-fn parse_shortcut(specification: &str) -> Option<egui::KeyboardShortcut> {
-    let mut modifiers = egui::Modifiers::default();
-    let mut key = None;
-    for part in specification
-        .split('+')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
-        match part.to_ascii_uppercase().as_str() {
-            "CTRL" | "CMD" | "COMMAND" => modifiers.command = true,
-            "SHIFT" => modifiers.shift = true,
-            "ALT" | "OPTION" => modifiers.alt = true,
-            token => {
-                key = Some(match token {
-                    "A" => Key::A,
-                    "B" => Key::B,
-                    "C" => Key::C,
-                    "D" => Key::D,
-                    "E" => Key::E,
-                    "F" => Key::F,
-                    "G" => Key::G,
-                    "H" => Key::H,
-                    "I" => Key::I,
-                    "J" => Key::J,
-                    "K" => Key::K,
-                    "L" => Key::L,
-                    "M" => Key::M,
-                    "N" => Key::N,
-                    "O" => Key::O,
-                    "P" => Key::P,
-                    "Q" => Key::Q,
-                    "R" => Key::R,
-                    "S" => Key::S,
-                    "T" => Key::T,
-                    "U" => Key::U,
-                    "V" => Key::V,
-                    "W" => Key::W,
-                    "X" => Key::X,
-                    "Y" => Key::Y,
-                    "Z" => Key::Z,
-                    "F1" => Key::F1,
-                    "F2" => Key::F2,
-                    "F3" => Key::F3,
-                    "F4" => Key::F4,
-                    "F5" => Key::F5,
-                    "F6" => Key::F6,
-                    "F7" => Key::F7,
-                    "F8" => Key::F8,
-                    "F9" => Key::F9,
-                    "F10" => Key::F10,
-                    "F11" => Key::F11,
-                    "F12" => Key::F12,
-                    _ => return None,
-                });
-            }
-        }
-    }
-    Some(egui::KeyboardShortcut {
-        modifiers,
-        logical_key: key?,
-    })
-}
-
-fn shortcut_row(ui: &mut Ui, label: &str, shortcut: &mut String) {
-    ui.label(label);
-    let response = ui.add_sized([170.0, 22.0], TextEdit::singleline(shortcut));
-    if parse_shortcut(shortcut).is_none() {
-        response.on_hover_text("快捷键格式无效，例如 Ctrl+Shift+P");
-        ui.colored_label(ui.visuals().error_fg_color, "格式无效");
-    }
-    ui.end_row();
-}
-
-fn duplicate_shortcuts(bindings: &KeyBindings) -> bool {
-    let shortcuts = [
-        &bindings.new_document,
-        &bindings.open_file,
-        &bindings.open_folder,
-        &bindings.save,
-        &bindings.save_as,
-        &bindings.undo,
-        &bindings.redo,
-        &bindings.find,
-        &bindings.replace,
-        &bindings.command_palette,
-        &bindings.bold,
-        &bindings.italic,
-        &bindings.link,
-    ];
-    let mut unique = HashSet::new();
-    shortcuts
-        .into_iter()
-        .map(|shortcut| shortcut.trim().to_ascii_uppercase())
-        .any(|shortcut| !shortcut.is_empty() && !unique.insert(shortcut))
 }
 
 fn is_markdown_path(path: &Path) -> bool {

@@ -170,11 +170,17 @@ fn shortcut_editor_frame(
     ctx: &Context,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
+    editor_frame_at_size(app, ctx, events, egui::vec2(1000.0, 800.0))
+}
+
+fn editor_frame_at_size(
+    app: &mut RuporaApp,
+    ctx: &Context,
+    events: Vec<egui::Event>,
+    size: egui::Vec2,
+) -> egui::FullOutput {
     let mut raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1000.0, 800.0),
-        )),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
         events,
         ..Default::default()
     };
@@ -1552,6 +1558,7 @@ fn find_controls_fit_the_minimum_window_beside_a_wide_library() {
             "关闭",
             "替换",
             "全部替换",
+            "匹配结果：无匹配",
         ] {
             let node = tree
                 .nodes
@@ -1627,6 +1634,147 @@ fn mixed_order_large_keyboard_run_after_scroll_stays_batched() {
     assert!(app.ordered_raw_input.len() < 8);
     drain_ordered_input(&mut app, &ctx);
     assert_eq!(app.session[0].content.matches('文').count(), 40);
+}
+
+#[test]
+fn failed_draft_backup_survives_status_updates_and_can_be_retried_from_the_footer() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    let directory = tempfile::tempdir().unwrap();
+    let blocked = directory.path().join("backup");
+    fs::write(&blocked, "file, not directory").unwrap();
+    let mut app = isolated_app(directory.path());
+    app.recovery_store = RecoveryStore::at(blocked.join("recovery.json"));
+    app.new_document();
+    app.insert_text("仍在编辑🙂", EditKind::Typing);
+    app.save_recovery_snapshot();
+    assert!(app.recovery_error.is_some());
+    app.new_document();
+    let status = app.status.clone();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let frame = |app: &mut RuporaApp, events| {
+        editor_frame_at_size(app, &ctx, events, egui::vec2(820.0, 560.0))
+            .platform_output
+            .accesskit_update
+            .unwrap()
+    };
+    let tree = frame(&mut app, vec![]);
+    let (id, node) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("草稿备份异常 · 重试"))
+        .unwrap();
+    assert!(node.description().unwrap().contains("手动保存"));
+    assert!(node.bounds().unwrap().x1 <= 820.0);
+    assert_eq!(app.status, status);
+    let retry = egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: *id,
+        data: None,
+    });
+    frame(&mut app, vec![retry.clone()]);
+    assert!(app.recovery_error.is_some());
+    assert_eq!(fs::read_to_string(&blocked).unwrap(), "file, not directory");
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    frame(&mut app, vec![retry]);
+    assert!(app.recovery_error.is_none());
+    assert!(
+        !frame(&mut app, vec![])
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("草稿备份异常 · 重试"))
+    );
+    assert_eq!(app.recovery_store.load().unwrap()[0].content, "仍在编辑🙂");
+    assert!(app.session[0].dirty);
+}
+
+#[test]
+fn narrow_shelf_saves_both_edited_files_by_pointer_or_accessibility_action() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    for dark in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("编辑笔记.md");
+        let second = directory.path().join("雨后散步.md");
+        fs::write(&first, "甲").unwrap();
+        fs::write(&second, "乙").unwrap();
+        let mut app = isolated_app(directory.path());
+        app.state.dark = dark;
+        app.state.view_mode = ViewMode::Split;
+        app.state.show_outline = true;
+        app.open_paths([first.clone(), second.clone()]);
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_fonts(&ctx);
+        apply_theme(&ctx, dark);
+        let frame = |app: &mut RuporaApp, events| {
+            editor_frame_at_size(app, &ctx, events, egui::vec2(820.0, 560.0))
+                .platform_output
+                .accesskit_update
+                .unwrap()
+        };
+        let save_button = |tree: &egui::accesskit::TreeUpdate| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("全部保存 · 2"))
+                .map(|(id, node)| (*id, node.bounds().unwrap()))
+        };
+        app.queue_editor_selection(1..1);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("。".into())]);
+        assert!(save_button(&frame(&mut app, vec![])).is_none());
+        app.cycle_document(true);
+        app.queue_editor_selection(1..1);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("🙂".into())]);
+        let tree = frame(&mut app, vec![]);
+        let (target_node, bounds) = save_button(&tree).unwrap();
+        let header = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.value() == Some("正在编辑"))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        assert!(
+            header.x1 <= bounds.x0 && bounds.x1 <= 208.0,
+            "{header:?} {bounds:?}"
+        );
+        let events = if dark {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node,
+                data: None,
+            })]
+        } else {
+            let pos = egui::pos2(
+                (bounds.x0 + bounds.x1) as f32 / 2.0,
+                (bounds.y0 + bounds.y1) as f32 / 2.0,
+            );
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), click(true), click(false)]
+        };
+        frame(&mut app, events);
+        drain_ordered_input(&mut app, &ctx);
+        assert!(save_button(&frame(&mut app, vec![])).is_none());
+        assert_eq!(app.session.active_index(), Some(0));
+        assert_eq!(app.active_selection(0), 2..2);
+        assert_eq!(fs::read_to_string(first).unwrap(), "甲🙂");
+        assert_eq!(fs::read_to_string(second).unwrap(), "乙。");
+        assert!(app.session.dirty_ids().is_empty());
+        assert!(!directory.path().join("recovery.json").exists());
+    }
 }
 
 #[test]
@@ -3416,6 +3564,46 @@ fn successful_save_retires_the_old_checkpoint_before_the_next_timer() {
 }
 
 #[test]
+fn find_match_count_reacts_to_query_case_replace_undo_and_active_document() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.insert_text("aA🙂Aa🙂aA", EditKind::Typing);
+    app.open_find(FindField::Query);
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let result = |app: &mut RuporaApp| {
+        let tree = shortcut_editor_frame(app, &ctx, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        tree.nodes.iter().find_map(|(_, node)| {
+            (node.role() == egui::accesskit::Role::Status)
+                .then(|| node.label()?.strip_prefix("匹配结果：").map(str::to_owned))
+                .flatten()
+        })
+    };
+    assert_eq!(result(&mut app), None);
+    app.find_query = "aA".into();
+    assert_eq!(result(&mut app).as_deref(), Some("3 处"));
+    app.find_match_case = true;
+    assert_eq!(result(&mut app).as_deref(), Some("2 处"));
+    app.replace_query = "新".into();
+    app.replace_all_matches();
+    assert_eq!(result(&mut app).as_deref(), Some("无匹配"));
+    app.execute(AppCommand::Undo);
+    assert_eq!(result(&mut app).as_deref(), Some("2 处"));
+    app.new_document();
+    assert_eq!(result(&mut app).as_deref(), Some("无匹配"));
+    app.activate_document(0);
+    app.find_query = "🙂".into();
+    assert_eq!(result(&mut app).as_deref(), Some("2 处"));
+    app.find_query = "长".repeat(32 * 1024);
+    assert_eq!(result(&mut app), None);
+}
+
+#[test]
 fn find_bar_disables_only_the_commands_that_need_a_query() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());
@@ -4052,6 +4240,285 @@ fn source_audit_table_apply_after_switching_tabs_targets_the_original_document()
     );
     assert_eq!(app.session[1].content, "Keep this tab");
     assert!(app.session[0].content.contains("More"));
+}
+
+#[test]
+fn command_palette_scrolls_to_the_tail_and_returns_to_the_editor_on_escape() {
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.state.view_mode = ViewMode::Edit;
+    app.session[0].content = "前后".into();
+    app.session[0].update_after_edit();
+    app.queue_editor_selection(1..1);
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    let send = |app: &mut RuporaApp, events| {
+        let output = editor_frame_at_size(app, &ctx, events, egui::vec2(820.0, 560.0));
+        drain_ordered_input(app, &ctx);
+        output.platform_output.accesskit_update.unwrap()
+    };
+    send(&mut app, vec![]);
+    let mut open = command_key(Key::P);
+    if let egui::Event::Key { modifiers, .. } = &mut open {
+        modifiers.shift = true;
+    }
+    send(&mut app, vec![open]);
+    send(&mut app, vec![key(Key::Enter)]);
+    assert_eq!(app.session.documents().len(), 1);
+    assert!(app.command_palette_open);
+    send(&mut app, vec![key(Key::ArrowUp)]);
+    let tree = send(&mut app, vec![]);
+    let last = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("格式：代码块"))
+        .unwrap();
+    let bounds = last.1.bounds().unwrap();
+    assert!(bounds.y0 > 100.0 && bounds.y1 < 550.0, "{bounds:?}");
+    assert_eq!(last.1.is_selected(), Some(true));
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(egui::Id::new("command-query"))
+    );
+    send(&mut app, vec![key(Key::ArrowDown)]);
+    assert_eq!(app.command_selected, Some(0));
+    send(&mut app, vec![egui::Event::Text("不会匹配的命令".into())]);
+    send(&mut app, vec![key(Key::ArrowUp), key(Key::Enter)]);
+    assert!(app.command_selected.is_none());
+    assert!(app.command_palette_open);
+    send(&mut app, vec![key(Key::Escape)]);
+    assert!(!app.command_palette_open);
+    assert!(app.command_query.is_empty());
+    assert_eq!(app.active_selection(0), 1..1);
+    send(&mut app, vec![egui::Event::Text("中".into())]);
+    assert_eq!(app.session[0].content, "前中后");
+}
+
+#[test]
+fn command_palette_and_find_preserve_same_packet_shortcuts_and_uncommitted_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.insert_text("原文🙂", EditKind::Typing);
+    app.queue_editor_selection(0..2);
+    app.state.view_mode = ViewMode::Edit;
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    let send = |app: &mut RuporaApp, events| {
+        shortcut_editor_frame(app, &ctx, events);
+        drain_ordered_input(app, &ctx);
+    };
+    send(&mut app, vec![]);
+    let mut palette = command_key(Key::P);
+    if let egui::Event::Key { modifiers, .. } = &mut palette {
+        modifiers.shift = true;
+    }
+    send(&mut app, vec![palette, egui::Event::Text("新建".into())]);
+    assert_eq!(app.command_query, "新建");
+    send(
+        &mut app,
+        vec![command_key(Key::F), egui::Event::Text("原".into())],
+    );
+    assert!(!app.command_palette_open && app.find_open);
+    assert_eq!(app.find_query, "原");
+    assert_eq!(ctx.memory(|mem| mem.focused()), Some(FindField::Query.id()));
+    send(
+        &mut app,
+        vec![command_key(Key::H), egui::Event::Text("新".into())],
+    );
+    assert_eq!(app.replace_query, "新");
+    assert_eq!(
+        ctx.memory(|mem| mem.focused()),
+        Some(FindField::Replacement.id())
+    );
+    assert_eq!(app.active_selection(0), 0..2);
+    assert_eq!(app.session[0].content, "原文🙂");
+}
+
+#[test]
+fn command_palette_find_actions_route_immediate_typing_to_the_requested_field() {
+    for (command, field) in [("查找", FindField::Query), ("替换", FindField::Replacement)] {
+        for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut app = isolated_app(directory.path());
+            app.new_document();
+            app.state.view_mode = mode;
+            app.insert_text("正文🙂", EditKind::Typing);
+            app.queue_editor_selection(0..2);
+            app.find_query = "原词".into();
+            app.replace_query = "旧值".into();
+            let ctx = Context::default();
+            install_fonts(&ctx);
+            let send = |app: &mut RuporaApp, events| {
+                shortcut_editor_frame(app, &ctx, events);
+                drain_ordered_input(app, &ctx);
+            };
+            send(&mut app, vec![]);
+            app.execute(AppCommand::Palette);
+            send(&mut app, vec![]);
+            send(&mut app, vec![egui::Event::Text(command.into())]);
+            send(
+                &mut app,
+                vec![
+                    egui::Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Text("输入".into()),
+                ],
+            );
+            assert!(!app.command_palette_open && app.find_open);
+            assert_eq!(app.session[0].content, "正文🙂", "{command} {mode:?}");
+            assert_eq!(
+                ctx.memory(|mem| mem.focused()),
+                Some(field.id()),
+                "{command} {mode:?}"
+            );
+            assert_eq!(
+                app.find_query,
+                if field == FindField::Query {
+                    "输入"
+                } else {
+                    "原词"
+                },
+                "{command} {mode:?}"
+            );
+            assert_eq!(
+                app.replace_query,
+                if field == FindField::Replacement {
+                    "输入"
+                } else {
+                    "旧值"
+                },
+                "{command} {mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn command_palette_navigation_executes_the_highlighted_filtered_result_only_once() {
+    let key = |key, pressed| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.state.view_mode = ViewMode::Edit;
+    app.open_command_palette();
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    let send = |app: &mut RuporaApp, events| {
+        shortcut_editor_frame(app, &ctx, events);
+        drain_ordered_input(app, &ctx);
+    };
+    send(&mut app, vec![]);
+    send(&mut app, vec![]);
+    // egui derives repeat from the currently held keys.
+    send(&mut app, vec![key(Key::Enter, true)]);
+    send(&mut app, vec![egui::Event::Text("切换到".into())]);
+    assert_eq!(app.command_selected, Some(0));
+    send(&mut app, vec![key(Key::ArrowDown, true)]);
+    assert_eq!(app.command_selected, Some(1));
+    send(&mut app, vec![key(Key::Enter, true)]);
+    assert!(app.command_palette_open);
+    send(
+        &mut app,
+        vec![key(Key::Enter, false), key(Key::Enter, true)],
+    );
+    assert_eq!(app.state.view_mode, ViewMode::Preview);
+    assert!(!app.command_palette_open);
+    assert!(app.session[0].content.is_empty());
+}
+
+#[test]
+fn replacement_ime_confirmation_waits_for_a_separate_enter_before_changing_text() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.state.view_mode = ViewMode::Edit;
+    app.insert_text("雨后", EditKind::Typing);
+    app.queue_editor_selection(0..1);
+    app.find_query = "雨".into();
+    app.open_find(FindField::Replacement);
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    let enter = egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for events in [
+        vec![],
+        vec![],
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("雪".into())),
+            enter.clone(),
+        ],
+    ] {
+        shortcut_editor_frame(&mut app, &ctx, events);
+        drain_ordered_input(&mut app, &ctx);
+    }
+    assert_eq!(app.replace_query, "雪");
+    assert_eq!(app.session[0].content, "雨后");
+    shortcut_editor_frame(&mut app, &ctx, vec![enter]);
+    drain_ordered_input(&mut app, &ctx);
+    assert_eq!(app.session[0].content, "雪后");
+}
+
+#[test]
+fn command_palette_ime_commit_enter_does_not_trigger_an_action() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.open_command_palette();
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    let enter = egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for events in [
+        vec![],
+        vec![],
+        vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "xin".into(),
+            active_range_chars: None,
+        })],
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("新建".into())),
+            enter.clone(),
+        ],
+    ] {
+        shortcut_editor_frame(&mut app, &ctx, events);
+        drain_ordered_input(&mut app, &ctx);
+    }
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.command_query, "新建");
+    shortcut_editor_frame(&mut app, &ctx, vec![enter]);
+    drain_ordered_input(&mut app, &ctx);
+    assert_eq!(app.session.documents().len(), 2);
 }
 
 #[test]
@@ -4987,20 +5454,275 @@ fn creates_relative_encoded_resource_destinations() {
 }
 
 #[test]
+fn new_and_reselected_documents_take_typing_without_an_extra_click() {
+    for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.state.view_mode = mode;
+        app.new_document();
+        app.execute(AppCommand::New);
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let send = |app: &mut RuporaApp, events| {
+            shortcut_editor_frame(app, &ctx, events);
+            drain_ordered_input(app, &ctx);
+        };
+        send(&mut app, vec![]);
+        send(&mut app, vec![egui::Event::Text("第二篇".into())]);
+        assert_eq!(app.session[1].content, "第二篇", "{mode:?}");
+        app.select_document(0);
+        send(&mut app, vec![]);
+        send(&mut app, vec![egui::Event::Text("第一篇".into())]);
+        app.select_document(1);
+        send(&mut app, vec![]);
+        assert!(
+            app.status.contains(&app.session[1].title()),
+            "{mode:?} {}",
+            app.status
+        );
+        send(&mut app, vec![egui::Event::Text("🙂".into())]);
+        assert_eq!(app.session[0].content, "第一篇", "{mode:?}");
+        assert_eq!(app.session[1].content, "第二篇🙂", "{mode:?}");
+    }
+}
+
+#[test]
+fn switching_tabs_between_keystrokes_preserves_document_ownership_and_undo_boundaries() {
+    let tab = |shift| egui::Event::Key {
+        key: Key::Tab,
+        physical_key: Some(Key::Tab),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            ctrl: true,
+            command: !cfg!(target_os = "macos"),
+            shift,
+            ..Default::default()
+        },
+    };
+    for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.state.view_mode = mode;
+        app.state.show_sidebar = false;
+        for value in ["A", "B", "C"] {
+            app.new_document();
+            let doc = app.session.active_mut().unwrap();
+            doc.content = value.into();
+            doc.update_after_edit();
+            app.queue_editor_selection(1..1);
+        }
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        shortcut_editor_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("甲🙂".into()),
+                tab(false),
+                egui::Event::Text("乙".into()),
+                tab(true),
+                egui::Event::Text("丙".into()),
+            ],
+        );
+        drain_ordered_input(&mut app, &ctx);
+        assert_eq!(app.session.active_index(), Some(2), "{mode:?}");
+        assert_eq!(app.session[0].content, "A乙", "{mode:?}");
+        assert_eq!(app.session[1].content, "B", "{mode:?}");
+        assert_eq!(app.session[2].content, "C甲🙂丙", "{mode:?}");
+        assert_eq!(app.active_selection(2), 4..4);
+        app.undo_active();
+        assert_eq!(app.session[2].content, "C甲🙂", "{mode:?}");
+        app.execute(AppCommand::NextDocument);
+        assert_eq!(app.active_selection(0), 2..2);
+        app.undo_active();
+        assert_eq!(app.session[0].content, "A");
+        app.execute(AppCommand::PreviousDocument);
+        assert_eq!(app.active_selection(2), 3..3);
+    }
+}
+
+#[test]
+fn close_shortcut_targets_only_one_clean_document_and_ignores_repeats_or_modals() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    for name in ["a.md", "b.md", "c.md"] {
+        let path = directory.path().join(name);
+        fs::write(&path, name).unwrap();
+        app.open_paths([path]);
+    }
+    app.activate_document(1);
+    app.queue_editor_selection(1..1);
+    let ctx = Context::default();
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    shortcut_editor_frame(&mut app, &ctx, vec![command_key(Key::W)]);
+    drain_ordered_input(&mut app, &ctx);
+    assert_eq!(app.session.documents().len(), 2);
+    assert_eq!(app.session.active().unwrap().title(), "c.md");
+    let mut repeat = command_key(Key::W);
+    if let egui::Event::Key { repeat, .. } = &mut repeat {
+        *repeat = true;
+    }
+    shortcut_editor_frame(&mut app, &ctx, vec![repeat]);
+    drain_ordered_input(&mut app, &ctx);
+    assert_eq!(app.session.documents().len(), 2);
+    app.execute(AppCommand::ShortcutSettings);
+    assert!(matches!(
+        app.input_shortcut_action(&command_key(Key::W), false),
+        Some(InputShortcut::Consumed)
+    ));
+    app.shortcut_draft = None;
+    app.state.key_bindings.close_document = "Ctrl+Q".into();
+    assert!(
+        app.input_shortcut_action(&command_key(Key::W), true)
+            .is_none()
+    );
+    shortcut_editor_frame(&mut app, &ctx, vec![command_key(Key::Q)]);
+    drain_ordered_input(&mut app, &ctx);
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.session.active().unwrap().title(), "a.md");
+}
+
+#[test]
 fn parses_configurable_cross_platform_shortcuts() {
     let shortcut = parse_shortcut("Ctrl+Shift+P").unwrap();
     assert!(shortcut.modifiers.command);
     assert!(shortcut.modifiers.shift);
     assert_eq!(shortcut.logical_key, Key::P);
     assert!(parse_shortcut("Ctrl+NoSuchKey").is_none());
+    assert!(parse_shortcut("Ctrl++K").is_none());
+    assert!(parse_shortcut("Shift+Ctrl+Shift+K").is_none());
+    assert!(parse_shortcut("Ctrl+W+").is_none());
+    assert!(parse_shortcut("Ctrl+K+W").is_none());
+    assert!(parse_shortcut("W").is_none());
+    assert!(parse_shortcut("Shift+W").is_none());
+    assert!(parse_shortcut("Tab").is_none());
+    assert!(parse_shortcut("Ctrl+Shift+Tab").is_some());
+    let mut extra_modifier = command_key(Key::W);
+    if let egui::Event::Key { modifiers, .. } = &mut extra_modifier {
+        modifiers.alt = true;
+    }
+    assert!(!event_matches_shortcut(&extra_modifier, "Ctrl+W"));
+    assert!(event_matches_shortcut(&extra_modifier, "Ctrl+Alt+W"));
 }
 
 #[test]
 fn detects_duplicate_shortcuts() {
     let mut bindings = KeyBindings::default();
-    assert!(!duplicate_shortcuts(&bindings));
+    assert!(shortcuts::shortcut_error(&mut bindings).is_none());
     bindings.link.clone_from(&bindings.bold);
-    assert!(duplicate_shortcuts(&bindings));
+    assert!(shortcuts::shortcut_error(&mut bindings).is_some());
+    let mut alternate = KeyBindings {
+        previous_document: "shift + Cmd + tab".into(),
+        ..Default::default()
+    };
+    assert!(shortcuts::shortcut_error(&mut alternate).is_none());
+    alternate.link = "Ctrl+Shift+Tab".into();
+    assert!(shortcuts::shortcut_error(&mut alternate).is_some());
+    for fixed in [
+        "F3",
+        "Shift+F3",
+        "Ctrl+Y",
+        "Cmd+A",
+        "Ctrl+X",
+        "Cmd+Shift+C",
+        "Ctrl+Alt+V",
+    ] {
+        alternate.link = fixed.into();
+        assert!(shortcuts::shortcut_error(&mut alternate).is_some());
+    }
+}
+
+#[test]
+fn shortcut_settings_validate_and_apply_or_discard_the_entire_draft() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.state.key_bindings.save = "F7".into();
+    app.state.view_mode = ViewMode::Edit;
+    app.queue_editor_selection(0..0);
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    apply_theme(&ctx, false);
+    let frame = |app: &mut RuporaApp, events| {
+        let out = editor_frame_at_size(app, &ctx, events, egui::vec2(820.0, 560.0));
+        drain_ordered_input(app, &ctx);
+        out.platform_output.accesskit_update.unwrap()
+    };
+    let click = |app: &mut RuporaApp, label: &str| {
+        let tree = frame(app, vec![]);
+        let (target_node, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .unwrap();
+        assert!(node.bounds().unwrap().y1 <= 560.0, "{label}");
+        assert!(!node.is_disabled(), "{label}");
+        frame(
+            app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                target_tree: TreeId::ROOT,
+                target_node: *target_node,
+                action: Action::Click,
+                data: None,
+            })],
+        );
+    };
+    frame(&mut app, vec![]);
+    app.execute(AppCommand::ShortcutSettings);
+    frame(&mut app, vec![]);
+    app.shortcut_draft.as_mut().unwrap().save = "Ctrl+N".into();
+    frame(&mut app, vec![command_key(Key::N)]);
+    let tree = frame(&mut app, vec![]);
+    let apply = &tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("应用"))
+        .unwrap()
+        .1;
+    assert!(apply.is_disabled());
+    assert!(apply.bounds().unwrap().y1 <= 560.0);
+    assert_eq!(app.state.key_bindings.save, "F7");
+    assert_eq!(app.session.documents().len(), 1);
+    click(&mut app, "恢复默认");
+    assert_eq!(app.shortcut_draft.as_ref().unwrap().save, "Ctrl+S");
+    assert_eq!(app.state.key_bindings.save, "F7");
+    click(&mut app, "取消");
+    assert!(app.shortcut_draft.is_none());
+    assert_eq!(app.state.key_bindings.save, "F7");
+    frame(&mut app, vec![]);
+    app.execute(AppCommand::ShortcutSettings);
+    frame(&mut app, vec![]);
+    app.shortcut_draft.as_mut().unwrap().save = "F8".into();
+    click(&mut app, "应用");
+    assert!(app.shortcut_draft.is_none());
+    assert_eq!(app.state.key_bindings.save, "F8");
+    frame(&mut app, vec![]);
+    app.execute(AppCommand::ShortcutSettings);
+    frame(&mut app, vec![]);
+    app.shortcut_draft.as_mut().unwrap().save = "F9".into();
+    assert!(app.session[0].content.is_empty());
+    frame(
+        &mut app,
+        vec![
+            egui::Event::Key {
+                key: Key::Escape,
+                pressed: true,
+                physical_key: None,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Text("继续".into()),
+        ],
+    );
+    assert!(app.shortcut_draft.is_none());
+    assert_eq!(app.state.key_bindings.save, "F8");
+    assert_eq!(app.session[0].content, "继续");
+    frame(&mut app, vec![egui::Event::Text("编辑".into())]);
+    assert_eq!(app.session[0].content, "继续编辑");
 }
 
 #[test]

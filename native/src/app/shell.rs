@@ -82,7 +82,10 @@ impl RuporaApp {
                                 ui,
                                 AppIcon::Search,
                                 self.find_open,
-                                &format!("查找  {}", self.state.key_bindings.find),
+                                &format!(
+                                    "查找  {}",
+                                    shortcuts::display_shortcut(ui, &self.state.key_bindings.find)
+                                ),
                                 palette,
                             )
                             .command_clicked()
@@ -93,7 +96,10 @@ impl RuporaApp {
                                 self.open_find(FindField::Query);
                             }
                         }
-                        let tooltip = format!("保存  {}", self.state.key_bindings.save);
+                        let tooltip = format!(
+                            "保存  {}",
+                            shortcuts::display_shortcut(ui, &self.state.key_bindings.save)
+                        );
                         let save = if width >= 640.0 {
                             app_action_button(ui, AppIcon::Save, "保存", true, palette, 74.0)
                                 .on_hover_text(tooltip)
@@ -142,7 +148,10 @@ impl RuporaApp {
                 ] {
                     if ui
                         .add_enabled(enabled, icon_button_widget(icon, false, palette))
-                        .on_hover_text(format!("{label}  {shortcut}"))
+                        .on_hover_text(format!(
+                            "{label}  {}",
+                            shortcuts::display_shortcut(ui, shortcut)
+                        ))
                         .command_clicked()
                     {
                         command = Some(action);
@@ -200,7 +209,7 @@ impl RuporaApp {
                 ui,
                 icon,
                 false,
-                format!("{label}  {shortcut}").trim_end(),
+                format!("{label}  {}", shortcuts::display_shortcut(ui, shortcut)).trim_end(),
                 palette,
             )
             .command_clicked()
@@ -227,35 +236,63 @@ impl RuporaApp {
             Self::compact_menu_contents(ui, "more-menu-scroll", |ui| {
                 if ui
                     .button("新建")
-                    .on_hover_text(&self.state.key_bindings.new_document)
+                    .on_hover_text(shortcuts::display_shortcut(
+                        ui,
+                        &self.state.key_bindings.new_document,
+                    ))
                     .command_clicked()
                 {
                     self.execute(AppCommand::New);
                 }
                 if ui
                     .button("打开")
-                    .on_hover_text(&self.state.key_bindings.open_file)
+                    .on_hover_text(shortcuts::display_shortcut(
+                        ui,
+                        &self.state.key_bindings.open_file,
+                    ))
                     .command_clicked()
                 {
                     self.execute(AppCommand::Open);
                 }
                 if ui
                     .button("文件夹")
-                    .on_hover_text(&self.state.key_bindings.open_folder)
+                    .on_hover_text(shortcuts::display_shortcut(
+                        ui,
+                        &self.state.key_bindings.open_folder,
+                    ))
                     .command_clicked()
                 {
                     self.execute(AppCommand::OpenFolder);
                 }
                 if ui
                     .button("保存")
-                    .on_hover_text(&self.state.key_bindings.save)
+                    .on_hover_text(shortcuts::display_shortcut(
+                        ui,
+                        &self.state.key_bindings.save,
+                    ))
                     .command_clicked()
                 {
                     self.execute(AppCommand::Save);
                 }
                 if ui
+                    .add_enabled(
+                        self.session
+                            .documents()
+                            .iter()
+                            .any(|document| document.dirty),
+                        Button::new("全部保存"),
+                    )
+                    .command_clicked()
+                {
+                    self.execute(AppCommand::SaveAll);
+                    ui.close();
+                }
+                if ui
                     .button("另存为")
-                    .on_hover_text(&self.state.key_bindings.save_as)
+                    .on_hover_text(shortcuts::display_shortcut(
+                        ui,
+                        &self.state.key_bindings.save_as,
+                    ))
                     .command_clicked()
                 {
                     self.execute(AppCommand::SaveAs);
@@ -266,7 +303,10 @@ impl RuporaApp {
                 let can_undo = self.session.active().is_some_and(Document::can_undo);
                 if ui
                     .add_enabled(can_undo, Button::new("撤销"))
-                    .on_hover_text(&self.state.key_bindings.undo)
+                    .on_hover_text(shortcuts::display_shortcut(
+                        ui,
+                        &self.state.key_bindings.undo,
+                    ))
                     .command_clicked()
                 {
                     self.execute(AppCommand::Undo);
@@ -274,7 +314,10 @@ impl RuporaApp {
                 let can_redo = self.session.active().is_some_and(Document::can_redo);
                 if ui
                     .add_enabled(can_redo, Button::new("重做"))
-                    .on_hover_text(&self.state.key_bindings.redo)
+                    .on_hover_text(shortcuts::display_shortcut(
+                        ui,
+                        &self.state.key_bindings.redo,
+                    ))
                     .command_clicked()
                 {
                     self.execute(AppCommand::Redo);
@@ -364,14 +407,20 @@ impl RuporaApp {
                 ui.menu_button("格式", |ui| {
                     Self::compact_menu_contents(ui, "format-menu-scroll", |ui| {
                         if ui
-                            .button(format!("粗体    {}", self.state.key_bindings.bold))
+                            .button(format!(
+                                "粗体    {}",
+                                shortcuts::display_shortcut(ui, &self.state.key_bindings.bold)
+                            ))
                             .command_clicked()
                         {
                             self.execute(AppCommand::Format(MarkdownCommand::Bold));
                             ui.close();
                         }
                         if ui
-                            .button(format!("斜体    {}", self.state.key_bindings.italic))
+                            .button(format!(
+                                "斜体    {}",
+                                shortcuts::display_shortcut(ui, &self.state.key_bindings.italic)
+                            ))
                             .command_clicked()
                         {
                             self.execute(AppCommand::Format(MarkdownCommand::Italic));
@@ -386,7 +435,10 @@ impl RuporaApp {
                             ui.close();
                         }
                         if ui
-                            .button(format!("链接    {}", self.state.key_bindings.link))
+                            .button(format!(
+                                "链接    {}",
+                                shortcuts::display_shortcut(ui, &self.state.key_bindings.link)
+                            ))
                             .command_clicked()
                         {
                             self.execute(AppCommand::Format(MarkdownCommand::Link));
@@ -457,18 +509,23 @@ impl RuporaApp {
                 });
                 if ui
                     .button("查找")
-                    .on_hover_text(&self.state.key_bindings.find)
+                    .on_hover_text(shortcuts::display_shortcut(
+                        ui,
+                        &self.state.key_bindings.find,
+                    ))
                     .command_clicked()
                 {
                     self.open_find(FindField::Query);
                 }
                 if ui
                     .button("命令")
-                    .on_hover_text(&self.state.key_bindings.command_palette)
+                    .on_hover_text(shortcuts::display_shortcut(
+                        ui,
+                        &self.state.key_bindings.command_palette,
+                    ))
                     .command_clicked()
                 {
-                    self.command_palette_open = true;
-                    self.command_focus_requested = true;
+                    self.open_command_palette();
                 }
                 ui.separator();
                 ui.menu_button("外观与导航", |ui| {
@@ -480,6 +537,11 @@ impl RuporaApp {
                         }
                         ui.checkbox(&mut self.state.show_outline, "大纲");
                         ui.checkbox(&mut self.state.show_sidebar, "文稿架");
+                        ui.separator();
+                        if ui.button("快捷键设置…").command_clicked() {
+                            self.execute(AppCommand::ShortcutSettings);
+                            ui.close();
+                        }
                     });
                 });
             });
@@ -511,126 +573,39 @@ impl RuporaApp {
             .inner
     }
 
-    fn find_field(&mut self, ui: &mut Ui, field: FindField, width: f32) -> egui::Response {
-        let (value, hint) = match field {
-            FindField::Query => (&mut self.find_query, "查找内容"),
-            FindField::Replacement => (&mut self.replace_query, "替换为"),
-        };
-        let response = ui.add_sized(
-            [width, 30.0],
-            TextEdit::singleline(value)
-                .id(field.id())
-                .hint_text(hint)
-                .return_key(None),
-        );
-        crate::editor_buffer::set_accessible_label(ui.ctx(), field.id(), hint);
-        if self.find_focus_requested == Some(field) {
-            self.find_focus_requested = None;
-            response.request_focus();
-            let mut state = TextEdit::load_state(ui.ctx(), field.id()).unwrap_or_default();
-            state.cursor.set_char_range(Some(CCursorRange::two(
-                CCursor::new(0),
-                CCursor::new(value.chars().count()),
-            )));
-            state.store(ui.ctx(), field.id());
-        }
-        // Keep the text field focused. Forwarding Enter to the newly selected
-        // document range would replace a match with a newline.
-        if response.has_focus()
-            && let Some((modifiers, repeat)) = ui.input_mut(|input| {
-                let (modifiers, repeat) = input.events.iter().find_map(|event| match event {
-                    egui::Event::Key {
-                        key: Key::Enter,
-                        pressed: true,
-                        modifiers,
-                        repeat,
-                        ..
-                    } => Some((*modifiers, *repeat)),
-                    _ => None,
-                })?;
-                input.consume_key(modifiers, Key::Enter);
-                Some((modifiers, repeat))
-            })
-            && !modifiers.command
-            && !modifiers.ctrl
-            && !modifiers.alt
-        {
-            if field == FindField::Replacement && !modifiers.shift {
-                if !repeat {
-                    self.replace_current();
-                }
-            } else {
-                self.find_match(!modifiers.shift);
-            }
-        }
-        response
-    }
-
-    pub(super) fn find_bar(&mut self, root: &mut Ui) {
-        if !self.find_open {
+    fn open_documents_header(&mut self, ui: &mut Ui, palette: AppPalette) {
+        let dirty = self
+            .session
+            .documents()
+            .iter()
+            .filter(|doc| doc.dirty)
+            .count();
+        if dirty < 2 {
+            library_section(ui, "正在编辑", palette);
             return;
         }
-        let palette = app_palette(self.state.dark);
-        Panel::top("find-and-replace")
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.canvas)
-                    .inner_margin(Margin::symmetric(20, 10)),
-            )
-            .show(root, |ui| {
-                let field_width = (ui.available_width() - 278.0).clamp(110.0, 360.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("查找").size(13.0));
-                    let query = self.find_field(ui, FindField::Query, field_width);
-                    for (icon, forward, label) in [
-                        (AppIcon::ArrowUp, false, "上一个匹配项 · Shift+Enter"),
-                        (AppIcon::ArrowDown, true, "下一个匹配项 · Enter"),
-                    ] {
-                        if ui
-                            .add_enabled(
-                                !self.find_query.is_empty(),
-                                icon_button_widget(icon, false, palette),
-                            )
-                            .on_hover_text(label)
-                            .command_clicked()
-                        {
-                            self.find_match(forward);
-                            query.request_focus();
-                        }
-                    }
-                    ui.checkbox(&mut self.find_match_case, "区分大小写");
-                    if app_icon_button(ui, AppIcon::Close, false, "关闭查找", palette)
-                        .command_clicked()
-                    {
-                        self.close_find();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("替换").size(13.0));
-                    let replacement = self.find_field(ui, FindField::Replacement, field_width);
-                    let can_replace = !self.find_query.is_empty();
-                    if ui
-                        .add_enabled(
-                            can_replace,
-                            Button::new("替换").min_size(Vec2::new(64.0, 30.0)),
-                        )
-                        .command_clicked()
-                    {
-                        self.replace_current();
-                        replacement.request_focus();
-                    }
-                    if ui
-                        .add_enabled(
-                            can_replace,
-                            Button::new("全部替换").min_size(Vec2::new(88.0, 30.0)),
-                        )
-                        .command_clicked()
-                    {
-                        self.replace_all_matches();
-                        replacement.request_focus();
-                    }
-                });
+        ui.horizontal(|ui| {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("正在编辑")
+                    .size(12.0)
+                    .color(palette.secondary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = RichText::new(format!("全部保存 · {dirty}"))
+                    .size(12.0)
+                    .color(palette.accent);
+                if ui
+                    .add(Button::new(label).frame(false).truncate())
+                    .on_hover_text(format!("保存全部 {dirty} 篇已修改的文稿"))
+                    .reveal_on_focus()
+                    .command_clicked()
+                {
+                    self.execute(AppCommand::SaveAll);
+                }
             });
+        });
+        ui.add_space(6.0);
     }
 
     pub(super) fn sidebar(&mut self, root: &mut Ui) {
@@ -699,7 +674,10 @@ impl RuporaApp {
                 ui.horizontal(|ui| {
                     let width = ui.available_width() - 40.0;
                     if app_action_button(ui, AppIcon::New, "新建文稿", true, palette, width)
-                        .on_hover_text(&self.state.key_bindings.new_document)
+                        .on_hover_text(shortcuts::display_shortcut(
+                            ui,
+                            &self.state.key_bindings.new_document,
+                        ))
                         .command_clicked()
                     {
                         self.execute(AppCommand::New);
@@ -708,7 +686,10 @@ impl RuporaApp {
                         ui,
                         AppIcon::Folder,
                         false,
-                        &format!("打开文件  {}", self.state.key_bindings.open_file),
+                        &format!(
+                            "打开文件  {}",
+                            shortcuts::display_shortcut(ui, &self.state.key_bindings.open_file)
+                        ),
                         palette,
                     )
                     .command_clicked()
@@ -731,7 +712,7 @@ impl RuporaApp {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         if !self.session.documents().is_empty() {
-                            library_section(ui, "正在编辑", palette);
+                            self.open_documents_header(ui, palette);
                             let layout = (
                                 self.session.active_id(),
                                 self.session.documents().len(),
@@ -833,7 +814,10 @@ impl RuporaApp {
                             palette,
                             ui.available_width(),
                         )
-                        .on_hover_text(&self.state.key_bindings.open_folder)
+                        .on_hover_text(shortcuts::display_shortcut(
+                            ui,
+                            &self.state.key_bindings.open_folder,
+                        ))
                         .reveal_on_focus()
                         .command_clicked()
                         {
@@ -898,7 +882,7 @@ impl RuporaApp {
                     }
                 }
                 if let Some(index) = activate {
-                    self.activate_document(index);
+                    self.select_document(index);
                 }
                 if let Some(index) = close {
                     self.close_document(index);
@@ -1032,7 +1016,7 @@ impl RuporaApp {
             });
         });
         if let Some(index) = activate {
-            self.activate_document(index);
+            self.select_document(index);
         }
     }
 
@@ -1073,7 +1057,32 @@ impl RuporaApp {
                         ui.add_space(16.0);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(doc) = self.session.active() {
+                        if let Some(error) = &self.recovery_error {
+                            // Keep the warning visible across ordinary status
+                            // updates, even if there is no room for statistics.
+                            let detail = format!("{error}\n请手动保存文稿。点击重试更新恢复记录。");
+                            let retry = ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("草稿备份异常 · 重试")
+                                            .size(12.0)
+                                            .color(ui.visuals().warn_fg_color),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&detail);
+                            ui.ctx().accesskit_node_builder(retry.id, |node| {
+                                node.set_description(detail);
+                            });
+                            if retry.command_clicked() {
+                                self.save_recovery_snapshot();
+                                self.status = self
+                                    .recovery_error
+                                    .clone()
+                                    .unwrap_or_else(|| "草稿恢复记录已更新".to_owned());
+                            }
+                            ui.add_space(12.0);
+                        } else if let Some(doc) = self.session.active() {
                             let a = &doc.analysis;
                             let info = format!(
                                 "{} 字符    {} 行    {}    {}",

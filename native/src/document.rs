@@ -483,6 +483,12 @@ impl Document {
         !self.undo_history.is_empty()
     }
 
+    /// A later visit to this document starts a separate undo step, even
+    /// when both bursts fall within the typing coalescing window.
+    pub(crate) fn finish_typing_group(&mut self) {
+        self.typing_group_open = false;
+    }
+
     pub fn can_redo(&self) -> bool {
         !self.redo_history.is_empty()
     }

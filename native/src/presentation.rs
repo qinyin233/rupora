@@ -725,6 +725,17 @@ pub(crate) fn visual_text_format(
     format
 }
 
+/// Clipped dialogs need a visible scroll affordance even without a mouse.
+pub(crate) fn dialog_scroll(ui: &mut Ui, max_height: f32) -> egui::ScrollArea {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.foreground_color = true;
+    scroll.floating_width = 3.0;
+    scroll.floating_allocated_width = 9.0;
+    scroll.dormant_handle_opacity = 0.36;
+    scroll.active_handle_opacity = 0.52;
+    egui::ScrollArea::vertical().max_height(max_height)
+}
+
 pub(crate) fn apply_theme(ctx: &Context, dark: bool) {
     let palette = app_palette(dark);
     let mut visuals = if dark {
@@ -744,6 +755,7 @@ pub(crate) fn apply_theme(ctx: &Context, dark: bool) {
     visuals.text_edit_bg_color = Some(palette.surface);
     visuals.code_bg_color = palette.code_bg;
     visuals.hyperlink_color = palette.accent;
+    visuals.warn_fg_color = palette.accent;
     visuals.selection.bg_fill = palette.accent_soft;
     visuals.selection.stroke = Stroke::new(1.5, palette.accent);
     visuals.button_frame = true;
@@ -787,7 +799,7 @@ pub(crate) fn apply_theme(ctx: &Context, dark: bool) {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(10.0, 5.0);
         style.spacing.interact_size = Vec2::new(32.0, 30.0);
-        style.spacing.window_margin = Margin::same(18);
+        style.spacing.window_margin = Margin::same(14);
         style.spacing.scroll.bar_width = 7.0;
         style.spacing.scroll.floating_width = 2.0;
         style.spacing.scroll.foreground_color = false;
@@ -796,7 +808,7 @@ pub(crate) fn apply_theme(ctx: &Context, dark: bool) {
         style.spacing.scroll.interact_background_opacity = 0.0;
         style.text_styles.insert(
             TextStyle::Heading,
-            FontId::new(32.0, FontFamily::Proportional),
+            FontId::new(18.0, FontFamily::Proportional),
         );
         style
             .text_styles

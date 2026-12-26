@@ -59,6 +59,14 @@ impl DocumentSession {
         self.active_id
     }
 
+    pub(crate) fn dirty_ids(&self) -> Vec<u64> {
+        self.documents
+            .iter()
+            .filter(|doc| doc.dirty)
+            .map(Document::id)
+            .collect()
+    }
+
     pub(crate) fn active_index(&self) -> Option<usize> {
         self.active_id.and_then(|id| self.index_of(id))
     }
@@ -91,6 +99,9 @@ impl DocumentSession {
     /// Inserts an already opened or recovered document and makes it active.
     pub(crate) fn insert(&mut self, document: Document) -> u64 {
         let id = document.id();
+        if let Some(previous) = self.active_mut() {
+            previous.finish_typing_group();
+        }
         self.documents.push(document);
         self.active_id = Some(id);
         id
@@ -100,6 +111,9 @@ impl DocumentSession {
     pub(crate) fn activate(&mut self, id: u64) -> bool {
         if self.active_id == Some(id) || self.get(id).is_none() {
             return false;
+        }
+        if let Some(previous) = self.active_mut() {
+            previous.finish_typing_group();
         }
         self.active_id = Some(id);
         true

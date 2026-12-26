@@ -1,6 +1,212 @@
 use super::*;
 
 #[test]
+fn save_all_preserves_the_active_view_and_each_documents_encoding_and_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("一.md");
+    let clean = directory.path().join("二.md");
+    let last = directory.path().join("三.md");
+    let utf16 = |text: &str| {
+        [0xff, 0xfe]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect::<Vec<_>>()
+    };
+    fs::write(&first, "\u{feff}一\r\n二").unwrap();
+    fs::write(&clean, "clean").unwrap();
+    fs::write(&last, utf16("甲\n乙")).unwrap();
+    let mut app = product_app(directory.path());
+    app.open_paths([first.clone(), clean.clone(), last.clone()]);
+    for index in [0, 2] {
+        app.session[index].edit(EditKind::Typing, None, |text| {
+            text.push_str("\n🙂");
+            None
+        });
+    }
+    // A clean document must never be rewritten, even if the disk changed.
+    fs::write(&clean, "changed outside").unwrap();
+    app.activate_document(0);
+    app.queue_editor_selection(2..4);
+    let view = app.editor_surface.bookmark();
+    let active = app.session.active_id();
+    app.save_recovery_snapshot();
+    assert_eq!(app.recovery_store.load().unwrap().len(), 2);
+    app.execute(AppCommand::SaveAll);
+    assert_eq!(fs::read_to_string(first).unwrap(), "\u{feff}一\r\n二\r\n🙂");
+    assert_eq!(fs::read_to_string(clean).unwrap(), "changed outside");
+    assert_eq!(fs::read(last).unwrap(), utf16("甲\n乙\n🙂"));
+    assert_eq!(app.session.active_id(), active);
+    assert_eq!(app.editor_surface.cursor(), view.cursor);
+    assert!(app.session.dirty_ids().is_empty());
+    assert!(app.recovery_store.load().unwrap().is_empty());
+    for index in [0, 2] {
+        app.session[index].undo().unwrap();
+        assert!(app.session[index].dirty);
+        app.session[index].redo().unwrap();
+        assert!(!app.session[index].dirty);
+    }
+}
+
+#[test]
+fn save_all_stops_on_cancel_or_io_failure_and_checkpoints_only_remaining_drafts() {
+    for cancel in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = product_app(directory.path());
+        for text in ["已完成", "待处理🙂", "未开始"] {
+            app.new_document();
+            app.insert_text(text, EditKind::Typing);
+        }
+        let first = directory.path().join("first.md");
+        let blocked = directory.path().join("not-a-directory");
+        fs::write(&blocked, "regular file").unwrap();
+        let mut prompts = 0;
+        let result = app.try_save_all(
+            |_, as_utf8| {
+                assert!(!as_utf8);
+                prompts += 1;
+                match prompts {
+                    1 => Some(first.clone()),
+                    2 if cancel => None,
+                    2 => Some(blocked.join("second.md")),
+                    _ => panic!("asked for another save after interruption"),
+                }
+            },
+            |_, _| panic!("unexpected conflict"),
+        );
+        if cancel {
+            assert!(!result.unwrap());
+        } else {
+            assert!(result.unwrap_err().contains("仍有 2 篇未保存"));
+        }
+        assert_eq!(prompts, 2);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "已完成");
+        assert_eq!(fs::read_to_string(&blocked).unwrap(), "regular file");
+        assert_eq!(app.session.active_index(), Some(1));
+        assert!(!app.session[0].dirty);
+        assert!(app.session[1].dirty && app.session[2].dirty);
+        let recovered = app.recovery_store.load().unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].content, "待处理🙂");
+        assert_eq!(recovered[1].content, "未开始");
+        assert!(!app.allow_close && !app.discard_recovery_on_exit);
+    }
+}
+
+#[test]
+fn save_all_rejects_selecting_an_earlier_tabs_target_without_losing_either_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = product_app(directory.path());
+    for text in ["已保存的甲", "保留的乙🙂"] {
+        app.new_document();
+        app.insert_text(text, EditKind::Typing);
+    }
+    let path = directory.path().join("同名.md");
+    let error = app
+        .try_save_all(|_, _| Some(path.clone()), |_, _| panic!())
+        .unwrap_err();
+    assert!(error.contains("另一篇已打开的文稿"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "已保存的甲");
+    assert!(!app.session[0].dirty);
+    assert!(app.session[1].dirty);
+    assert!(app.session[1].path.is_none());
+    assert!(app.session[1].can_undo());
+    assert_eq!(app.session.active_index(), Some(1));
+    let remaining = app.recovery_store.load().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].content, "保留的乙🙂");
+    assert!(
+        app.save_to_selected_path(1, path.clone(), Some(TextEncoding::Utf8))
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "已保存的甲");
+}
+
+#[test]
+fn save_all_stops_on_declined_overwrite_before_the_next_document() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("冲突.md");
+    fs::write(&path, "原文").unwrap();
+    let mut app = product_app(directory.path());
+    app.open_paths([path.clone()]);
+    app.insert_text("改动", EditKind::Typing);
+    app.new_document();
+    app.insert_text("另一篇", EditKind::Typing);
+    fs::write(&path, "外部版本").unwrap();
+    let result = app.try_save_all(
+        |_, _| panic!("must stop on first conflict"),
+        |_, exists| {
+            assert!(exists);
+            false
+        },
+    );
+    assert!(!result.unwrap());
+    assert_eq!(fs::read_to_string(path).unwrap(), "外部版本");
+    assert_eq!(app.session.active_index(), Some(0));
+    assert!(app.external_changes.has_conflict(app.session[0].id()));
+    assert_eq!(app.recovery_store.load().unwrap().len(), 2);
+}
+
+#[test]
+fn exit_draft_list_disambiguates_matching_filenames_and_skips_clean_tabs() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = product_app(directory.path());
+    for folder in ["甲", "乙", "未修改"] {
+        let root = directory.path().join(folder);
+        fs::create_dir(&root).unwrap();
+        let path = root.join("README.md");
+        fs::write(&path, "原文").unwrap();
+        app.open_paths([path]);
+        if folder != "未修改" {
+            app.insert_text("更新", EditKind::Typing);
+        }
+    }
+    let names = app.exit_draft_list();
+    assert_eq!(names.lines().count(), 2);
+    for index in [0, 1] {
+        let path = app.session[index].path.as_ref().unwrap();
+        assert!(names.contains(&path.display().to_string()));
+    }
+    app.session[0].undo().unwrap();
+    assert_eq!(app.exit_draft_list(), "• README.md");
+}
+
+#[test]
+fn exit_choice_distinguishes_saving_discarding_and_continuing_to_edit() {
+    for choice in [
+        MessageDialogResult::Yes,
+        MessageDialogResult::No,
+        MessageDialogResult::Cancel,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("exit.md");
+        fs::write(&path, "start").unwrap();
+        let mut app = product_app(directory.path());
+        app.open_paths([path.clone()]);
+        app.insert_text("🙂", EditKind::Typing);
+        app.save_recovery_snapshot();
+        let exit = choice != MessageDialogResult::Cancel;
+        assert_eq!(app.resolve_exit(choice.clone()), exit);
+        assert_eq!(app.allow_close, exit);
+        assert_eq!(
+            app.discard_recovery_on_exit,
+            choice == MessageDialogResult::No
+        );
+        if exit {
+            eframe::App::on_exit(&mut app, None);
+            assert!(app.recovery_store.load().unwrap().is_empty());
+        } else {
+            assert_eq!(app.recovery_store.load().unwrap()[0].content, "start🙂");
+        }
+        let expected = if choice == MessageDialogResult::Yes {
+            "start🙂"
+        } else {
+            "start"
+        };
+        assert_eq!(fs::read_to_string(path).unwrap(), expected);
+    }
+}
+
+#[test]
 fn product_document_reference_context_updates_and_preserves_link_positions() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = product_app(directory.path());

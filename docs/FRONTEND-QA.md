@@ -1,5 +1,25 @@
 # 原生界面验收记录
 
+## 2026-12-26 多文稿、命令面板与草稿恢复
+
+Windows 上通过合成 egui 输入和临时文件复查以下行为。另用本机字体离屏查看写作、窄分栏、明暗命令面板、快捷键设置和备份告警。系统输入法和已安装应用的验收仍单独记录。
+
+| 场景 | 复查内容 |
+| --- | --- |
+| 820×560，文稿架、分栏和大纲 | 两篇修改才显示「全部保存」。浅色使用指针，深色使用 AccessKit 操作。核对两份中文文件、emoji、光标和恢复记录 |
+| 连续输入和切换 | 在写作、源码和分栏中穿插 `Ctrl+Tab`、`Ctrl+Shift+Tab` 和输入事件。回到原文稿后撤销只影响切回后的输入 |
+| 有滚动条的命令面板 | 用上键从空搜索跳到末项，检查可见边界和选中状态。搜索缩小结果集后按上下键和回车，核对执行命令。输入法提交与同批回车不会触发命令 |
+| 查找和替换 | 检查最小宽度下的复选框和匹配计数。切换大小写、撤销、切换文稿后核对读屏状态。用分段边界处的中文、emoji 和重叠文字对照全部替换的实际数量 |
+| 快捷键设置 | 无效或重复键位禁用应用，恢复默认后取消不改变原配置。Esc 后紧跟的中文保留在当前文稿 |
+| 草稿目录不可写 | 让普通文件占据备份目录。其他状态消息出现后告警仍可见，修复路径并点击重试后检查草稿和未保存标记 |
+
+```sh
+cargo test --locked --lib -- narrow_shelf switching_tabs new_and_reselected_documents
+cargo test --locked --lib -- command_palette shortcut_settings replacement_ime_confirmation
+cargo test --locked --lib -- match_count find_controls
+cargo test --locked --lib -- failed_draft_backup save_all exit_choice
+```
+
 ## 2026-12-26 文稿架、格式工具与视图切换
 
 [#43](https://github.com/qinyin233/rupora/issues/43) 的新版采用纵向文稿列表，顶部放编辑工具，底部切换视图。以下图像来自 Windows 本机字体、合成文稿和隔离的 egui 上下文。将 egui 输出的三角网格、裁剪区域和纹理离屏绘制为 PNG。图标表单独调用同一组绘制函数。

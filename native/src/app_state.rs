@@ -43,6 +43,9 @@ impl Default for PersistedState {
 #[serde(default)]
 pub(crate) struct KeyBindings {
     pub(crate) new_document: String,
+    pub(crate) close_document: String,
+    pub(crate) next_document: String,
+    pub(crate) previous_document: String,
     pub(crate) open_file: String,
     pub(crate) open_folder: String,
     pub(crate) save: String,
@@ -61,6 +64,9 @@ impl Default for KeyBindings {
     fn default() -> Self {
         Self {
             new_document: "Ctrl+N".to_owned(),
+            close_document: "Ctrl+W".to_owned(),
+            next_document: "Ctrl+Tab".to_owned(),
+            previous_document: "Ctrl+Shift+Tab".to_owned(),
             open_file: "Ctrl+O".to_owned(),
             open_folder: "Ctrl+Shift+O".to_owned(),
             save: "Ctrl+S".to_owned(),
@@ -80,10 +86,17 @@ impl Default for KeyBindings {
 #[derive(Clone, Copy)]
 pub(crate) enum AppCommand {
     New,
+    CloseDocument,
+    NextDocument,
+    PreviousDocument,
     Open,
     OpenFolder,
+    Find,
+    Replace,
+    Palette,
     ShortcutSettings,
     Save,
+    SaveAll,
     SaveAs,
     SaveAsUtf8,
     Undo,
@@ -106,16 +119,20 @@ pub(crate) enum AppCommand {
     SetView(ViewMode),
 }
 
-pub(crate) enum ShortcutAction {
-    Command(AppCommand),
-    Find,
-    Replace,
-    Palette,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_key_bindings_gain_navigation_defaults_without_losing_customizations() {
+        let bindings: KeyBindings =
+            serde_json::from_str(r#"{"save":"F8","find":"Ctrl+L"}"#).unwrap();
+        assert_eq!(bindings.save, "F8");
+        assert_eq!(bindings.find, "Ctrl+L");
+        assert_eq!(bindings.close_document, "Ctrl+W");
+        assert_eq!(bindings.next_document, "Ctrl+Tab");
+        assert_eq!(bindings.previous_document, "Ctrl+Shift+Tab");
+    }
 
     #[test]
     fn defaults_to_the_single_canvas_wysiwyg_editor() {

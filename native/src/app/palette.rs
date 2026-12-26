@@ -1,0 +1,227 @@
+//! Find and run any command with the keyboard or a pointing device.
+use super::*;
+
+pub(super) fn query_id() -> egui::Id {
+    egui::Id::new("command-query")
+}
+
+const COMMANDS: &[(&str, AppCommand)] = &[
+    ("新建文档", AppCommand::New),
+    ("打开文件", AppCommand::Open),
+    ("打开工作区", AppCommand::OpenFolder),
+    ("保存", AppCommand::Save),
+    ("全部保存", AppCommand::SaveAll),
+    ("下一篇文稿", AppCommand::NextDocument),
+    ("上一篇文稿", AppCommand::PreviousDocument),
+    ("关闭当前文稿", AppCommand::CloseDocument),
+    ("另存为", AppCommand::SaveAs),
+    ("另存为 UTF-8…", AppCommand::SaveAsUtf8),
+    ("撤销", AppCommand::Undo),
+    ("重做", AppCommand::Redo),
+    ("查找", AppCommand::Find),
+    ("替换", AppCommand::Replace),
+    ("导出 HTML", AppCommand::ExportHtml),
+    ("导出 PDF", AppCommand::ExportPdf),
+    ("打印", AppCommand::Print),
+    ("编辑表格", AppCommand::EditTable),
+    ("插入目录", AppCommand::InsertToc),
+    ("插入脚注", AppCommand::InsertFootnote),
+    ("粘贴剪贴板图片", AppCommand::PasteImage),
+    ("快捷键设置", AppCommand::ShortcutSettings),
+    ("检查更新", AppCommand::CheckUpdates),
+    ("打开诊断日志目录", AppCommand::OpenDiagnostics),
+    ("关于 RUPORA", AppCommand::About),
+    ("切换到分栏模式", AppCommand::SetView(ViewMode::Split)),
+    ("切换到阅读模式", AppCommand::SetView(ViewMode::Preview)),
+    ("切换到源码模式", AppCommand::SetView(ViewMode::Edit)),
+    (
+        "切换到所见即所得模式",
+        AppCommand::SetView(ViewMode::Hybrid),
+    ),
+    ("格式：粗体", AppCommand::Format(MarkdownCommand::Bold)),
+    ("格式：斜体", AppCommand::Format(MarkdownCommand::Italic)),
+    ("格式：链接", AppCommand::Format(MarkdownCommand::Link)),
+    (
+        "格式：代码块",
+        AppCommand::Format(MarkdownCommand::CodeBlock),
+    ),
+];
+
+fn shortcut_label(command: AppCommand, bindings: &KeyBindings) -> Option<&str> {
+    Some(match command {
+        AppCommand::New => &bindings.new_document,
+        AppCommand::Open => &bindings.open_file,
+        AppCommand::OpenFolder => &bindings.open_folder,
+        AppCommand::Save => &bindings.save,
+        AppCommand::SaveAs => &bindings.save_as,
+        AppCommand::CloseDocument => &bindings.close_document,
+        AppCommand::NextDocument => &bindings.next_document,
+        AppCommand::PreviousDocument => &bindings.previous_document,
+        AppCommand::Undo => &bindings.undo,
+        AppCommand::Redo => &bindings.redo,
+        AppCommand::Find => &bindings.find,
+        AppCommand::Replace => &bindings.replace,
+        AppCommand::Format(MarkdownCommand::Bold) => &bindings.bold,
+        AppCommand::Format(MarkdownCommand::Italic) => &bindings.italic,
+        AppCommand::Format(MarkdownCommand::Link) => &bindings.link,
+        _ => return None,
+    })
+}
+
+impl RuporaApp {
+    pub(super) fn open_command_palette(&mut self) {
+        self.command_palette_open = true;
+        self.command_focus_requested = true;
+    }
+
+    pub(super) fn close_command_palette(&mut self) {
+        self.command_palette_open = false;
+        self.command_focus_requested = false;
+        self.command_query.clear();
+        self.command_selected = None;
+        self.refocus_editor();
+    }
+
+    pub(super) fn command_palette(&mut self, root: &mut Ui) {
+        if !self.command_palette_open {
+            return;
+        }
+        let mut open = true;
+        let mut command = None;
+        let max_height = (root.ctx().content_rect().height() - 240.0).clamp(84.0, 360.0);
+        egui::Window::new("命令面板")
+            .id(egui::Id::new("command-palette"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
+            .fade_in(false)
+            .default_width(460.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(root.ctx(), |ui| {
+                let id = query_id();
+                let response = ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    TextEdit::singleline(&mut self.command_query)
+                        .id(id)
+                        .return_key(None)
+                        .hint_text("搜索命令，例如：全部保存、阅读、粗体"),
+                );
+                crate::editor_buffer::set_accessible_label(ui.ctx(), id, "搜索命令");
+                let opening = std::mem::take(&mut self.command_focus_requested);
+                if opening {
+                    self.editor_surface.cancel_focus_request();
+                    response.request_focus();
+                }
+                let query = self.command_query.trim().to_ascii_lowercase();
+                let filtered: Vec<_> = COMMANDS
+                    .iter()
+                    .copied()
+                    .filter(|(label, _)| {
+                        query.is_empty() || label.to_ascii_lowercase().contains(&query)
+                    })
+                    .collect();
+                let mut reveal = opening || response.changed();
+                if reveal {
+                    self.command_selected =
+                        (!query.is_empty() && !filtered.is_empty()).then_some(0);
+                }
+                let count = filtered.len();
+                if response.has_focus() {
+                    // Do not deliver this Enter to the newly focused editor.
+                    ui.input_mut(|input| {
+                        input.events.retain(|event| {
+                            let egui::Event::Key {
+                                key,
+                                modifiers,
+                                pressed: true,
+                                repeat,
+                                ..
+                            } = event
+                            else {
+                                return true;
+                            };
+                            if !modifiers.is_none()
+                                || !matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Enter)
+                            {
+                                return true;
+                            }
+                            if count == 0 || command.is_some() {
+                                return false;
+                            }
+                            match key {
+                                Key::ArrowDown => {
+                                    self.command_selected =
+                                        Some(self.command_selected.map_or(0, |i| (i + 1) % count))
+                                }
+                                Key::ArrowUp => {
+                                    self.command_selected = Some(
+                                        self.command_selected
+                                            .map_or(count - 1, |i| (i + count - 1) % count),
+                                    )
+                                }
+                                Key::Enter if !repeat => {
+                                    command = self.command_selected.map(|i| filtered[i].1)
+                                }
+                                _ => {}
+                            }
+                            reveal = true;
+                            false
+                        });
+                    });
+                }
+                ui.separator();
+                if count == 0 {
+                    ui.label(RichText::new("没有匹配命令").weak());
+                    return;
+                }
+                dialog_scroll(ui, max_height)
+                    .id_salt("command-results")
+                    .auto_shrink([false, true])
+                    .animated(false)
+                    .show(ui, |ui| {
+                        ui.ctx().accesskit_node_builder(ui.id(), |node| {
+                            node.set_role(egui::accesskit::Role::ListBox);
+                            node.set_label("匹配命令");
+                        });
+                        for (i, (label, action)) in filtered.into_iter().enumerate() {
+                            let active = self.command_selected == Some(i);
+                            let shortcut = shortcut_label(action, &self.state.key_bindings)
+                                .map(|binding| shortcuts::display_shortcut(ui, binding))
+                                .unwrap_or_default();
+                            let button = Button::selectable(active, label)
+                                .shortcut_text(shortcut)
+                                .truncate();
+                            let row = ui
+                                .add_sized([ui.available_width(), 26.0], button)
+                                .reveal_on_focus();
+                            ui.ctx().accesskit_node_builder(row.id, |node| {
+                                node.set_role(egui::accesskit::Role::ListBoxOption);
+                                node.set_label(label);
+                                node.set_selected(active);
+                            });
+                            if active {
+                                ui.ctx().accesskit_node_builder(id, |node| {
+                                    node.set_active_descendant(row.id.accesskit_id());
+                                });
+                            }
+                            if reveal && self.command_selected.unwrap_or_default() == i {
+                                row.scroll_to_me(None);
+                            }
+                            if row.command_clicked() {
+                                command = Some(action);
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.weak(format!(
+                    "↑ ↓ 选择    Enter 执行    Esc 关闭    ·    {count} 项"
+                ));
+            });
+        if !open || command.is_some() {
+            self.close_command_palette();
+        }
+        if let Some(command) = command {
+            self.execute(command);
+        }
+    }
+}

@@ -392,7 +392,7 @@ pub fn apply_smart_pair(
     }
 }
 
-fn byte_matches<'a>(
+pub(crate) fn byte_matches<'a>(
     text: &'a str,
     query: &'a str,
     match_case: bool,
