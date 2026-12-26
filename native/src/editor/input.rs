@@ -133,10 +133,7 @@ pub(super) fn block_for_char_index<'a>(
     blocks: &'a [markdown::MarkdownBlock],
     char_index: usize,
 ) -> &'a markdown::MarkdownBlock {
-    let byte_index = source
-        .char_indices()
-        .nth(char_index)
-        .map_or(source.len(), |(index, _)| index);
+    let byte_index = char_to_byte(source, char_index);
     blocks
         .iter()
         .enumerate()

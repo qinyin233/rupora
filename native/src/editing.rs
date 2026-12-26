@@ -1716,10 +1716,22 @@ fn clamp_char_range(text: &str, range: Range<usize>) -> Range<usize> {
     range.start.min(length).min(range.end)..range.start.max(range.end).min(length)
 }
 
-pub(crate) fn char_to_byte(text: &str, char_index: usize) -> usize {
-    text.char_indices()
+pub(crate) fn char_to_byte(text: &str, mut char_index: usize) -> usize {
+    let mut offset = 0;
+    // A Unicode scalar occupies at least one byte. Skip that safe lower
+    // bound using str's bulk character count, then walk the short tail.
+    while char_index >= 32 {
+        if char_index >= text.len() - offset {
+            return text.len();
+        }
+        let next = text.floor_char_boundary(offset + char_index);
+        char_index -= text[offset..next].chars().count();
+        offset = next;
+    }
+    text[offset..]
+        .char_indices()
         .nth(char_index)
-        .map_or(text.len(), |(byte_index, _)| byte_index)
+        .map_or(text.len(), |(index, _)| offset + index)
 }
 
 /// Finds the complete line break ending at a UTF-8 byte boundary.
@@ -1742,6 +1754,21 @@ fn byte_range_to_char_range(text: &str, range: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn char_offsets_match_every_unicode_boundary_and_clamp_beyond_the_end() {
+        for motif in ["", "ASCII ", "😀", "小巷里的书店", "e\u{301}\r\n猫 🧑‍💻"] {
+            let text = motif.repeat(101);
+            let mut count = 0;
+            for (n, (index, _)) in text.char_indices().enumerate() {
+                assert_eq!(char_to_byte(&text, n), index);
+                count += 1;
+            }
+            for n in [count, count + 1, text.len(), usize::MAX] {
+                assert_eq!(char_to_byte(&text, n), text.len());
+            }
+        }
+    }
 
     #[test]
     fn prefix_edits_preserve_unicode_cursor_positions_without_splitting_shared_bytes() {
