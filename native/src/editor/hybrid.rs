@@ -86,23 +86,29 @@ impl EditorSurface {
             self.hybrid_cross_selection = None;
             return;
         }
-        let before = document.content.clone();
-        let range = clamp_char_range(&before, range);
-        let start = char_to_byte(&before, range.start);
-        let end = char_to_byte(&before, range.end);
-        let action = loop {
-            let Some(action) = take_cross_block_input(ui) else {
-                return;
-            };
+        // A selection can persist for many idle frames. Inspect the source
+        // only once there is an operation, and snapshot only for mutations.
+        let Some(mut action) = take_cross_block_input(ui) else {
+            return;
+        };
+        let range = clamp_char_range(&document.content, range);
+        let start = char_to_byte(&document.content, range.start);
+        let end = char_to_byte(&document.content, range.end);
+        loop {
             if action.copy() {
-                ui.ctx().copy_text(before[start..end].to_owned());
+                ui.ctx().copy_text(document.content[start..end].to_owned());
             }
             if action.replacement().is_some() {
-                break action;
+                break;
             }
             // Copy leaves the selection active. A subsequent edit in this frame
             // must still operate on the full range, before a block-local widget.
-        };
+            let Some(next) = take_cross_block_input(ui) else {
+                return;
+            };
+            action = next;
+        }
+        let before = document.content.clone();
         let mut replacement = action.replacement().expect("replacement action").to_owned();
         let cursor = range.start + replacement.chars().count();
         if !replacement.ends_with('\n')
@@ -171,14 +177,15 @@ impl EditorSurface {
         let Some(cursor) = self.pending_editor_cursor.or(self.editor_cursor) else {
             return false;
         };
-        let before = document.content.clone();
         let selected = cursor_range_to_char_range(cursor);
-        let blocks = document.blocks().to_vec();
-        let block = block_for_char_index(&before, &blocks, selected.start);
-        if char_to_byte(&before, selected.end) > block.range.end {
+        let view = document.render_view();
+        let before = view.source;
+        let blocks = view.blocks;
+        let block_index = block_index_for_char(before, blocks, selected.start);
+        let block = &blocks[block_index];
+        if char_to_byte(before, selected.end) > block.range.end {
             return false;
         }
-        let block_index = blocks.iter().position(|item| item.id == block.id).unwrap();
         let original = &before[block.range.clone()];
         let block_start = before[..block.range.start].chars().count();
         let local =
@@ -188,8 +195,8 @@ impl EditorSurface {
             ..
         } = &event
             && (fenced_boundary_delete_cursor(
-                &before,
-                &blocks,
+                before,
+                blocks,
                 block_index,
                 local.clone(),
                 *key == Key::Backspace,
@@ -198,8 +205,8 @@ impl EditorSurface {
             .is_some()
                 || selected.is_empty()
                     && paragraph_boundary_delete_range(
-                        &before,
-                        &blocks,
+                        before,
+                        blocks,
                         block_index,
                         selected.start,
                         *key,
@@ -212,7 +219,7 @@ impl EditorSurface {
         let projection = VisualProjection::from_markdown_with_context(
             original,
             Some(local.clone()),
-            document.references(),
+            view.references,
         );
         let visual_selection = projection.visual_char_range(original, local.clone());
         let mut visual = projection.text().to_owned();
@@ -223,7 +230,7 @@ impl EditorSurface {
         };
         let linked = if let egui::Event::Paste(text) = &event
             && !visual_selection.is_empty()
-            && !selection_intersects_code(&before, &selected)
+            && !selection_intersects_code(before, &selected)
         {
             let mut source = original.to_owned();
             editing::paste_url_as_markdown_link(
@@ -324,7 +331,7 @@ impl EditorSurface {
             update.selection = selection;
         }
         if block.range.is_empty() && !update.source.trim().is_empty() {
-            let (prefix, suffix) = empty_paragraph_separators(&before, &blocks, block_index);
+            let (prefix, suffix) = empty_paragraph_separators(before, blocks, block_index);
             update.source = format!(
                 "{}{}{}",
                 "\n".repeat(prefix),
@@ -334,9 +341,9 @@ impl EditorSurface {
             update.selection = update.selection.start + prefix..update.selection.end + prefix;
         }
         let next = block_start + update.selection.start..block_start + update.selection.end;
-        document
-            .content
-            .replace_range(block.range.clone(), &update.source);
+        let range = block.range.clone();
+        let before = before.to_owned();
+        document.content.replace_range(range, &update.source);
         document.record_edit(before, Some(selected), Some(next.clone()), kind);
         self.queue_editor_selection(next);
         ui.input_mut(|input| {
@@ -379,28 +386,28 @@ impl EditorSurface {
             let Some(cursor) = self.pending_editor_cursor.or(self.editor_cursor) else {
                 break;
             };
-            let blocks = document.blocks().to_vec();
-            let references = document.references();
-            let source = &document.content;
+            let view = document.render_view();
+            let source = view.source;
+            let blocks = view.blocks;
             let selected = cursor_range_to_char_range(cursor);
-            let block = block_for_char_index(source, &blocks, cursor.primary.index.0);
-            let block_index = blocks.iter().position(|item| item.id == block.id).unwrap();
+            let block_index = block_index_for_char(source, blocks, cursor.primary.index.0);
+            let block = &blocks[block_index];
             let cross = self.hybrid_cross_selection.is_some()
                 || !selected.is_empty()
-                    && block_for_char_index(source, &blocks, selected.start).id
-                        != block_for_char_index(source, &blocks, selected.end - 1).id;
+                    && block_for_char_index(source, blocks, selected.start).id
+                        != block_for_char_index(source, blocks, selected.end - 1).id;
             let target = if !modifiers.command && matches!(key, Key::PageUp | Key::PageDown) {
                 Some(hybrid_page_cursor(
                     ui,
-                    source,
-                    &blocks,
+                    &view,
+                    block_index,
                     cursor.primary.index.0,
                     key == Key::PageDown,
                     options.dark,
                 ))
             } else if modifiers.command && matches!(key, Key::Home | Key::End) {
                 Some(if !modifiers.shift {
-                    hybrid_document_edge(source, &blocks, key == Key::End)
+                    hybrid_document_edge(source, blocks, key == Key::End)
                 } else if key == Key::Home {
                     0
                 } else {
@@ -426,7 +433,7 @@ impl EditorSurface {
                 let start = source[..block.range.start].chars().count();
                 fenced_boundary_delete_cursor(
                     source,
-                    &blocks,
+                    blocks,
                     block_index,
                     selected.start.saturating_sub(start)..selected.end.saturating_sub(start),
                     key == Key::Backspace,
@@ -438,11 +445,11 @@ impl EditorSurface {
                     }
                     hybrid_boundary_arrow_cursor(
                         source,
-                        &blocks,
+                        blocks,
                         block_index,
                         selected.start,
                         key,
-                        references.clone(),
+                        view.references.clone(),
                     )
                 })
             } else {
@@ -453,14 +460,14 @@ impl EditorSurface {
                 && selected.is_empty()
                 && let Some(range) = paragraph_boundary_delete_range(
                     source,
-                    &blocks,
+                    blocks,
                     block_index,
                     selected.start,
                     key,
                 )
             {
                 let next = source[..range.start].chars().count();
-                let before = source.clone();
+                let before = source.to_owned();
                 document.content.replace_range(range, "");
                 document.record_edit(before, Some(selected), Some(next..next), EditKind::Typing);
                 self.queue_editor_selection(next..next);
@@ -513,7 +520,7 @@ impl EditorSurface {
                 let projection = VisualProjection::from_markdown_with_context(
                     text,
                     Some(local_selection.clone()),
-                    references,
+                    view.references,
                 );
                 let palette = app_palette(options.dark);
                 let width = (document_page_layout(ui.available_width(), ui.available_height())
@@ -587,15 +594,19 @@ impl EditorSurface {
         self.finish_leading_ime_cancel(ui, document);
         self.prepare_hybrid_navigation(ui, document, options);
         if has_leading_select_all(ui, self.editor_widget_id) {
-            let blocks = document.blocks().to_vec();
-            let source = &document.content;
+            let view = document.render_view();
+            let source = view.source;
             let cursor = self
                 .editor_cursor
                 .map_or(0, |cursor| cursor.primary.index.0);
-            let block = block_for_char_index(source, &blocks, cursor);
+            let block = block_for_char_index(source, view.blocks, cursor);
             let start = source[..block.range.start].chars().count();
             let end = source[..block.range.end].chars().count();
-            let projection = VisualProjection::from_markdown(&source[block.range.clone()]);
+            let projection = VisualProjection::from_markdown_with_context(
+                &source[block.range.clone()],
+                None,
+                view.references,
+            );
             let selected = self
                 .editor_cursor
                 .map(cursor_range_to_char_range)
@@ -624,17 +635,19 @@ impl EditorSurface {
         }
         self.apply_leading_tab_input(ui, document);
         if let Some(cursor) = self.pending_editor_cursor {
-            let blocks = document.blocks().to_vec();
-            let source = &document.content;
+            let view = document.render_view();
+            let source = view.source;
+            let blocks = view.blocks;
             let range = clamp_char_range(source, cursor_range_to_char_range(cursor));
-            let first_block = block_for_char_index(source, &blocks, range.start);
-            self.hybrid_cross_selection = (!range.is_empty()
-                && (first_block.id != block_for_char_index(source, &blocks, range.end - 1).id
-                    || char_to_byte(source, range.end) > first_block.range.end))
-                .then_some(HybridCrossSelection {
-                    document_id: document.id(),
-                    cursor,
-                });
+            let cross = !range.is_empty() && {
+                let first_block = block_for_char_index(source, blocks, range.start);
+                first_block.id != block_for_char_index(source, blocks, range.end - 1).id
+                    || char_to_byte(source, range.end) > first_block.range.end
+            };
+            self.hybrid_cross_selection = cross.then_some(HybridCrossSelection {
+                document_id: document.id(),
+                cursor,
+            });
         }
         self.apply_hybrid_cross_selection_input(ui, document, effects);
         self.render_cache.begin_frame();

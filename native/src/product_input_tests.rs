@@ -1844,6 +1844,50 @@ fn product_input_page_navigation_crosses_paragraphs() {
     assert_eq!(app.session[0].content, source);
 }
 
+#[test]
+fn product_input_shift_page_replaces_a_multilingual_range_and_undo_restores_it() {
+    let mut source = (0..160)
+        .map(|n| format!("段落 {n} · [文档][ref] 🙂"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    source.push_str("\n\n[ref]: https://example.com");
+    let anchor = source[..source.find("段落 80").unwrap()].chars().count() + 1;
+    for page in [Key::PageDown, Key::PageUp] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = app_at(directory.path(), &source, anchor..anchor);
+        let ctx = Context::default();
+        frame(&mut app, &ctx, true, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            true,
+            vec![key(page, egui::Modifiers::SHIFT)],
+        );
+        let cursor = app.editor_surface.cursor().unwrap();
+        assert_eq!(cursor.secondary.index.0, anchor);
+        let target = cursor.primary.index.0;
+        assert!(if page == Key::PageDown {
+            target > anchor
+        } else {
+            target < anchor
+        });
+        let mut expected = source.clone();
+        let start = char_to_byte(&source, anchor.min(target));
+        let end = char_to_byte(&source, anchor.max(target));
+        assert!(source[start..end].contains("\n\n"));
+        expected.replace_range(start..end, "新内容");
+        frame(
+            &mut app,
+            &ctx,
+            true,
+            vec![egui::Event::Text("新内容".into())],
+        );
+        assert_eq!(app.session[0].content, expected);
+        app.undo_active();
+        assert_eq!(app.session[0].content, source);
+    }
+}
+
 fn app_at(path: &Path, source: &str, selection: std::ops::Range<usize>) -> RuporaApp {
     let mut app = RuporaApp::from_state(
         PersistedState::default(),

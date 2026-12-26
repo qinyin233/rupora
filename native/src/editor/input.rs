@@ -51,58 +51,55 @@ impl EditorSurface {
 
 pub(super) fn hybrid_page_cursor(
     ui: &Ui,
-    source: &str,
-    blocks: &[markdown::MarkdownBlock],
+    view: &crate::document::DocumentRenderView<'_>,
+    mut index: usize,
     cursor: usize,
     down: bool,
     dark: bool,
 ) -> usize {
+    let source = view.source;
+    let blocks = view.blocks;
     let width = document_page_layout(ui.available_width(), ui.available_height()).content_width;
-    let references = markdown::reference_definitions(source);
-    let mut layouts = Vec::new();
-    let mut top = 0.0;
-    let active = block_for_char_index(source, blocks, cursor).id;
-    let mut caret = egui::Pos2::ZERO;
-    for block in blocks {
-        let text = &source[block.range.clone()];
+    let palette = app_palette(dark);
+    let layout = |index: usize| {
+        let text = &source[blocks[index].range.clone()];
         let projection =
-            VisualProjection::from_markdown_with_context(text, None, references.clone());
-        let galley = wysiwyg_layout(
-            ui,
-            projection.text(),
-            &projection,
-            width,
-            app_palette(dark),
-            true,
-        );
-        if block.id == active {
-            let start = source[..block.range.start].chars().count();
-            let local = cursor.saturating_sub(start);
-            let visual = projection.visual_char_range(text, local..local).start;
-            caret = galley.pos_from_cursor(CCursor::new(visual)).min + egui::vec2(0.0, top);
-        }
+            VisualProjection::from_markdown_with_context(text, None, view.references.clone());
+        let galley = wysiwyg_layout(ui, projection.text(), &projection, width, palette, true);
         let height = galley.size().y.max(1.0) + 20.0;
-        layouts.push((block, projection, galley, top, height));
-        top += height;
+        (projection, galley, height)
+    };
+
+    // Work in coordinates relative to the current block. Distant paragraphs
+    // cannot change the number of rows between the caret and its destination.
+    let (mut projection, mut galley, mut height) = layout(index);
+    let range = blocks[index].range.clone();
+    let start = source[..range.start].chars().count();
+    let local = cursor.saturating_sub(start);
+    let visual = projection
+        .visual_char_range(&source[range], local..local)
+        .start;
+    let caret = galley.pos_from_cursor(CCursor::new(visual)).min;
+    let page = ui.available_height() * 0.85;
+    let mut y = caret.y + if down { page } else { -page };
+    while y < 0.0 && index > 0 {
+        index -= 1;
+        (projection, galley, height) = layout(index);
+        y += height;
     }
-    let target_y = (caret.y
-        + if down {
-            ui.available_height() * 0.85
-        } else {
-            -ui.available_height() * 0.85
-        })
-    .clamp(0.0, top);
-    let (block, projection, galley, top, _) = layouts
-        .iter()
-        .find(|(_, _, _, top, height)| target_y < top + height)
-        .unwrap_or_else(|| layouts.last().unwrap());
+    while y >= height && index + 1 < blocks.len() {
+        y -= height;
+        index += 1;
+        (projection, galley, height) = layout(index);
+    }
     let visual = galley
-        .cursor_from_pos(egui::vec2(caret.x, (target_y - top).max(0.0)))
+        .cursor_from_pos(egui::vec2(caret.x, y.clamp(0.0, height)))
         .index
         .0;
-    source[..block.range.start].chars().count()
+    let range = blocks[index].range.clone();
+    source[..range.start].chars().count()
         + projection
-            .source_char_range(&source[block.range.clone()], visual..visual)
+            .source_char_range(&source[range], visual..visual)
             .start
 }
 
@@ -133,43 +130,36 @@ pub(super) fn block_for_char_index<'a>(
     blocks: &'a [markdown::MarkdownBlock],
     char_index: usize,
 ) -> &'a markdown::MarkdownBlock {
-    let byte_index = char_to_byte(source, char_index);
-    blocks
-        .iter()
-        .enumerate()
-        .find_map(|(index, block)| {
-            // A parser-excluded indent can begin at the same byte as an
-            // artificial empty block. It belongs to the following paragraph.
-            hybrid_leading_prefix_start(source, blocks, index)
-                .filter(|start| *start <= byte_index && byte_index < block.range.start)
-                .map(|_| block)
-        })
-        .or_else(|| {
-            blocks.iter().find(|block| {
-                (block.range.start..block.range.end).contains(&byte_index)
-                    || (block.range.is_empty() && block.range.start == byte_index)
-            })
-        })
-        .or_else(|| {
-            blocks.windows(2).find_map(|pair| {
-                (pair[0].range.end <= byte_index
-                    && byte_index < pair[1].range.start
-                    && fenced_code_content(&source[pair[0].range.clone()]).is_some())
-                .then_some(&pair[1])
-            })
-        })
-        // Inter-block whitespace belongs to the preceding block's editable
-        // range. Keeping the cursor there prevents a queued blank-line click
-        // from being clamped to the beginning of the following paragraph on
-        // the next frame. An exact next-block start was handled above.
-        .or_else(|| {
-            blocks
-                .iter()
-                .rev()
-                .find(|block| block.range.start < byte_index)
-        })
-        .or_else(|| blocks.iter().find(|block| block.range.start >= byte_index))
-        .unwrap_or_else(|| blocks.last().expect("Markdown always has an editing block"))
+    &blocks[block_index_for_char(source, blocks, char_index)]
+}
+
+pub(super) fn block_index_for_char(
+    source: &str,
+    blocks: &[markdown::MarkdownBlock],
+    char_index: usize,
+) -> usize {
+    let byte = char_to_byte(source, char_index);
+    // BlockIndex produces ordered, non-overlapping source ranges. Only the
+    // preceding block and the next block's excluded indent can own this gap.
+    let next = blocks.partition_point(|block| block.range.start <= byte);
+    let Some(index) = next.checked_sub(1) else {
+        return 0;
+    };
+    let previous = &blocks[index].range;
+    if next < blocks.len() && byte >= previous.end {
+        // An artificial empty paragraph can start exactly at the indentation
+        // of the following paragraph. That indentation belongs to the latter.
+        if hybrid_leading_prefix_start(source, blocks, next).is_some_and(|start| start <= byte)
+            || fenced_code_content(&source[previous.clone()]).is_some()
+        {
+            return next;
+        }
+    }
+    // Prefer the first exact match if two parser events share a start.
+    if index > 0 && blocks[index - 1].range.start == byte {
+        return blocks[..next].partition_point(|block| block.range.start < byte);
+    }
+    index
 }
 
 pub(crate) fn cursor_range_to_char_range(range: CCursorRange) -> std::ops::Range<usize> {

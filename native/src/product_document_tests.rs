@@ -215,7 +215,7 @@ fn product_document_reference_context_updates_and_preserves_link_positions() {
     for destination in ["#first", "#second"] {
         app.session[0].content = format!("{block}\n\n[straße]: {destination}\n[pic]: image.png\n");
         app.session[0].update_after_edit();
-        let references = app.session[0].references();
+        let references = app.session[0].render_view().references;
         let projection =
             VisualProjection::from_markdown_with_context(block, None, references.clone());
         assert!(!projection.text().contains("[STRASSE]"));
@@ -233,7 +233,10 @@ fn product_document_reference_context_updates_and_preserves_link_positions() {
             .as_deref(),
             Some(destination)
         );
-        assert!(Arc::ptr_eq(&references, &app.session[0].references()));
+        assert!(Arc::ptr_eq(
+            &references,
+            &app.session[0].render_view().references
+        ));
     }
 }
 

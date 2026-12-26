@@ -400,11 +400,6 @@ impl Document {
         self.block_index.blocks()
     }
 
-    pub(crate) fn references(&mut self) -> std::sync::Arc<crate::markdown::ReferenceDefinitions> {
-        self.refresh_block_index();
-        self.block_index.references()
-    }
-
     /// Refreshes structure, then borrows one consistent set of rendering inputs.
     pub(crate) fn render_view(&mut self) -> DocumentRenderView<'_> {
         self.refresh_block_index();

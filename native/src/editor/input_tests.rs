@@ -853,3 +853,79 @@ fn product_input_newline_code_exit_reuses_empty_paragraph_before_following_text(
     assert!(replacement.is_none());
     assert_eq!(cursor, blocks[1].range.start);
 }
+
+#[test]
+fn block_lookup_keeps_indents_code_separators_and_empty_paragraphs_editable() {
+    for newline in ["\n", "\r\n"] {
+        let source = "前🙂\n\n\n\n  续写\n\n```js\nok\n```\n\n末段".replace('\n', newline);
+        let blocks = markdown::blocks(&source);
+        let at =
+            |byte: usize| block_for_char_index(&source, &blocks, source[..byte].chars().count());
+        let indent = source.find("  续写").unwrap();
+        let text = source.find("续写").unwrap();
+        for byte in indent..=text {
+            assert_eq!(at(byte).range.start, text, "at {byte}, {blocks:?}");
+        }
+        assert_eq!(at("前🙂".len()).range.start, 0);
+        let code = blocks
+            .iter()
+            .find(|block| is_fenced_code_block(&source[block.range.clone()]))
+            .unwrap();
+        assert_eq!(at(code.range.start).id, code.id);
+        assert_eq!(at(code.range.end).range.start, source.find("末段").unwrap());
+        assert_eq!(
+            block_for_char_index(&source, &blocks, usize::MAX).id,
+            blocks.last().unwrap().id
+        );
+    }
+}
+
+#[test]
+fn paging_uses_local_layout_with_the_documents_shared_references() {
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    let mut document = Document::untitled(1);
+    document.content = (0..250)
+        .map(|i| format!("第 {i} 段 · **文字** [链接][参考] 🙂\n\n"))
+        .collect::<String>()
+        + "[参考]: /target\n";
+    document.update_after_edit();
+    let view = document.render_view();
+    let index = 120;
+    let byte = view.blocks[index].range.start;
+    let cursor = view.source[..byte].chars().count() + 3;
+    let near = crate::document::DocumentRenderView {
+        source: view.source,
+        blocks: &view.blocks[index - 40..=index + 40],
+        references: view.references.clone(),
+    };
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(640., 480.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            for down in [true, false] {
+                let at = hybrid_page_cursor(ui, &view, index, cursor, down, false);
+                let local = hybrid_page_cursor(ui, &near, 40, cursor, down, false);
+                assert_eq!(at, local);
+                let destination = block_index_for_char(view.source, view.blocks, at);
+                assert!(if down {
+                    destination > index
+                } else {
+                    destination < index
+                });
+                assert_eq!(
+                    at,
+                    view.source[..view.blocks[destination].range.start]
+                        .chars()
+                        .count()
+                        + 3
+                );
+            }
+        },
+    );
+}
