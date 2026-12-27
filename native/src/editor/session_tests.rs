@@ -10,7 +10,9 @@ use crate::{
     presentation::WYSIWYG_STRONG_FAMILY,
 };
 
-use super::{EditorBookmark, EditorOptions, EditorOutput, EditorSurface, ViewMode};
+use super::{
+    EditorBookmark, EditorOptions, EditorOutput, EditorSurface, ViewMode, directed_cursor,
+};
 
 mod large_source;
 
@@ -780,6 +782,89 @@ fn long_previews_reach_the_requested_paragraph_without_painting_the_whole_docume
         );
     }
     assert_eq!(document.content, source);
+}
+
+fn accessible_selection(output: egui::FullOutput) -> (String, usize, usize) {
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let node = |id| &tree.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+    let editor = node(tree.focus);
+    let selection = editor.text_selection().unwrap();
+    let mut text = String::new();
+    let mut anchor = None;
+    let mut focus = None;
+    let mut offset = 0;
+    for &id in editor.children() {
+        let run = node(id);
+        assert_eq!(run.role(), egui::accesskit::Role::TextRun);
+        let value = run.value().unwrap();
+        let length = value.chars().count();
+        for (position, dest) in [
+            (&selection.anchor, &mut anchor),
+            (&selection.focus, &mut focus),
+        ] {
+            if position.node == id {
+                assert!(position.character_index <= length);
+                *dest = Some(offset + position.character_index);
+            }
+        }
+        text.push_str(value);
+        offset += length;
+    }
+    (text, anchor.unwrap(), focus.unwrap())
+}
+
+#[test]
+fn writing_accessibility_reports_both_cross_paragraph_endpoints() {
+    for padding in [0, 253, 254, 255, 520] {
+        let prefix = "湖".repeat(padding);
+        let source = format!("{prefix}山🙂雪\n\n新的一天。\n");
+        let expected = format!("{prefix}山🙂雪\n新的一天。");
+        let mut document = document(&source);
+        let mut surface = EditorSurface::default();
+        let ctx = context();
+        ctx.enable_accesskit();
+        surface.bind_document(Some(&document), bookmark(0..0));
+        for reverse in [true, false] {
+            let cursor = directed_cursor(padding + 1..padding + 7, reverse);
+            surface.select_cursor(cursor);
+            for _ in 0..2 {
+                let (out, _) = frame(&mut surface, &mut document, &ctx, ViewMode::Hybrid, vec![]);
+                let (text, anchor, focus) = accessible_selection(out);
+                assert_eq!(text, expected);
+                let selected = text
+                    .chars()
+                    .skip(anchor.min(focus))
+                    .take(anchor.abs_diff(focus))
+                    .collect::<String>();
+                assert_eq!(
+                    selected, "🙂雪\n新的",
+                    "padding={padding} reverse={reverse}"
+                );
+                assert_eq!(focus < anchor, reverse);
+            }
+        }
+    }
+}
+
+#[test]
+fn writing_accessibility_maps_cross_paragraph_markdown_and_multiple_runs() {
+    let middle = "雨".repeat(270);
+    let source = format!("山 **🙂雪**\n\n{middle}\n\n新&amp;月");
+    let mut document = document(&source);
+    let mut surface = EditorSurface::default();
+    let ctx = context();
+    ctx.enable_accesskit();
+    surface.bind_document(Some(&document), bookmark(0..0));
+    for reverse in [true, false] {
+        let cursor = directed_cursor(4..source.chars().count() - 1, reverse);
+        surface.select_cursor(cursor);
+        let (out, _) = frame(&mut surface, &mut document, &ctx, ViewMode::Hybrid, vec![]);
+        let (text, anchor, focus) = accessible_selection(out);
+        assert_eq!(text, format!("山 🙂雪\n{middle}\n新&月"));
+        assert_eq!(anchor.min(focus), 2);
+        assert_eq!(anchor.max(focus), text.chars().count() - 1);
+        assert_eq!(focus < anchor, reverse);
+    }
 }
 
 #[test]

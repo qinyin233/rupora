@@ -1026,6 +1026,61 @@ pub(crate) fn set_wysiwyg_document_accessibility(ui: &Ui, title: &str) {
 pub(crate) struct SurroundingText {
     before: String,
     after: String,
+    // Visible character offsets, local to the prefix or suffix. Keep only
+    // block boundaries in the cache, not a second projection per paragraph.
+    spans: Vec<std::ops::Range<usize>>,
+    active: usize,
+}
+
+pub(crate) enum AccessiblePosition {
+    Active,
+    Before(usize),
+    After(usize),
+}
+
+impl SurroundingText {
+    pub(crate) fn selection(
+        &self,
+        source: &str,
+        blocks: &[markdown::MarkdownBlock],
+        references: &Arc<markdown::ReferenceDefinitions>,
+        cursor: CCursorRange,
+    ) -> Option<[AccessiblePosition; 2]> {
+        let position = |caret: CCursor| {
+            let byte = char_to_byte(source, caret.index.0);
+            let index = blocks.partition_point(|block| block.range.end < byte);
+            if index == self.active {
+                // Preserve the widget's own row and soft-wrap affinity.
+                return Some(AccessiblePosition::Active);
+            }
+            let span = self.spans.get(index)?;
+            let block = blocks.get(index)?;
+            let text = &source[block.range.clone()];
+            let local = byte.saturating_sub(block.range.start).min(text.len());
+            let projection =
+                VisualProjection::from_markdown_with_context(text, None, references.clone());
+            let visible = projection.text().trim_end_matches(['\r', '\n']);
+            let offset = if visible.trim().is_empty() {
+                text[..local].chars().count()
+            } else {
+                projection
+                    .visual_char_for_source_byte(local)
+                    .min(visible.chars().count())
+            };
+            // The cached document has a size limit. Never point outside the
+            // exposed text, even if the real selection extends beyond it.
+            if offset > span.len() || span.is_empty() {
+                return None;
+            }
+            let at = span.start + offset;
+            Some(if index < self.active {
+                AccessiblePosition::Before(at)
+            } else {
+                AccessiblePosition::After(at)
+            })
+        };
+        Some([position(cursor.secondary)?, position(cursor.primary)?])
+    }
 }
 
 pub(crate) fn accessible_document_remainder(
@@ -1036,7 +1091,11 @@ pub(crate) fn accessible_document_remainder(
 ) -> SurroundingText {
     const MAX_ACCESSIBLE_REMAINDER_CHARS: usize = 1_048_576;
 
-    let mut output = SurroundingText::default();
+    let mut output = SurroundingText {
+        active: blocks.len(),
+        ..Default::default()
+    };
+    let mut offset = 0;
     let mut remaining = MAX_ACCESSIBLE_REMAINDER_CHARS;
     let mut before = true;
     for block in blocks {
@@ -1044,11 +1103,15 @@ pub(crate) fn accessible_document_remainder(
             break;
         }
         if block.id == active_id {
+            output.active = output.spans.len();
+            output.spans.push(0..0);
+            offset = 0;
             before = false;
             continue;
         }
         let text = accessible_markdown_block_text(&source[block.range.clone()], references);
         if text.is_empty() {
+            output.spans.push(offset..offset);
             continue;
         }
         // The editable paragraph is supplied by TextEdit. Put a separator
@@ -1058,14 +1121,19 @@ pub(crate) fn accessible_document_remainder(
             &mut output.before
         } else {
             output.after.push('\n');
+            offset += 1;
             &mut output.after
         };
+        let start = offset;
         for character in text.chars().take(remaining) {
             dest.push(character);
+            offset += 1;
             remaining -= 1;
         }
+        output.spans.push(start..offset);
         if before {
             dest.push('\n');
+            offset += 1;
         }
     }
     output
@@ -1076,6 +1144,7 @@ pub(crate) fn append_accessible_text_runs(
     parent_id: egui::Id,
     salt: (u64, BlockId),
     text: &SurroundingText,
+    selection: Option<[AccessiblePosition; 2]>,
     bounds: egui::Rect,
 ) {
     const MAX_TEXT_RUN_CHARS: usize = 255;
@@ -1097,12 +1166,37 @@ pub(crate) fn append_accessible_text_runs(
         }
         index - first
     };
-    append(&text.after);
+    let suffix_runs = append(&text.after);
     let prefix_runs = append(&text.before);
-    if prefix_runs > 0 {
+    if prefix_runs > 0 || selection.is_some() {
         ui.ctx().accesskit_node_builder(parent_id, |node| {
             let mut children = node.children().to_vec();
             children.rotate_right(prefix_runs);
+            if let Some([anchor, focus]) = selection
+                && let Some(local) = node.text_selection()
+            {
+                let resolve = |position, active| {
+                    let (runs, offset) = match position {
+                        AccessiblePosition::Active => return Some(active),
+                        AccessiblePosition::Before(at) => (&children[..prefix_runs], at),
+                        AccessiblePosition::After(at) => {
+                            (&children[children.len() - suffix_runs..], at)
+                        }
+                    };
+                    // A boundary such as character 255 is the end of the
+                    // preceding run, including at the end of the document.
+                    let chunk = offset.saturating_sub(1) / MAX_TEXT_RUN_CHARS;
+                    Some(egui::accesskit::TextPosition {
+                        node: *runs.get(chunk)?,
+                        character_index: offset - chunk * MAX_TEXT_RUN_CHARS,
+                    })
+                };
+                if let (Some(anchor), Some(focus)) =
+                    (resolve(anchor, local.anchor), resolve(focus, local.focus))
+                {
+                    node.set_text_selection(egui::accesskit::TextSelection { anchor, focus });
+                }
+            }
             node.set_children(children);
         });
     }
@@ -2017,6 +2111,7 @@ mod tests {
                 editor_id,
                 (7, blocks[0].id),
                 &remainder,
+                None,
                 output.response.rect,
             );
         });

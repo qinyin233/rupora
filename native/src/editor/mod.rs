@@ -21,6 +21,7 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 mod hybrid;
 mod image_resize;
 mod input;
+mod navigation;
 mod preview;
 mod source;
 pub(crate) use input::cursor_range_to_char_range;

@@ -221,8 +221,13 @@ impl VisualProjection {
                     if matches!(&tag, Tag::Link { .. } | Tag::Image { .. })
                         && !autolink
                         && !implicit_reference
+                        // A wider visual selection may start in the label
+                        // and end in neighboring prose. Revealing the URL
+                        // mid-selection would turn its delimiters into plain
+                        // replacement text and leave an unclosed link.
                         && source_selection.as_ref().is_some_and(|selection| {
-                            selection_reveals_hidden_source(selection, &range)
+                            range.start <= selection.start && selection.end <= range.end
+                                && selection_reveals_hidden_source(selection, &range)
                         })
                     {
                         let mut style = format.visual();
@@ -628,6 +633,30 @@ impl VisualProjection {
         let range = clamp_range(source_range, source_length);
         self.visual_char_for_source_byte(char_to_byte(source, range.start))
             ..self.visual_char_for_source_byte(char_to_byte(source, range.end))
+    }
+
+    pub(crate) fn replace_across_inline_spans(
+        &self,
+        source: &str,
+        bytes: Range<usize>,
+        replacement: &str,
+    ) -> Option<VisualSourceEdit> {
+        if !self.inline_wrappers.iter().any(|wrapper| {
+            [bytes.start, bytes.end]
+                .into_iter()
+                .any(|edge| wrapper.source.start < edge && edge < wrapper.source.end)
+        }) {
+            return None;
+        }
+        let start = self.visual_char_for_source_byte(bytes.start);
+        let end = self.visual_char_for_source_byte(bytes.end);
+        let mut edited = self.text.clone();
+        edited.replace_range(
+            char_to_byte(&edited, start)..char_to_byte(&edited, end),
+            replacement,
+        );
+        let at = start + replacement.chars().count();
+        self.apply_edit(source, &edited, at..at)
     }
 
     pub fn apply_edit(

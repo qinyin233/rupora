@@ -110,18 +110,22 @@ impl EditorSurface {
             action = next;
         }
         let before = document.content.clone();
-        let mut replacement = action.replacement().expect("replacement action").to_owned();
-        let cursor = range.start + replacement.chars().count();
-        if !replacement.ends_with('\n')
-            && !before[..start].ends_with('\n')
-            && document.blocks().iter().any(|block| {
-                block.range.start == end && is_fenced_code_block(&before[block.range.clone()])
-            })
-        {
-            replacement.push('\n');
-        }
-
-        document.content.replace_range(start..end, &replacement);
+        let replacement = action.replacement().expect("replacement action");
+        let cursor =
+            replace_across_inline_spans(document, start..end, replacement).unwrap_or_else(|| {
+                let keep_fence_break = !replacement.ends_with('\n')
+                    && !before[..start].ends_with('\n')
+                    && document.blocks().iter().any(|block| {
+                        block.range.start == end
+                            && is_fenced_code_block(&before[block.range.clone()])
+                    });
+                let mut inserted = replacement.to_owned();
+                if keep_fence_break {
+                    inserted.push('\n');
+                }
+                document.content.replace_range(start..end, &inserted);
+                range.start + replacement.chars().count()
+            });
         let cursor = CCursorRange::one(CCursor::new(cursor));
         document.record_with_selection(
             before,
@@ -509,12 +513,12 @@ impl EditorSurface {
             let source = view.source;
             let blocks = view.blocks;
             let selected = cursor_range_to_char_range(cursor);
-            let block_index = block_index_for_char(source, blocks, cursor.primary.index.0);
+            let block_index = navigation::moving_block_index(source, blocks, cursor);
             let block = &blocks[block_index];
-            let cross = self.hybrid_cross_selection.is_some()
-                || !selected.is_empty()
-                    && block_for_char_index(source, blocks, selected.start).id
-                        != block_for_char_index(source, blocks, selected.end - 1).id;
+            let cross = self
+                .hybrid_cross_selection
+                .is_some_and(|selection| selection.cursor == cursor)
+                || selection_crosses_blocks(source, blocks, &selected);
             let target = if !modifiers.command && matches!(key, Key::PageUp | Key::PageDown) {
                 Some(hybrid_page_cursor(
                     ui,
@@ -538,17 +542,11 @@ impl EditorSurface {
                 } else {
                     selected.end
                 })
-            } else if cross && matches!(key, Key::Home | Key::End) {
-                let byte = char_to_byte(source, cursor.primary.index.0);
-                let target = if key == Key::Home {
-                    source[..byte].rfind('\n').map_or(0, |at| at + 1)
-                } else {
-                    source[byte..]
-                        .find('\n')
-                        .map_or(source.len(), |at| byte + at)
-                };
-                Some(source[..target].chars().count())
-            } else if selected.is_empty() && !modifiers.shift {
+            } else if selected.is_empty()
+                && !modifiers.shift
+                && (cursor.h_pos.is_none() || !matches!(key, Key::ArrowUp | Key::ArrowDown))
+                && self.hybrid_ime_session.is_none()
+            {
                 let start = source[..block.range.start].chars().count();
                 fenced_boundary_delete_cursor(
                     source,
@@ -605,8 +603,8 @@ impl EditorSurface {
                 } else {
                     CCursorRange::one(CCursor::new(target))
                 }
-            } else if !cross
-                && self.hybrid_ime_session.is_none()
+            } else if self.hybrid_ime_session.is_none()
+                && (self.inline_cell_id.is_none() || cross)
                 && matches!(
                     key,
                     Key::ArrowLeft
@@ -616,78 +614,33 @@ impl EditorSurface {
                         | Key::Home
                         | Key::End
                 )
-                && ui.input(|input| {
-                    input.events[event_index + 1..].iter().any(|event| {
-                        matches!(
-                            event,
-                            egui::Event::Key {
-                                key: Key::Enter,
-                                pressed: true,
-                                ..
-                            }
-                        )
-                    })
-                })
+                && (cross
+                    || modifiers.shift
+                    || matches!(key, Key::ArrowUp | Key::ArrowDown)
+                    || ui.input(|input| {
+                        input.events[event_index + 1..].iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Key {
+                                    key: Key::Enter,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        })
+                    }))
             {
-                // A following Enter must see this navigation's source cursor
-                // before widgets consume the batch. Reuse TextEdit's movement
-                // rules with the same projection and content width.
-                let text = &source[block.range.clone()];
-                let start = source[..block.range.start].chars().count();
-                let local = cursor_range_saturating_sub(cursor, start);
-                let local_selection = cursor_range_to_char_range(local);
-                let projection = VisualProjection::from_markdown_with_context(
-                    text,
-                    Some(local_selection.clone()),
-                    view.references,
-                );
-                let palette = app_palette(options.dark);
-                let width = (document_page_layout(ui.available_width(), ui.available_height())
-                    .content_width
-                    - hybrid_editor_frame(text, palette).total_margin().sum().x)
-                    .max(0.0);
-                let galley = if is_fenced_code_block(text) {
-                    syntax_highlighted_code_layout(
-                        ui,
-                        projection.text(),
-                        width,
-                        palette,
-                        fenced_code_language(text),
-                    )
-                } else {
-                    wysiwyg_layout(ui, projection.text(), &projection, width, palette, true)
-                };
-                let visual_selection = projection.visual_char_range(text, local_selection.clone());
-                let mut visual = cursor_range_with_direction(visual_selection.clone(), local);
-                visual.primary.prefer_next_row = local.primary.prefer_next_row;
-                visual.secondary.prefer_next_row = local.secondary.prefer_next_row;
-                visual.h_pos = local.h_pos;
-                visual.on_key_press(ui.ctx().os(), &galley, &modifiers, key);
-                let source_selection = modifiers
-                    .is_none()
-                    .then(|| {
-                        move_across_hidden_inline_code_boundary(
-                            text,
-                            local_selection.clone(),
-                            key == Key::ArrowLeft,
-                            key == Key::ArrowRight,
-                        )
-                    })
-                    .flatten()
-                    .unwrap_or_else(|| {
-                        source_selection_after_visual_input(
-                            &projection,
-                            text,
-                            Some(&local_selection),
-                            Some(&visual_selection),
-                            cursor_range_to_char_range(visual),
-                        )
-                    });
-                let mut next = cursor_range_with_direction(source_selection, visual);
-                next.primary.prefer_next_row = visual.primary.prefer_next_row;
-                next.secondary.prefer_next_row = visual.secondary.prefer_next_row;
-                next.h_pos = visual.h_pos;
-                cursor_range_add(next, start)
+                // A following edit in the same frame must see the complete
+                // selection before any single block can consume that edit.
+                navigation::projected_cursor(
+                    ui,
+                    &view,
+                    block_index,
+                    cursor,
+                    key,
+                    modifiers,
+                    options.dark,
+                )
             } else {
                 break;
             };
@@ -760,11 +713,7 @@ impl EditorSurface {
             let source = view.source;
             let blocks = view.blocks;
             let range = clamp_char_range(source, cursor_range_to_char_range(cursor));
-            let cross = !range.is_empty() && {
-                let first_block = block_for_char_index(source, blocks, range.start);
-                first_block.id != block_for_char_index(source, blocks, range.end - 1).id
-                    || char_to_byte(source, range.end) > first_block.range.end
-            };
+            let cross = selection_crosses_blocks(source, blocks, &range);
             self.hybrid_cross_selection = cross.then_some(HybridCrossSelection {
                 document_id: document.id(),
                 cursor,
@@ -805,9 +754,12 @@ impl EditorSurface {
         let dark = options.dark;
 
         let mut pending_source_cursor = self.pending_editor_cursor.take();
-        let target_index = pending_source_cursor.map(|range| {
-            let [start, _] = range.sorted_cursors();
-            block_index_for_char(source, blocks, start.index.0)
+        let target_index = pending_source_cursor.map(|cursor| {
+            if self.hybrid_cross_selection.is_some() && !self.reveal_find {
+                navigation::moving_block_index(source, blocks, cursor)
+            } else {
+                block_index_for_char(source, blocks, cursor.sorted_cursors()[0].index.0)
+            }
         });
         if let Some(index) = target_index {
             self.hybrid_active = Some((document_id, blocks[index].id));
@@ -1213,6 +1165,9 @@ impl EditorSurface {
                                                         editor_id,
                                                         (document_id, block.id),
                                                         &accessible_remainder,
+                                                        self.hybrid_cross_selection
+                                                            .filter(|s| s.document_id == document_id && active_cell.is_none() && !had_ime_session)
+                                                            .and_then(|s| accessible_remainder.selection(source, blocks, &references, s.cursor)),
                                                         output.response.rect,
                                                     );
                                                 }
@@ -1967,7 +1922,7 @@ impl EditorSurface {
     }
 }
 
-fn hybrid_editor_frame(source: &str, palette: AppPalette) -> egui::Frame {
+pub(super) fn hybrid_editor_frame(source: &str, palette: AppPalette) -> egui::Frame {
     if is_fenced_code_block(source) {
         code_block_frame(palette)
     } else {

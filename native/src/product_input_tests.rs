@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "product_input_tests/cross_paragraph.rs"]
+mod cross_paragraph;
+
 #[test]
 fn selected_line_end_unicode_input_keeps_history_and_follow_up() {
     for source in [
@@ -297,32 +300,36 @@ fn ime_clear_before_commit_replaces_the_original_selection() {
 }
 
 #[test]
-fn replacing_image_alt_and_adjacent_format_in_one_frame_keeps_valid_markup() {
-    let source = "![**甲**](a)*乙*";
-    let directory = tempfile::tempdir().unwrap();
-    let end = source.chars().count();
-    let mut app = app_at(directory.path(), source, end..end);
-    let ctx = Context::default();
-    install_fonts(&ctx);
-    frame(&mut app, &ctx, true, vec![]);
-    frame(
-        &mut app,
-        &ctx,
-        true,
-        vec![
+fn replacing_image_alt_and_adjacent_format_keeps_valid_markup_in_one_or_many_frames() {
+    for batched in [false, true] {
+        let source = "![**甲**](a)*乙*";
+        let directory = tempfile::tempdir().unwrap();
+        let end = source.chars().count();
+        let mut app = app_at(directory.path(), source, end..end);
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        frame(&mut app, &ctx, true, vec![]);
+        let events = vec![
             key(Key::ArrowLeft, egui::Modifiers::SHIFT),
             key(Key::ArrowLeft, egui::Modifiers::SHIFT),
             egui::Event::Text("新".into()),
-        ],
-    );
-    assert_eq!(
-        markdown::render_html_fragment(&app.session[0].content),
-        "<p><img src=\"a\" alt=\"新\"></p>\n",
-        "{}",
-        app.session[0].content,
-    );
-    app.undo_active();
-    assert_eq!(app.session[0].content, source);
+        ];
+        if batched {
+            frame(&mut app, &ctx, true, events);
+        } else {
+            for event in events {
+                frame(&mut app, &ctx, true, vec![event]);
+            }
+        }
+        assert_eq!(
+            markdown::render_html_fragment(&app.session[0].content),
+            "<p><img src=\"a\" alt=\"新\"></p>\n",
+            "{}",
+            app.session[0].content,
+        );
+        app.undo_active();
+        assert_eq!(app.session[0].content, source);
+    }
 }
 
 #[test]

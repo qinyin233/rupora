@@ -150,6 +150,20 @@ pub(super) fn hybrid_document_edge(
     if end { source.chars().count() } else { 0 }
 }
 
+pub(super) fn selection_crosses_blocks(
+    source: &str,
+    blocks: &[markdown::MarkdownBlock],
+    range: &std::ops::Range<usize>,
+) -> bool {
+    // Selecting only a separator is already a document selection. The previous
+    // block's TextEdit cannot represent the caret at the next block's start.
+    !range.is_empty() && {
+        let first = block_for_char_index(source, blocks, range.start);
+        first.id != block_for_char_index(source, blocks, range.end - 1).id
+            || char_to_byte(source, range.end) > first.range.end
+    }
+}
+
 pub(super) fn block_for_char_index<'a>(
     source: &str,
     blocks: &'a [markdown::MarkdownBlock],
@@ -218,7 +232,11 @@ pub(super) fn cursor_range_with_direction(
     sorted: std::ops::Range<usize>,
     direction: CCursorRange,
 ) -> CCursorRange {
-    directed_cursor(sorted, cursor_reversed(direction))
+    let mut mapped = directed_cursor(sorted, cursor_reversed(direction));
+    mapped.primary.prefer_next_row = direction.primary.prefer_next_row;
+    mapped.secondary.prefer_next_row = direction.secondary.prefer_next_row;
+    mapped.h_pos = direction.h_pos;
+    mapped
 }
 
 pub(super) fn cursor_reversed(cursor: CCursorRange) -> bool {
@@ -321,8 +339,7 @@ pub(super) fn hybrid_boundary_arrow_cursor(
         _ => return None,
     };
     let edge = |index: usize, at_end: bool| {
-        let block = &blocks[index];
-        let range = hybrid_edit_range(source, blocks, block.id);
+        let range = hybrid_edit_range_at(source, blocks, index);
         let text = &source[range.clone()];
         let code = is_fenced_code_block(text);
         let body_end = text.chars().count();
@@ -550,7 +567,15 @@ pub(super) fn hybrid_edit_range(
         .iter()
         .position(|block| block.id == active_id)
         .expect("active Markdown block must still exist");
-    let range = blocks[index].range.clone();
+    hybrid_edit_range_at(source, blocks, index)
+}
+
+pub(super) fn hybrid_edit_range_at(
+    source: &str,
+    blocks: &[markdown::MarkdownBlock],
+    index: usize,
+) -> std::ops::Range<usize> {
+    let range = &blocks[index].range;
     hybrid_leading_prefix_start(source, blocks, index).unwrap_or(range.start)..range.end
 }
 
@@ -593,6 +618,52 @@ pub(super) fn empty_paragraph_separators(
         2usize.saturating_sub(line_break_count(source, block.range.end..next.range.start))
     });
     (before, after)
+}
+
+/// A document selection can cut just one delimiter off an inline span.
+/// Limit projection to the two surviving blocks; everything between them
+/// is selected, even when it contains thousands of paragraphs.
+pub(super) fn replace_across_inline_spans(
+    document: &mut Document,
+    bytes: std::ops::Range<usize>,
+    replacement: &str,
+) -> Option<usize> {
+    let view = document.render_view();
+    let source = view.source;
+    let blocks = view.blocks;
+    let left_index = blocks.partition_point(|b| b.range.end < bytes.start);
+    let right_index = blocks
+        .partition_point(|b| b.range.start <= bytes.end)
+        .checked_sub(1)?;
+    let first = &blocks.get(left_index)?.range;
+    let last = &blocks.get(right_index)?.range;
+    if first.end >= last.start
+        || bytes.start < first.start
+        || bytes.end > last.end
+        || (bytes.start == first.start && bytes.end == last.end)
+    {
+        return None;
+    }
+    let left = &source[first.clone()];
+    let right = &source[last.clone()];
+    // Ordinary prose cannot have a hidden delimiter without punctuation.
+    if !left
+        .bytes()
+        .chain(right.bytes())
+        .any(|b| b.is_ascii_punctuation())
+        || is_fenced_code_block(left)
+        || is_fenced_code_block(right)
+    {
+        return None;
+    }
+    let edges = format!("{left}\n\n{right}");
+    let selected = bytes.start - first.start..left.len() + 2 + (bytes.end - last.start);
+    let projection = VisualProjection::from_markdown_with_context(&edges, None, view.references);
+    let edit = projection.replace_across_inline_spans(&edges, selected, replacement)?;
+    let caret = source[..first.start].chars().count() + edit.selection.end;
+    let changed = first.start..last.end;
+    document.content.replace_range(changed, &edit.source);
+    Some(caret)
 }
 
 pub(super) fn snap_atomic_cross_block_selection(
