@@ -594,6 +594,14 @@ impl VisualProjection {
             .min(self.char_count())
     }
 
+    // The paint pass only needs the bytes represented by visible glyphs.
+    // Avoid counting or slicing the hidden prefix of a tall paragraph.
+    pub(crate) fn visual_source_bytes(&self, visual: Range<usize>) -> Range<usize> {
+        let start = visual.start.min(self.char_count());
+        let end = visual.end.min(self.char_count());
+        self.source_boundaries[start]..self.source_left_boundaries[end]
+    }
+
     pub fn source_char_range(&self, source: &str, visual_range: Range<usize>) -> Range<usize> {
         let range = clamp_range(visual_range, self.char_count());
         let start = self.source_boundaries[range.start];

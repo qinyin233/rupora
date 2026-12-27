@@ -218,6 +218,7 @@ impl EditorSurface {
                             },
                         );
                         let background = ui.painter().add(egui::Shape::Noop);
+                        let highlights = EditorBackground::reserve(ui);
                         let output = self.source_layout.show(
                             ui, &mut editor_buffer, editor_id, desired_rows,
                             self.editor_cursor, anchor,
@@ -233,11 +234,15 @@ impl EditorSurface {
                         }
                         set_accessible_label(ui.ctx(), editor_id, "Markdown 源码编辑区");
                         if options.keep_selection_visible {
-                            paint_inactive_selection(ui, &output);
+                            paint_inactive_selection(ui, &output, highlights);
                         }
                         let mut before_content = editor_buffer.take_before();
                         drop(editor_buffer);
                         if before_content.is_none() && composition.is_none() {
+                            if let Some(index) = options.find.filter(|index| index.current(document.snapshot_token())) {
+                                FindMarks { index, source: &document.content, palette }
+                                    .source(ui, &output, highlights);
+                            }
                             self.track_source_position(
                                 ui,
                                 &output,

@@ -28,6 +28,7 @@ pub(crate) struct AppPalette {
     pub(crate) border: Color32,
     pub(crate) accent: Color32,
     pub(crate) accent_soft: Color32,
+    pub(crate) match_fill: Color32,
     pub(crate) code_bg: Color32,
     pub(crate) code_keyword: Color32,
     pub(crate) code_string: Color32,
@@ -48,6 +49,7 @@ pub(crate) fn app_palette(dark: bool) -> AppPalette {
             border: rgb(64, 76, 70),
             accent: rgb(255, 171, 134),
             accent_soft: rgb(81, 57, 46),
+            match_fill: rgb(78, 62, 18),
             code_bg: rgb(26, 32, 30),
             code_keyword: rgb(235, 173, 133),
             code_string: rgb(160, 205, 173),
@@ -65,6 +67,7 @@ pub(crate) fn app_palette(dark: bool) -> AppPalette {
             border: rgb(223, 220, 205),
             accent: rgb(158, 62, 34),
             accent_soft: rgb(248, 229, 212),
+            match_fill: rgb(255, 235, 165),
             code_bg: rgb(241, 241, 231),
             code_keyword: rgb(144, 59, 45),
             code_string: rgb(33, 101, 76),
@@ -1097,6 +1100,19 @@ mod tests {
                 palette.code_number,
             ] {
                 check(foreground, palette.code_bg);
+            }
+        }
+        for palette in [app_palette(false), app_palette(true)] {
+            for foreground in [
+                palette.text,
+                palette.secondary,
+                palette.accent,
+                palette.code_comment,
+                palette.code_keyword,
+                palette.code_string,
+                palette.code_number,
+            ] {
+                check(foreground, palette.match_fill);
             }
         }
     }

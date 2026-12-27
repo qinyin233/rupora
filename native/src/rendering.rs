@@ -36,6 +36,8 @@ use crate::{
     wysiwyg::{VisualProjection, fenced_code_language, is_fenced_code_block},
 };
 
+mod find;
+pub(crate) use find::{EditorBackground, FindMarks, paint_selection_range};
 mod grid;
 mod prepared;
 pub(crate) use grid::CellTarget;
@@ -286,6 +288,7 @@ pub(crate) fn rounded_inline_code_backgrounds(
 
 #[derive(Clone)]
 pub(crate) struct TextProjectionPreview {
+    pub(crate) background: egui::layers::ShapeIdx,
     pub(crate) rect: egui::Rect,
     pub(crate) galley: Arc<egui::Galley>,
     pub(crate) galley_pos: egui::Pos2,
@@ -642,6 +645,7 @@ fn show_text_projection_preview_with_context(
     ui.painter().extend(rounded_inline_code_backgrounds(
         &galley, galley_pos, &runs, palette,
     ));
+    let background = ui.painter().add(egui::Shape::Noop);
     ui.painter()
         .galley(galley_pos, Arc::clone(&galley), palette.text);
     let rect = if projection.text().is_empty() {
@@ -656,6 +660,7 @@ fn show_text_projection_preview_with_context(
         rect,
         galley,
         galley_pos,
+        background,
         projection,
     }
 }
@@ -676,12 +681,14 @@ fn show_code_projection_preview(
     );
     let (galley_pos, galley, response) =
         egui::Label::new(galley).selectable(false).layout_in_ui(ui);
+    let background = ui.painter().add(egui::Shape::Noop);
     ui.painter()
         .galley(galley_pos, Arc::clone(&galley), palette.text);
     TextProjectionPreview {
         rect: response.rect,
         galley,
         galley_pos,
+        background,
         projection,
     }
 }

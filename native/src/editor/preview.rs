@@ -38,6 +38,14 @@ impl EditorSurface {
                 .prepare_document(document_id, source, blocks, references.clone());
         let dark = options.dark;
         let palette = app_palette(options.dark);
+        let marks = options
+            .find
+            .filter(|index| index.current(token))
+            .map(|index| FindMarks {
+                index,
+                source,
+                palette,
+            });
         // Near the end of a document a heading may never reach the top.
         // Keep an explicit jump selected while its block is still visible.
         let jump = if split {
@@ -87,6 +95,11 @@ impl EditorSurface {
                             let preview_source = prepared.preview_source();
                             let code = fenced_code_content(source_block);
                             let preview = prepared.show(ui);
+                            if let Some(marks) = marks
+                                && !prepared.is_generated()
+                            {
+                                marks.preview(ui, block.range.start, &preview);
+                            }
                             if visible_for_outline(ui, preview.rect) {
                                 first_line.get_or_insert(block.line);
                                 if jump == Some(block.id) {
@@ -135,6 +148,23 @@ impl EditorSurface {
                                 && restore.is_none()
                                 && scroll_to_block == Some(block.id)
                             {
+                                if !split
+                                    && self.reveal_find
+                                    && let Some(marks) = marks
+                                {
+                                    let projection = match &preview.mapping {
+                                        NativePointerMapping::Text(text) => Some(&text.projection),
+                                        NativePointerMapping::Table(table) => {
+                                            Some(table.projection())
+                                        }
+                                        _ => None,
+                                    };
+                                    if prepared.is_generated()
+                                        || marks.hidden(block.range.clone(), projection)
+                                    {
+                                        effects.commands.push(EditorCommand::RevealMatch);
+                                    }
+                                }
                                 // A tall code block or paragraph can span many screens.
                                 // Follow the projected row containing the source cursor.
                                 let clip = ui.clip_rect();
@@ -145,7 +175,8 @@ impl EditorSurface {
                                 let target = match &preview.mapping {
                                     NativePointerMapping::Text(text)
                                         if !prepared.is_generated()
-                                            && preview.rect.height() >= clip.height() =>
+                                            && (self.reveal_find
+                                                || preview.rect.height() >= clip.height()) =>
                                     {
                                         text.caret_rect(source_block, local())
                                     }
@@ -160,8 +191,11 @@ impl EditorSurface {
                                     && (target.bottom() <= clip.bottom() + 1.0
                                         || target.height() >= clip.height()
                                             && target.top() < clip.bottom());
-                                if !split || !visible {
-                                    let align = if split && target.height() < clip.height() {
+                                // Keep visible search hits in their context (including
+                                // table headers) instead of aligning each one at the top.
+                                let center = split || self.reveal_find;
+                                if !center || !visible {
+                                    let align = if center && target.height() < clip.height() {
                                         Align::Center
                                     } else {
                                         Align::Min

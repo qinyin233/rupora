@@ -92,7 +92,10 @@ const MAX_ORDERED_INPUT_PASSES: usize = 8;
 enum InputShortcut {
     App(AppCommand),
     Escape,
-    FindNext(bool),
+    FindNext {
+        forward: bool,
+        document_editing: bool,
+    },
     Consumed,
 }
 
@@ -304,7 +307,8 @@ pub struct RuporaApp {
     recovery_error: Option<String>,
     find_open: bool,
     find_query: String,
-    find_count: find::MatchCount,
+    find_index: find::FindIndex,
+    pending_find: Option<find::PendingFind>,
     replace_query: String,
     find_match_case: bool,
     find_focus_requested: Option<FindField>,
@@ -475,7 +479,8 @@ impl RuporaApp {
             recovery_error: None,
             find_open: false,
             find_query: String::new(),
-            find_count: find::MatchCount::default(),
+            find_index: find::FindIndex::default(),
+            pending_find: None,
             replace_query: String::new(),
             find_match_case: false,
             find_focus_requested: None,
@@ -943,9 +948,12 @@ impl RuporaApp {
             {
                 match key {
                     Key::Escape if self.shortcut_draft.is_some() => None,
-                    Key::F3 if self.shortcut_draft.is_some() => Some(InputShortcut::Consumed),
+                    Key::F3 if self.dialog_open() => Some(InputShortcut::Consumed),
                     Key::Escape => Some(InputShortcut::Escape),
-                    Key::F3 => Some(InputShortcut::FindNext(!modifiers.shift)),
+                    Key::F3 => Some(InputShortcut::FindNext {
+                        forward: !modifiers.shift,
+                        document_editing,
+                    }),
                     _ => None,
                 }
             } else {
@@ -966,7 +974,12 @@ impl RuporaApp {
                     self.cancel_open();
                 }
             }
-            InputShortcut::FindNext(forward) => self.find_match(forward),
+            InputShortcut::FindNext {
+                forward,
+                document_editing,
+            } => {
+                self.seek_match(forward, self.find_open && !document_editing);
+            }
             InputShortcut::App(command) => self.execute(command),
         }
     }
@@ -1987,10 +2000,18 @@ impl RuporaApp {
     fn show_editor_pane(&mut self, ui: &mut Ui, index: usize, mode: ViewMode) {
         let base_path = self.preview_base_path(index);
         let previous = self.editor_surface.outline_position(mode);
+        let find = (self.find_open
+            && self.find_index.valid_for(
+                &self.session[index],
+                &self.find_query,
+                self.find_match_case,
+            ))
+        .then_some(&self.find_index);
         let output = self.editor_surface.show(
             ui,
             &mut self.session[index],
             EditorOptions {
+                find,
                 mode,
                 dark: self.state.dark,
                 base_path: &base_path,
@@ -2013,10 +2034,16 @@ impl RuporaApp {
             self.open_preview_destination(index, &destination);
         }
         for command in output.commands {
-            self.execute(match command {
+            let command = match command {
                 EditorCommand::PasteImage => AppCommand::PasteImage,
                 EditorCommand::EditTable => AppCommand::EditTable,
-            });
+                EditorCommand::RevealMatch => {
+                    self.status = "已在源码中定位隐藏内容".to_owned();
+                    ui.ctx().request_repaint();
+                    AppCommand::SetView(ViewMode::Edit)
+                }
+            };
+            self.execute(command);
         }
         self.finish_ordered_input_stage(ui.ctx(), document_id);
     }

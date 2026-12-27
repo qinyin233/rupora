@@ -11,6 +11,8 @@ mod library_tests;
 mod link_tests;
 #[path = "app/location_tests.rs"]
 mod location_tests;
+#[path = "app/marks_tests.rs"]
+mod marks_tests;
 #[path = "app/opening_tests.rs"]
 mod opening_tests;
 #[path = "app/outline_tests.rs"]

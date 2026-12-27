@@ -57,6 +57,7 @@ fn frame(app: &mut Harness, ctx: &Context, events: Vec<egui::Event>) -> egui::Fu
                 EditorOptions {
                     mode: ViewMode::Hybrid,
                     dark: false,
+                    find: None,
                     keep_selection_visible: false,
                     base_path: &app.base_path,
                 },

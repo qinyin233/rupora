@@ -84,6 +84,7 @@ fn frame_at_size(
                 EditorOptions {
                     mode,
                     dark: false,
+                    find: None,
                     keep_selection_visible: false,
                     base_path: Path::new("."),
                 },

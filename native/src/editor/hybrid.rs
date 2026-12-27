@@ -778,11 +778,19 @@ impl EditorSurface {
         let omitted = selection_before
             .as_ref()
             .and_then(|s| self.omitted_column(document, s.start));
+        let index = options
+            .find
+            .filter(|index| index.current(document.snapshot_token()));
         let view = document.render_view();
         let source = view.source;
         let blocks = view.blocks;
         let references = view.references;
         let base_path = options.base_path;
+        let marks = index.map(|index| FindMarks {
+            index,
+            source,
+            palette: app_palette(options.dark),
+        });
         let prepared_document =
             self.render_cache
                 .prepare_document(document_id, source, blocks, references.clone());
@@ -923,6 +931,12 @@ impl EditorSurface {
                                                 },
                                                 |cell| Cow::Borrowed(cell.projection()),
                                             );
+                                            if self.reveal_find && pending_source_cursor.is_some()
+                                                && let Some(marks) = marks
+                                                && marks.hidden(edit_range.clone(), Some(&projection))
+                                            {
+                                                effects.commands.push(EditorCommand::RevealMatch);
+                                            }
                                             let apply_edit = |source: &str, edited: &str, selection| {
                                                 if let Some(cell) = &active_cell {
                                                     cell.apply_edit(source, edited, selection)
@@ -990,8 +1004,13 @@ impl EditorSurface {
                                                 let input_action = editor_input_action(ui);
                                                 let inline_code_background = (!block_is_code && active_cell.is_none())
                                                     .then(|| ui.painter().add(egui::Shape::Noop));
+                                                let highlights;
                                                 let mut output = if let Some(cell) = &active_cell {
                                                     let inline = cell.show(ui, editor_id, &mut visual_content);
+                                                    highlights = inline.background;
+                                                    if let Some(marks) = marks && !had_ime_session && !inline.editor.response.changed() {
+                                                        inline.table.paint_find(ui, edit_range.start, marks, Some(cell_offset));
+                                                    }
                                                     if let Some(cursor) = pending_local_cursor {
                                                         pending_scroll_rect = Some(cell.reveal(
                                                             &inline.table,
@@ -1072,6 +1091,7 @@ impl EditorSurface {
                                                     if block_is_code {
                                                         editor = editor.code_editor();
                                                     }
+                                                    highlights = EditorBackground::reserve(ui);
                                                     let output = editor.show(ui);
                                                     if original_block.is_empty() {
                                                         let rect = egui::Rect::from_min_size(
@@ -1096,6 +1116,7 @@ impl EditorSurface {
                                                         atomic_range: block_is_code.then(|| block.range.clone()),
                                                         mapping: NativePointerMapping::Text(TextProjectionPreview {
                                                             rect: output.response.rect,
+                                                            background: highlights.matches,
                                                             galley: Arc::clone(&output.galley),
                                                             galley_pos: output.galley_pos,
                                                             projection: projection.as_ref().clone(),
@@ -1149,8 +1170,11 @@ impl EditorSurface {
                                                         palette,
                                                     );
                                                 }
+                                                if let Some(marks) = marks && !had_ime_session && !output.response.changed() {
+                                                    marks.editor(ui, edit_range.start, &projection, cell_offset, &output, highlights);
+                                                }
                                                 if options.keep_selection_visible {
-                                                    paint_inactive_selection(ui, &output);
+                                                    paint_inactive_selection(ui, &output, highlights);
                                                 }
                                                 let accessible = set_accessible_label(
                                                     ui.ctx(),
@@ -1610,6 +1634,9 @@ impl EditorSurface {
                                             }
                                         } else {
                                             let preview = prepared_block.show_at_width(ui, resizing.preview(block.id));
+                                            if let Some(marks) = marks && !generated_preview {
+                                                marks.preview(ui, block.range.start, &preview);
+                                            }
                                             if first_line.is_none() && visible_for_outline(ui, preview.rect) {
                                                 first_line = Some(block.line);
                                             }

@@ -18,6 +18,7 @@ pub(crate) enum CellTarget {
 
 pub(crate) struct InlineOutput {
     pub(crate) editor: TextEditOutput,
+    pub(crate) background: EditorBackground,
     pub(crate) area: egui::Response,
     pub(crate) table: Rc<TablePreview>,
 }
@@ -250,6 +251,7 @@ impl<'a> ActiveCell<'a> {
                 .expect("the active cell owns the provisional text"),
         };
         let mut buffer = visual[span.clone()].to_owned();
+        let background = EditorBackground::reserve(&child);
         let editor = TextEdit::multiline(&mut buffer)
             .id(id)
             .frame(egui::Frame::NONE)
@@ -274,6 +276,7 @@ impl<'a> ActiveCell<'a> {
         }
         InlineOutput {
             editor,
+            background,
             area,
             table,
         }

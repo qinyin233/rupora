@@ -1,76 +1,72 @@
 //! Find and replace on the active document. Count matches without copying
 //! the document or storing one range per hit.
 use super::*;
-use crate::document::SnapshotToken;
+pub(super) use crate::editing::find::FindIndex;
+use crate::editing::find::MAX_LIVE_QUERY;
+use std::task::Poll;
 
-const COUNT_STEP: usize = 256 * 1024;
-const MAX_LIVE_QUERY: usize = COUNT_STEP / 4;
-
-#[derive(Default)]
-pub(super) struct MatchCount {
-    token: Option<SnapshotToken>,
-    query: String,
-    match_case: bool,
-    next: usize,
-    total: usize,
-}
-
-impl MatchCount {
-    // A pass owns at most COUNT_STEP bytes. Preserve the end of the last
-    // non-overlapping hit and retry only possible starts at the boundary.
-    fn advance(&mut self, doc: &Document, query: &str, match_case: bool) -> Option<usize> {
-        debug_assert!((1..=MAX_LIVE_QUERY).contains(&query.len()));
-        let token = Some(doc.snapshot_token());
-        if self.token != token || self.match_case != match_case || self.query != query {
-            *self = Self {
-                token,
-                query: query.to_owned(),
-                match_case,
-                ..Self::default()
-            };
-        }
-        let text = &doc.content;
-        if self.next == text.len() {
-            return Some(self.total);
-        }
-        let start = self.next;
-        let end = text.floor_char_boundary(start + COUNT_STEP);
-        for hit in editing::byte_matches(&text[start..end], query, match_case) {
-            self.total += 1;
-            self.next = start + hit.end;
-        }
-        if end == text.len() {
-            self.next = end;
-            Some(self.total)
-        } else {
-            self.next = self
-                .next
-                .max(text.ceil_char_boundary(end + 1 - query.len()));
-            None
-        }
-    }
+pub(super) struct PendingFind {
+    selection: Option<std::ops::Range<usize>>,
+    forward: bool,
 }
 
 impl RuporaApp {
     fn show_match_count(&mut self, ui: &mut Ui, palette: AppPalette) {
+        // Resume only at the original selection. The index also checks the
+        // document id, revision, query and case option before each retry.
+        if let Some(jump) = self.pending_find.take()
+            && self.session.active().is_some_and(|doc| {
+                self.find_index
+                    .valid_for(doc, &self.find_query, self.find_match_case)
+            })
+            && self.editor_surface.cursor().map(cursor_range_to_char_range) == jump.selection
+            && !self.editor_surface.composing()
+            && !self.dialog_open()
+            && ui.memory(|m| {
+                m.has_focus(FindField::Query.id()) || m.has_focus(FindField::Replacement.id())
+            })
+        {
+            self.find_match(jump.forward);
+        }
         let Some(doc) = self.session.active() else {
+            self.find_index = FindIndex::default();
             return;
         };
         // Pasting a very large search term must not allocate a second copy
         // or trigger a full scan every frame. Explicit searches still work.
         if self.find_query.is_empty() || self.find_query.len() > MAX_LIVE_QUERY {
+            self.find_index = FindIndex::default();
             return;
         }
-        let count = self
-            .find_count
-            .advance(doc, &self.find_query, self.find_match_case);
+        // Short queries with few hits can finish several chunks in the same
+        // frame. Bound the work even on a very fast machine.
+        let start = Instant::now();
+        let mut count = None;
+        for _ in 0..8 {
+            count = self
+                .find_index
+                .advance(doc, &self.find_query, self.find_match_case);
+            if count.is_some() || start.elapsed() >= Duration::from_millis(2) {
+                break;
+            }
+        }
+        if self.pending_find.is_some() {
+            ui.ctx().request_repaint();
+        }
+        let selection = self
+            .editor_surface
+            .cursor()
+            .map(cursor_range_to_char_range)
+            .unwrap_or_default();
+        let current = self.find_index.ordinal(&doc.content, selection);
         let label = match count {
+            _ if self.pending_find.is_some() => "定位中…".to_owned(),
             None => {
                 ui.ctx().request_repaint();
                 "统计中…".to_owned()
             }
             Some(0) => "无匹配".to_owned(),
-            Some(n) => format!("{n} 处"),
+            Some(n) => current.map_or_else(|| format!("{n} 处"), |i| format!("{i} / {n}")),
         };
         let color = if count == Some(0) {
             palette.accent
@@ -104,11 +100,18 @@ impl RuporaApp {
 
     pub(super) fn close_find(&mut self) {
         self.find_open = false;
+        self.pending_find = None;
+        self.find_index = FindIndex::default();
         self.find_focus_requested = None;
         self.refocus_editor();
     }
 
     pub(super) fn find_match(&mut self, forward: bool) {
+        self.seek_match(forward, self.find_open);
+    }
+
+    pub(super) fn seek_match(&mut self, forward: bool, can_defer: bool) {
+        self.pending_find = None;
         let Some(index) = self.session.active_index() else {
             return;
         };
@@ -116,33 +119,56 @@ impl RuporaApp {
             self.status = "请输入查找内容".to_owned();
             return;
         }
-        let selection = self.active_selection(index);
-        let found = if forward {
-            editing::find_next(
-                &self.session[index].content,
-                &self.find_query,
-                selection.end,
-                self.find_match_case,
-            )
+        let selection = self.editor_surface.cursor().map(cursor_range_to_char_range);
+        let from = selection
+            .as_ref()
+            .map(|s| if forward { s.end } else { s.start })
+            .unwrap_or(if forward { 0 } else { usize::MAX });
+        let doc = &self.session[index];
+        let found = if self.find_query.len() <= MAX_LIVE_QUERY {
+            loop {
+                match self.find_index.navigate(
+                    doc,
+                    &self.find_query,
+                    self.find_match_case,
+                    from,
+                    forward,
+                ) {
+                    Poll::Ready(hit) => break hit,
+                    Poll::Pending if can_defer => {
+                        self.pending_find = Some(PendingFind { selection, forward });
+                        return;
+                    }
+                    // F3 from the document must resolve before the editor
+                    // consumes any text in the same input batch.
+                    Poll::Pending => {}
+                }
+            }
+        } else if forward {
+            editing::find_next(&doc.content, &self.find_query, from, self.find_match_case)
         } else {
-            editing::find_previous(
-                &self.session[index].content,
-                &self.find_query,
-                selection.start,
-                self.find_match_case,
-            )
+            editing::find_previous(&doc.content, &self.find_query, from, self.find_match_case)
         };
 
         if let Some(range) = found {
             self.navigate(|app| {
-                if app.state.view_mode == ViewMode::Preview {
-                    app.execute(AppCommand::SetView(ViewMode::Edit));
+                if app.find_open && app.find_query.len() <= MAX_LIVE_QUERY {
+                    app.editor_surface.select_match(range);
+                } else {
+                    // Without live marks the reading pane cannot show a selection.
+                    if app.state.view_mode == ViewMode::Preview {
+                        app.execute(AppCommand::SetView(ViewMode::Edit));
+                    }
+                    app.queue_editor_selection(range);
                 }
-                app.queue_editor_selection(range);
             });
             self.status = "已找到匹配项".to_owned();
         } else {
-            self.status = format!("未找到“{}”", self.find_query);
+            self.status = if self.find_query.len() <= 96 {
+                format!("未找到“{}”", self.find_query)
+            } else {
+                "未找到匹配项".to_owned()
+            };
         }
     }
 
@@ -345,61 +371,5 @@ impl RuporaApp {
                     self.show_match_count(ui, palette);
                 });
             });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn match_count_preserves_utf8_and_non_overlapping_matches_at_step_boundaries() {
-        for (query, body) in [
-            ("aaa", "aAaAaAAa"),
-            ("文a🙂", "文A🙂文a🙂文a"),
-            ("Aa中🙂Z", "AA中🙂zaa中🙂Z"),
-        ] {
-            for cut in 0..=body.len() {
-                let mut doc = Document::untitled(1);
-                doc.content = format!("{}{body}!", ".".repeat(COUNT_STEP - cut));
-                for case in [true, false] {
-                    let mut progress = MatchCount::default();
-                    let expected =
-                        editing::replace_all(&mut doc.content.to_string(), query, "x", case);
-                    assert_eq!(progress.advance(&doc, query, case), None);
-                    assert!(doc.content.is_char_boundary(progress.next));
-                    assert_eq!(
-                        progress.advance(&doc, query, case),
-                        Some(expected),
-                        "{query} {cut}"
-                    );
-                    assert_eq!(progress.advance(&doc, query, case), Some(expected));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn match_count_restarts_on_edits_document_switches_or_changed_terms() {
-        let mut doc = Document::untitled(1);
-        doc.content = "a".repeat(COUNT_STEP * 2) + "A";
-        let mut other = Document::untitled(2);
-        other.content = "Aa文".into();
-        let mut progress = MatchCount::default();
-        assert_eq!(progress.advance(&doc, "aa", false), None);
-        assert_eq!(progress.total, COUNT_STEP / 2);
-        assert_eq!(progress.advance(&other, "aa", false), Some(1));
-        assert_eq!(progress.advance(&other, "aa", true), Some(0));
-        assert_eq!(progress.advance(&other, "文", true), Some(1));
-        assert_eq!(progress.advance(&doc, "a", false), None);
-        assert_eq!(progress.advance(&doc, "a", false), None);
-        assert_eq!(progress.advance(&doc, "a", false), Some(COUNT_STEP * 2 + 1));
-        doc.edit(EditKind::Typing, None, |text| {
-            *text = "aA".into();
-            None
-        });
-        assert_eq!(progress.advance(&doc, "a", false), Some(2));
-        doc.undo().unwrap();
-        assert_eq!(progress.advance(&doc, "a", false), None);
     }
 }

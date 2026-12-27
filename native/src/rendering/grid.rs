@@ -31,6 +31,7 @@ struct Metrics {
 
 struct PaintedCell {
     index: usize,
+    background: egui::layers::ShapeIdx,
     rect: Rect,
     position: Pos2,
     galley: Arc<egui::Galley>,
@@ -255,6 +256,37 @@ fn visible(edges: &[f32], min: f32, max: f32) -> Range<usize> {
 }
 
 impl TablePreview {
+    pub(crate) fn projection(&self) -> &VisualProjection {
+        &self.model.projection
+    }
+
+    pub(crate) fn paint_find(
+        &self,
+        ui: &Ui,
+        base: usize,
+        marks: FindMarks<'_>,
+        skip: Option<usize>,
+    ) {
+        for item in &self.cells {
+            let cell = &self.model.cells[item.index];
+            if cell.visual.is_empty() || skip == Some(cell.visual.start) {
+                continue;
+            }
+            marks.projected(
+                ui,
+                base,
+                &self.model.projection,
+                cell.visual.start,
+                find::Run {
+                    galley: &item.galley,
+                    background: item.background,
+                    origin: item.position,
+                    clip: item.rect.intersect(self.clip),
+                },
+            );
+        }
+    }
+
     fn paint(&mut self, ui: &Ui, palette: AppPalette, editing: Option<usize>) {
         let rect = self.rect;
         let painter = ui.painter().with_clip_rect(self.clip);
@@ -321,6 +353,7 @@ impl TablePreview {
                     Align::Max => inner.right(),
                 };
                 let position = pos2(x, inner.center().y - galley.size().y / 2.);
+                let background = painter.add(egui::Shape::Noop);
                 if editing != Some(index) {
                     painter
                         .with_clip_rect(bounds)
@@ -340,6 +373,7 @@ impl TablePreview {
                 });
                 self.cells.push(PaintedCell {
                     index,
+                    background,
                     rect: bounds,
                     position,
                     galley,

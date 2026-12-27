@@ -39,41 +39,29 @@ pub(crate) struct EditorOptions<'a> {
     pub mode: ViewMode,
     pub dark: bool,
     pub base_path: &'a Path,
+    pub find: Option<&'a editing::find::FindIndex>,
     /// A find field owns keyboard input while the document reveals the match.
     pub keep_selection_visible: bool,
 }
 
-fn paint_inactive_selection(ui: &Ui, output: &egui::text_edit::TextEditOutput) {
+fn paint_inactive_selection(
+    ui: &Ui,
+    output: &egui::text_edit::TextEditOutput,
+    background: EditorBackground,
+) {
     let Some(cursor) = text_edit_cursor_after_input(output) else {
         return;
     };
     if output.response.has_focus() || cursor.is_empty() {
         return;
     }
-    let galley = &output.galley;
-    let [start, end] = cursor
-        .sorted_cursors()
-        .map(|c| galley.layout_from_cursor(c));
-    let color = ui.visuals().selection.stroke.color.gamma_multiply(0.25);
-    let painter = ui.painter().with_clip_rect(output.text_clip_rect);
-    for index in start.row..=end.row {
-        let row = &galley.rows[index];
-        let mut rect = row.rect().translate(output.galley_pos.to_vec2());
-        if index == end.row {
-            rect.max.x = rect.min.x + row.x_offset(end.column);
-        }
-        if index == start.row {
-            rect.min.x += row.x_offset(start.column);
-        }
-        if rect.is_positive() {
-            painter.rect_filled(rect, 2.0, color);
-        }
-    }
+    paint_selection_range(ui, output, cursor_range_to_char_range(cursor), background);
 }
 
 pub(crate) enum EditorCommand {
     PasteImage,
     EditTable,
+    RevealMatch,
 }
 enum ContextCommand {
     Undo,
@@ -179,6 +167,7 @@ pub(crate) enum OutlinePosition {
 pub(crate) struct EditorSurface {
     editor_cursor: Option<CCursorRange>,
     pending_editor_cursor: Option<CCursorRange>,
+    reveal_find: bool,
     suppress_wheel_tail: bool,
     editor_widget_id: Option<egui::Id>,
     inline_cell_id: Option<egui::Id>,
@@ -209,6 +198,7 @@ pub(crate) struct EditorSurface {
 
 impl EditorSurface {
     pub(crate) fn cancel_focus_request(&mut self) {
+        self.reveal_find = false;
         self.pending_reading = None;
         self.pending_editor_cursor = None;
         self.split_preview_cursor = None;
@@ -250,7 +240,12 @@ impl EditorSurface {
             CCursor::new(range.end),
         ));
     }
+    pub(crate) fn select_match(&mut self, range: std::ops::Range<usize>) {
+        self.queue_editor_selection(range);
+        self.reveal_find = true;
+    }
     pub(crate) fn select_cursor(&mut self, cursor: CCursorRange) {
+        self.reveal_find = false;
         self.pending_reading = None;
         self.editor_cursor = Some(cursor);
         self.pending_editor_cursor = Some(cursor);
@@ -310,6 +305,7 @@ impl EditorSurface {
         )
     }
     pub(crate) fn change_mode(&mut self, mode: ViewMode) {
+        self.reveal_find = false;
         self.image_drag = None;
         self.omitted_cell = None;
         self.inline_cell_id = None;
@@ -564,6 +560,9 @@ impl EditorSurface {
         if self.ime_interrupted_frame == Some(ui.ctx().cumulative_frame_nr()) {
             ui.memory_mut(|memory| memory.interrupt_ime());
         }
+        // Virtualized reading jumps can require a second measurement.
+        self.reveal_find &=
+            options.mode == ViewMode::Preview && self.pending_editor_cursor.is_some();
         output
     }
 }
