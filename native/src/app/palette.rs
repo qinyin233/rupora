@@ -54,11 +54,12 @@ const COMMANDS: &[(&str, AppCommand)] = &[
     ),
 ];
 
-fn shortcut_label(command: AppCommand, bindings: &KeyBindings) -> Option<&str> {
+pub(super) fn shortcut_label(command: AppCommand, bindings: &KeyBindings) -> Option<&str> {
     Some(match command {
         AppCommand::New => &bindings.new_document,
         AppCommand::Open => &bindings.open_file,
         AppCommand::QuickOpen => &bindings.quick_open,
+        AppCommand::Palette => &bindings.command_palette,
         AppCommand::OpenFolder => &bindings.open_folder,
         AppCommand::Save => &bindings.save,
         AppCommand::SaveAs => &bindings.save_as,

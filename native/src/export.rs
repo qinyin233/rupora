@@ -27,6 +27,7 @@ pub(crate) mod background;
 mod pdf_html;
 mod pdf_images;
 mod target;
+pub(crate) use target::OutputFile;
 
 const MAX_LOCAL_IMAGES: usize = 32;
 const MAX_LOCAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -476,6 +477,24 @@ fn normalize_svg_resource(
         }
     };
     Ok((image, bytes, u64::from(width) * u64::from(height)))
+}
+
+pub(crate) fn image_export_warning(
+    path: &Path,
+    width: u32,
+    height: u32,
+    bytes: u64,
+) -> Option<String> {
+    if let Err(error) = validate_image_dimensions(path, width, height) {
+        return Some(error);
+    }
+    (bytes > MAX_LOCAL_IMAGE_BYTES).then(|| {
+        format!(
+            "图片 {} 超过 {} MiB 导出上限",
+            path.display(),
+            MAX_LOCAL_IMAGE_BYTES / 1024 / 1024
+        )
+    })
 }
 
 fn validate_image_dimensions(path: &Path, width: u32, height: u32) -> Result<(), String> {

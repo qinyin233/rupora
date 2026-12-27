@@ -1,6 +1,5 @@
 use super::*;
 use crate::document::saving::{SaveJob, hold_next};
-use egui::accesskit::{Action, ActionRequest, TreeId};
 
 fn opened(root: &Path) -> (RuporaApp, PathBuf) {
     let path = root.join("长文.md");
@@ -229,33 +228,6 @@ fn short_draft(root: &Path, mode: ViewMode) -> (RuporaApp, PathBuf, Context) {
     (app, path, ctx)
 }
 
-fn click(app: &mut RuporaApp, ctx: &Context, label: &str) {
-    let draw = |app: &mut RuporaApp, events| {
-        editor_frame_at_size(app, ctx, events, egui::vec2(490., 540.))
-    };
-    draw(app, vec![]);
-    let tree = draw(app, vec![]).platform_output.accesskit_update.unwrap();
-    let (id, button) = tree
-        .nodes
-        .iter()
-        .find(|(_, n)| n.label() == Some(label))
-        .unwrap_or_else(|| panic!("没有控件 {label}"));
-    let bounds = button.bounds().unwrap();
-    assert!(
-        bounds.x0 >= 0. && bounds.x1 <= 490. && bounds.y1 <= 540.,
-        "{label} {bounds:?}"
-    );
-    draw(
-        app,
-        vec![egui::Event::AccessKitActionRequest(ActionRequest {
-            action: Action::Click,
-            target_tree: TreeId::ROOT,
-            target_node: *id,
-            data: None,
-        })],
-    );
-}
-
 #[test]
 fn save_in_an_input_batch_owns_the_prefix_and_preserves_ime_text_afterwards() {
     for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
@@ -318,7 +290,7 @@ fn close_waits_for_a_manual_save_and_can_be_withdrawn_without_cancelling_the_wri
         );
         assert!(!app.allow_close);
         if cancel {
-            click(&mut app, &ctx, "继续编辑");
+            click_narrow(&mut app, &ctx, "继续编辑");
         }
         assert!(app.saves.busy());
         drop(hold);
@@ -366,8 +338,8 @@ fn a_failed_save_remains_visible_on_other_tabs_and_links_to_the_exact_draft() {
     let other = app.session[1].snapshot();
     settle(&mut app);
     app.status = "其他消息".into();
-    click(&mut app, &ctx, "保存失败 · 长文.md");
-    click(&mut app, &ctx, "查看文稿");
+    click_narrow(&mut app, &ctx, "保存失败 · 长文.md");
+    click_narrow(&mut app, &ctx, "查看文稿");
     assert_eq!(app.session.active().unwrap().snapshot(), before);
     assert_eq!(app.session[1].snapshot(), other);
     assert_eq!(fs::read_to_string(path).unwrap(), "他人修订");
@@ -456,7 +428,7 @@ fn legacy_save_failure_exposes_utf8_conversion_and_retry_on_the_original_tab() {
         let ctx = Context::default();
         ctx.enable_accesskit();
         install_fonts(&ctx);
-        click(&mut app, &ctx, "保存失败 · 旧稿.md");
+        click_narrow(&mut app, &ctx, "保存失败 · 旧稿.md");
         let tree = shortcut_editor_frame(&mut app, &ctx, vec![])
             .platform_output
             .accesskit_update
@@ -477,7 +449,7 @@ fn legacy_save_failure_exposes_utf8_conversion_and_retry_on_the_original_tab() {
         } else {
             app.session[0].undo().unwrap();
             append(&mut app.session[0], "追加");
-            click(&mut app, &ctx, "重试保存");
+            click_narrow(&mut app, &ctx, "重试保存");
             settle(&mut app);
             assert_eq!(
                 fs::read(&path).unwrap(),

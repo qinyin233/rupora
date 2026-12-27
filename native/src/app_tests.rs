@@ -15,12 +15,16 @@ mod link_tests;
 mod location_tests;
 #[path = "app/marks_tests.rs"]
 mod marks_tests;
+#[path = "app/menu_tests.rs"]
+mod menu_tests;
 #[path = "app/opening_tests.rs"]
 mod opening_tests;
 #[path = "app/outline_tests.rs"]
 mod outline_tests;
 #[path = "app/panel_input.rs"]
 mod panel_input;
+#[path = "app/paste_tests.rs"]
+mod paste_tests;
 #[path = "app/review_tests.rs"]
 mod review_tests;
 #[path = "app/save_tests.rs"]
@@ -199,6 +203,34 @@ fn code_and_following_paragraph_rects(
     )
 }
 use super::*;
+
+fn click_narrow(app: &mut RuporaApp, ctx: &Context, label: &str) {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    let draw = |app: &mut RuporaApp, events| {
+        editor_frame_at_size(app, ctx, events, egui::vec2(490., 540.))
+    };
+    draw(app, vec![]);
+    let tree = draw(app, vec![]).platform_output.accesskit_update.unwrap();
+    let (id, button) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(label))
+        .unwrap_or_else(|| panic!("没有控件 {label}"));
+    let bounds = button.bounds().unwrap();
+    assert!(
+        bounds.x0 >= 0. && bounds.x1 <= 490. && bounds.y1 <= 540.,
+        "{label} {bounds:?}"
+    );
+    draw(
+        app,
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *id,
+            data: None,
+        })],
+    );
+}
 
 fn shortcut_editor_frame(
     app: &mut RuporaApp,

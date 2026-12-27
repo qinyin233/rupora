@@ -1,9 +1,14 @@
 //! Native workspace controls. Document edits and persistence stay in RuporaApp.
 
+mod keyboard;
+mod menu;
+pub(super) use keyboard::MenuKeys;
+
 use super::*;
 
 impl RuporaApp {
     pub(super) fn top_bar(&mut self, root: &mut Ui) {
+        self.menu_keys.begin();
         let palette = app_palette(self.state.dark);
         Panel::top("writing-tools")
             .exact_size(60.0)
@@ -152,7 +157,8 @@ impl RuporaApp {
             let enabled =
                 destination.is_some() && !self.dialog_open() && !self.editor_surface.composing();
             let button = if menu {
-                ui.add_enabled(enabled, Button::new(label).shortcut_text(shortcut))
+                self.menu_keys
+                    .row(ui.add_enabled(enabled, Button::new(label).shortcut_text(shortcut)))
             } else {
                 ui.add_enabled(enabled, icon_button_widget(icon, false, palette))
                     .on_hover_ui(|ui| {
@@ -218,7 +224,11 @@ impl RuporaApp {
             let header = app_icon_button(ui, AppIcon::Heading, false, "标题级别", palette);
             egui::Popup::menu(&header).show(|ui| {
                 for level in 1..=6 {
-                    if ui.button(format!("标题 {level}")).command_clicked() {
+                    if self
+                        .menu_keys
+                        .row(ui.button(format!("标题 {level}")))
+                        .command_clicked()
+                    {
                         command = Some(AppCommand::Format(MarkdownCommand::Heading(level)));
                         ui.close();
                     }
@@ -282,371 +292,6 @@ impl RuporaApp {
         if let Some(command) = command {
             self.execute(command);
         }
-    }
-
-    fn more_menu(&mut self, ui: &mut Ui) {
-        let extension_names = self
-            .background
-            .extensions()
-            .services()
-            .iter()
-            .map(|service| service.name.clone())
-            .collect::<Vec<_>>();
-        let palette = app_palette(self.state.dark);
-        let response = app_icon_button(ui, AppIcon::More, false, "更多操作与设置", palette);
-        egui::Popup::menu(&response).width(248.0).show(|ui| {
-            Self::compact_menu_contents(ui, "more-menu-scroll", |ui| {
-                if ui
-                    .button("新建")
-                    .on_hover_text(shortcuts::display_shortcut(
-                        ui,
-                        &self.state.key_bindings.new_document,
-                    ))
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::New);
-                }
-                if ui
-                    .button("打开")
-                    .on_hover_text(shortcuts::display_shortcut(
-                        ui,
-                        &self.state.key_bindings.open_file,
-                    ))
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::Open);
-                }
-                if ui
-                    .add(
-                        Button::new("快速打开").shortcut_text(shortcuts::display_shortcut(
-                            ui,
-                            &self.state.key_bindings.quick_open,
-                        )),
-                    )
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::QuickOpen);
-                }
-                if ui
-                    .button("文件夹")
-                    .on_hover_text(shortcuts::display_shortcut(
-                        ui,
-                        &self.state.key_bindings.open_folder,
-                    ))
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::OpenFolder);
-                }
-                if ui
-                    .button("保存")
-                    .on_hover_text(shortcuts::display_shortcut(
-                        ui,
-                        &self.state.key_bindings.save,
-                    ))
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::Save);
-                }
-                if ui
-                    .add_enabled(
-                        self.session
-                            .documents()
-                            .iter()
-                            .any(|document| document.dirty),
-                        Button::new("全部保存"),
-                    )
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::SaveAll);
-                    ui.close();
-                }
-                if ui
-                    .button("另存为")
-                    .on_hover_text(shortcuts::display_shortcut(
-                        ui,
-                        &self.state.key_bindings.save_as,
-                    ))
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::SaveAs);
-                }
-                if ui.button("另存为 UTF-8…").command_clicked() {
-                    self.execute(AppCommand::SaveAsUtf8);
-                }
-                if ui
-                    .add_enabled(
-                        self.session.active().is_some_and(|doc| doc.path.is_some()),
-                        Button::new("按编码重新打开…"),
-                    )
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::ReopenEncoding);
-                    ui.close();
-                }
-                let can_undo = self.session.active().is_some_and(Document::can_undo);
-                if ui
-                    .add_enabled(can_undo, Button::new("撤销"))
-                    .on_hover_text(shortcuts::display_shortcut(
-                        ui,
-                        &self.state.key_bindings.undo,
-                    ))
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::Undo);
-                }
-                let can_redo = self.session.active().is_some_and(Document::can_redo);
-                if ui
-                    .add_enabled(can_redo, Button::new("重做"))
-                    .on_hover_text(shortcuts::display_shortcut(
-                        ui,
-                        &self.state.key_bindings.redo,
-                    ))
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::Redo);
-                }
-                ui.menu_button("导出", |ui| {
-                    Self::compact_menu_contents(ui, "export-menu-scroll", |ui| {
-                        if self.exporting.busy() {
-                            ui.label("导出或打印进行中");
-                            return;
-                        }
-                        if ui.button("HTML…").command_clicked() {
-                            self.execute(AppCommand::ExportHtml);
-                            ui.close();
-                        }
-                        if ui.button("PDF…").command_clicked() {
-                            self.execute(AppCommand::ExportPdf);
-                            ui.close();
-                        }
-                        if ui.button("打印…").command_clicked() {
-                            self.execute(AppCommand::Print);
-                            ui.close();
-                        }
-                    });
-                });
-                ui.menu_button("扩展", |ui| {
-                    Self::compact_menu_contents(ui, "extensions-menu-scroll", |ui| {
-                        if !self.background.extensions().is_enabled() {
-                            ui.label("扩展默认关闭");
-                        } else if extension_names.is_empty() {
-                            ui.label("没有已配置的扩展服务");
-                        }
-                        for (index, name) in extension_names.iter().enumerate() {
-                            if ui
-                                .add_enabled(
-                                    !self.background.extension_running()
-                                        && self.session.active_id().is_some(),
-                                    Button::new(name),
-                                )
-                                .command_clicked()
-                            {
-                                self.execute(AppCommand::RunExtension(index));
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("打开扩展配置").command_clicked() {
-                            self.execute(AppCommand::OpenExtensionConfig);
-                            ui.close();
-                        }
-                        if ui.button("重新加载扩展配置").command_clicked() {
-                            self.execute(AppCommand::ReloadExtensions);
-                            ui.close();
-                        }
-                    });
-                });
-                ui.menu_button("帮助", |ui| {
-                    Self::compact_menu_contents(ui, "help-menu-scroll", |ui| {
-                        if ui
-                            .add_enabled(
-                                !self.background.update_check_running(),
-                                Button::new("检查更新…"),
-                            )
-                            .command_clicked()
-                        {
-                            self.execute(AppCommand::CheckUpdates);
-                            ui.close();
-                        }
-                        if self.background.available_update().is_some()
-                            && ui.button("打开新版本发布页").command_clicked()
-                        {
-                            self.execute(AppCommand::OpenReleasePage);
-                            ui.close();
-                        }
-                        if ui.button("所有版本与校验信息").command_clicked() {
-                            self.execute(AppCommand::OpenReleasePage);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("打开诊断日志目录").command_clicked() {
-                            self.execute(AppCommand::OpenDiagnostics);
-                            ui.close();
-                        }
-                        if ui.button("关于 RUPORA").command_clicked() {
-                            self.execute(AppCommand::About);
-                            ui.close();
-                        }
-                    });
-                });
-
-                ui.separator();
-                ui.menu_button("格式", |ui| {
-                    Self::compact_menu_contents(ui, "format-menu-scroll", |ui| {
-                        if ui
-                            .button(format!(
-                                "粗体    {}",
-                                shortcuts::display_shortcut(ui, &self.state.key_bindings.bold)
-                            ))
-                            .command_clicked()
-                        {
-                            self.execute(AppCommand::Format(MarkdownCommand::Bold));
-                            ui.close();
-                        }
-                        if ui
-                            .button(format!(
-                                "斜体    {}",
-                                shortcuts::display_shortcut(ui, &self.state.key_bindings.italic)
-                            ))
-                            .command_clicked()
-                        {
-                            self.execute(AppCommand::Format(MarkdownCommand::Italic));
-                            ui.close();
-                        }
-                        if ui.button("删除线").command_clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::Strikethrough));
-                            ui.close();
-                        }
-                        if ui.button("行内代码").command_clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::InlineCode));
-                            ui.close();
-                        }
-                        if ui
-                            .button(format!(
-                                "插入或编辑链接    {}",
-                                shortcuts::display_shortcut(ui, &self.state.key_bindings.edit_link)
-                            ))
-                            .command_clicked()
-                        {
-                            self.execute(AppCommand::EditLink);
-                            ui.close();
-                        }
-                        if ui
-                            .button(format!(
-                                "快速插入链接    {}",
-                                shortcuts::display_shortcut(ui, &self.state.key_bindings.link)
-                            ))
-                            .command_clicked()
-                        {
-                            self.execute(AppCommand::Format(MarkdownCommand::Link));
-                            ui.close();
-                        }
-                        ui.separator();
-                        for level in 1..=6 {
-                            if ui.button(format!("标题 {level}")).command_clicked() {
-                                self.execute(AppCommand::Format(MarkdownCommand::Heading(level)));
-                                ui.close();
-                            }
-                        }
-                        if ui.button("引用").command_clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::Quote));
-                            ui.close();
-                        }
-                        if ui.button("无序列表").command_clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::BulletList));
-                            ui.close();
-                        }
-                        if ui.button("有序列表").command_clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::OrderedList));
-                            ui.close();
-                        }
-                        if ui.button("代码块").command_clicked() {
-                            self.execute(AppCommand::Format(MarkdownCommand::CodeBlock));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("目录 [TOC]").command_clicked() {
-                            self.execute(AppCommand::InsertToc);
-                            ui.close();
-                        }
-                        if ui.button("脚注").command_clicked() {
-                            self.execute(AppCommand::InsertFootnote);
-                            ui.close();
-                        }
-                        if ui.button("可视化表格…").command_clicked() {
-                            self.execute(AppCommand::EditTable);
-                            ui.close();
-                        }
-                        if ui.button("交叉引用…").command_clicked() {
-                            self.open_heading_picker();
-                            ui.close();
-                        }
-                    });
-                });
-                if ui
-                    .button("查找")
-                    .on_hover_text(shortcuts::display_shortcut(
-                        ui,
-                        &self.state.key_bindings.find,
-                    ))
-                    .command_clicked()
-                {
-                    self.open_find(FindField::Query);
-                }
-                if ui
-                    .add(
-                        Button::new("搜索工作区…").shortcut_text(shortcuts::display_shortcut(
-                            ui,
-                            &self.state.key_bindings.workspace_search,
-                        )),
-                    )
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::WorkspaceSearch);
-                }
-                if ui
-                    .add_enabled(
-                        self.session.active_id().is_some(),
-                        Button::new("转到行…").shortcut_text(shortcuts::display_shortcut(
-                            ui,
-                            &self.state.key_bindings.go_to_line,
-                        )),
-                    )
-                    .command_clicked()
-                {
-                    self.execute(AppCommand::GoToLine);
-                }
-                if ui
-                    .button("命令")
-                    .on_hover_text(shortcuts::display_shortcut(
-                        ui,
-                        &self.state.key_bindings.command_palette,
-                    ))
-                    .command_clicked()
-                {
-                    self.open_command_palette();
-                }
-                ui.separator();
-                ui.menu_button("外观与导航", |ui| {
-                    Self::compact_menu_contents(ui, "appearance-menu-scroll", |ui| {
-                        self.history_controls(ui, palette, true);
-                        ui.separator();
-                        let theme_label = if self.state.dark { "浅色" } else { "深色" };
-                        if ui.button(theme_label).command_clicked() {
-                            self.state.dark = !self.state.dark;
-                            apply_theme(ui.ctx(), self.state.dark);
-                        }
-                        ui.checkbox(&mut self.state.show_outline, "大纲");
-                        ui.checkbox(&mut self.state.show_sidebar, "文稿架");
-                        ui.separator();
-                        if ui.button("快捷键设置…").command_clicked() {
-                            self.execute(AppCommand::ShortcutSettings);
-                            ui.close();
-                        }
-                    });
-                });
-            });
-        });
     }
 
     /// Menus keep their own width and scrolling budget instead of inheriting
@@ -935,9 +580,9 @@ impl RuporaApp {
                         label.push_str("    ");
                         label.push_str(&folder.to_string_lossy());
                     }
-                    let item = ui
-                        .add(Button::selectable(selected, label))
-                        .reveal_on_focus();
+                    let item = self
+                        .menu_keys
+                        .row(ui.add(Button::selectable(selected, label)));
                     if item.command_clicked() {
                         activate = Some(index);
                         ui.close();

@@ -9,7 +9,7 @@ use std::{
 use crate::document::{DocumentLock, canonical_save_target, open_readonly_bounded, write_verified};
 use sha2::{Digest, Sha256};
 
-pub(super) struct OutputFile {
+pub(crate) struct OutputFile {
     // Share the editor's per-path lock, including aliases and other
     // instances. Ordinary external writers are handled by the version check.
     _lock: DocumentLock,
@@ -19,7 +19,7 @@ pub(super) struct OutputFile {
 }
 
 impl OutputFile {
-    pub(super) fn capture(path: &Path) -> Result<Self, String> {
+    pub(crate) fn capture(path: &Path) -> Result<Self, String> {
         let resolved = canonical_save_target(path)?;
         let lock = DocumentLock::acquire(&resolved)?;
         let version = version(&resolved)?;
@@ -31,13 +31,17 @@ impl OutputFile {
         })
     }
 
-    pub(super) fn write(self, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn exists(&self) -> bool {
+        self.version.is_some()
+    }
+
+    pub(crate) fn write(self, bytes: &[u8]) -> Result<(), String> {
         write_verified(&self.resolved, bytes, self.version.is_some(), || {
             if canonical_save_target(&self.selected)? != self.resolved
                 || version(&self.resolved)? != self.version
             {
                 return Err(format!(
-                    "导出期间目标文件发生变化，已保留磁盘上的版本。请检查后再导出：{}",
+                    "处理期间目标文件发生变化，已保留磁盘上的版本。请检查后重试：{}",
                     self.selected.display()
                 ));
             }
@@ -56,15 +60,15 @@ fn version(path: &Path) -> Result<Option<Version>, String> {
     let file = match open_readonly_bounded(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("无法读取导出目标 {}：{e}", path.display())),
+        Err(e) => return Err(format!("无法读取输出目标 {}：{e}", path.display())),
     };
     let meta = file
         .metadata()
-        .map_err(|e| format!("无法检查导出目标 {}：{e}", path.display()))?;
+        .map_err(|e| format!("无法检查输出目标 {}：{e}", path.display()))?;
     let limit = super::MAX_PDF_BYTES.max(super::MAX_HTML_EXPORT_BYTES) as u64;
     if !meta.is_file() || meta.len() > limit {
         return Err(format!(
-            "导出目标不是普通文件或超过 {} MiB，请换一个文件名：{}",
+            "输出目标不是普通文件或超过 {} MiB，请换一个文件名：{}",
             limit / 1024 / 1024,
             path.display()
         ));
@@ -72,9 +76,9 @@ fn version(path: &Path) -> Result<Option<Version>, String> {
     // The existing file may itself be hundreds of MiB. Hash it as a stream.
     let mut hash = Sha256::new();
     let read = std::io::copy(&mut file.take(limit + 1), &mut hash)
-        .map_err(|e| format!("无法校验导出目标 {}：{e}", path.display()))?;
+        .map_err(|e| format!("无法校验输出目标 {}：{e}", path.display()))?;
     if read != meta.len() {
-        return Err(format!("导出目标正在变化，请稍后重试：{}", path.display()));
+        return Err(format!("输出目标正在变化，请稍后重试：{}", path.display()));
     }
     Ok(Some(Version {
         modified: meta.modified().ok(),

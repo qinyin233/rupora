@@ -21,6 +21,7 @@ pub mod wysiwyg;
 pub use app::RuporaApp;
 
 mod background;
+mod clipboard_image;
 mod editor;
 mod external_changes;
 mod presentation;

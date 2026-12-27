@@ -510,13 +510,9 @@ impl EditorSurface {
         let handoff = options.mode != ViewMode::Preview
             && !options.keep_selection_visible
             && ui.is_enabled()
-            && ui.input(|i| {
-                i.focused
-                    && i.pointer.any_click()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|p| !ui.max_rect().contains(p))
-            })
+            && ui.input(|i| i.focused && i.pointer.any_click() && i.pointer.interact_pos().is_some())
+            // A popup command may be over the editor on a different layer.
+            && !ui.rect_contains_pointer(ui.max_rect())
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|m| {
                 m.top_modal_layer().is_none()

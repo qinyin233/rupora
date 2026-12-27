@@ -239,7 +239,12 @@ impl RuporaApp {
     // One exit intent for all output jobs. A failure in either writer or
     // "continue editing" must cancel it even while another job is running.
     pub(super) fn defer_exit_for_writes(&mut self) -> bool {
-        self.waiting_to_exit = self.saves.busy() || self.exporting.busy();
+        if self.paste.needs_choice() {
+            self.waiting_to_exit = false;
+            self.status = "请先插入或取消待处理的图片，再退出".into();
+            return true;
+        }
+        self.waiting_to_exit = self.saves.busy() || self.exporting.busy() || self.paste.writing();
         self.waiting_to_exit
     }
 
@@ -247,6 +252,7 @@ impl RuporaApp {
     pub(super) fn confirm_application_close(&mut self, ctx: &Context) -> bool {
         let deferred = !self.saves.busy()
             && !self.exporting.busy()
+            && !self.paste.writing()
             && std::mem::take(&mut self.waiting_to_exit);
         // A completed writer can coincide with incoming text or an IME
         // commit in this frame. The editor has not consumed it yet.

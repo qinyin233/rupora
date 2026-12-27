@@ -52,6 +52,7 @@ mod location;
 mod opening;
 mod outline;
 mod palette;
+mod pasting;
 mod quick_open;
 mod review;
 mod save_queue;
@@ -316,11 +317,14 @@ pub struct RuporaApp {
     replace_query: String,
     find_match_case: bool,
     find_focus_requested: Option<FindField>,
+    popup_find_focus: Option<FindField>,
+    menu_keys: shell::MenuKeys,
     workspace: Option<Workspace>,
     library: library::Library,
     opening: opening::Opening,
     trail: trail::Trail,
     exporting: exporting::Exports,
+    paste: pasting::Paste,
     outline_state: outline::OutlineState,
     external_changes: ExternalChanges,
     command_palette_open: bool,
@@ -432,11 +436,14 @@ impl RuporaApp {
             replace_query: String::new(),
             find_match_case: false,
             find_focus_requested: None,
+            popup_find_focus: None,
+            menu_keys: shell::MenuKeys::default(),
             workspace,
             library: library::Library::default(),
             opening: opening::Opening::default(),
             trail: trail::Trail::default(),
             exporting: exporting::Exports::default(),
+            paste: pasting::Paste::default(),
             outline_state: outline::OutlineState::default(),
             external_changes: ExternalChanges::new(Instant::now()),
             command_palette_open: false,
@@ -566,6 +573,7 @@ impl RuporaApp {
 
     fn initial_placeholder(&self) -> bool {
         self.session.documents().len() == 1
+            && !self.paste.targets(self.session[0].id())
             && self.session[0].path.is_none()
             && !self.session[0].dirty
             && self.session[0].content.is_empty()
@@ -637,6 +645,10 @@ impl RuporaApp {
             .as_ref()
             .is_some_and(|pending| pending.document_id == self.session[index].id())
         {
+            return;
+        }
+        if self.paste.targets(self.session[index].id()) {
+            self.status = "请先插入或取消待处理的图片，再关闭文稿".into();
             return;
         }
         self.finish_saves();
@@ -711,6 +723,7 @@ impl RuporaApp {
             });
             return;
         }
+        self.handle_popup_keys(ctx);
         let document_editing = ctx.memory(|memory| memory.focused()).is_none_or(|focused| {
             Some(focused) == self.editor_surface.widget_id()
                 || TextEdit::load_state(ctx, focused).is_none()
@@ -1468,18 +1481,17 @@ impl RuporaApp {
                 return;
             }
             for path in resources {
-                self.insert_resource(path, dropped_root.as_deref());
+                if let Err(error) = self.insert_resource(&path, dropped_root.as_deref()) {
+                    self.status = error;
+                }
             }
         }
     }
 
-    fn insert_resource(&mut self, path: PathBuf, dropped_root: Option<&Path>) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
+    fn insert_resource(&mut self, path: &Path, dropped_root: Option<&Path>) -> Result<(), String> {
+        let index = self.session.active_index().ok_or("没有可插入资源的文稿")?;
         if !path.is_file() {
-            self.status = format!("资源不存在：{}", path.display());
-            return;
+            return Err(format!("资源不存在：{}", path.display()));
         }
 
         let base = self.session[index]
@@ -1491,14 +1503,18 @@ impl RuporaApp {
                 self.workspace
                     .as_ref()
                     .map(|workspace| workspace.root.as_path())
-            })
-            .unwrap_or_else(|| Path::new("."));
-        let destination = markdown_resource_destination(&path, base);
+            });
+        // A process working directory is not a valid anchor for a new draft.
+        let destination = match base {
+            Some(base) => markdown_resource_destination(path, base),
+            None => resource_url(&crate::document::canonical_document_path(path)?),
+        };
+        local_path(&destination).map_err(|e| format!("无法插入资源：{e}"))?;
         let label = path
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "resource".to_owned());
-        let image = is_image_path(&path);
+        let image = is_image_path(path);
         let selection = self.active_selection(index);
         let mut next = selection.clone();
         self.session[index].edit(EditKind::Other, Some(selection.clone()), |content| {
@@ -1511,70 +1527,7 @@ impl RuporaApp {
         } else {
             format!("已插入附件链接：{}", path.display())
         };
-    }
-
-    fn paste_clipboard_image(&mut self) {
-        let Some(index) = self.session.active_index() else {
-            return;
-        };
-        let image = match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_image())
-        {
-            Ok(image) => image,
-            Err(error) => {
-                self.status = format!("剪贴板中没有可用图片：{error}");
-                return;
-            }
-        };
-
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let file_name = format!("image-{timestamp}.png");
-        let path = if let Some(base) = self.session[index]
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .or_else(|| {
-                self.workspace
-                    .as_ref()
-                    .map(|workspace| workspace.root.as_path())
-            }) {
-            let assets = base.join("assets");
-            if let Err(error) = fs::create_dir_all(&assets) {
-                self.show_error(
-                    "创建资源目录失败",
-                    &format!("无法创建 {}：{error}", assets.display()),
-                );
-                return;
-            }
-            assets.join(file_name)
-        } else {
-            let Some(path) = FileDialog::new()
-                .add_filter("PNG", &["png"])
-                .set_file_name(file_name)
-                .save_file()
-            else {
-                return;
-            };
-            path
-        };
-
-        let result = image::save_buffer_with_format(
-            &path,
-            image.bytes.as_ref(),
-            image.width as u32,
-            image.height as u32,
-            image::ColorType::Rgba8,
-            image::ImageFormat::Png,
-        );
-        match result {
-            Ok(()) => self.insert_resource(path, None),
-            Err(error) => self.show_error(
-                "粘贴图片失败",
-                &format!("无法写入 {}：{error}", path.display()),
-            ),
-        }
+        Ok(())
     }
 
     fn save_recovery_snapshot_if_due(&mut self) {
@@ -1988,8 +1941,8 @@ impl RuporaApp {
 
     fn open_preview_destination(&mut self, index: usize, destination: &str) {
         use editing::link::Destination;
-        // Previously saved absolute paths are still subject to the same
-        // workspace checks. The editor itself only creates relative paths.
+        // Absolute paths (including resources attached before the first save)
+        // are subject to the same workspace checks.
         let path_part = destination.split(['#', '?']).next().unwrap_or_default();
         if Path::new(path_part).is_absolute() {
             self.open_local_preview_link(index, destination);
@@ -2334,6 +2287,7 @@ impl eframe::App for RuporaApp {
         self.reviews.reap_cancelled();
         self.poll_saves(ctx);
         self.poll_export(ctx);
+        self.poll_image(ctx);
         self.poll_open(ctx);
         // A later open request must not change which document receives a
         // queued edit or save, even on the last packet of the batch.
@@ -2393,6 +2347,7 @@ impl eframe::App for RuporaApp {
         self.recovery_copy_bar(ui);
         self.external_change_bar(ui);
         self.status_bar(ui);
+        self.image_bar(ui);
         let review_open = self.reviews.active();
         self.review_window(ui);
         let codec_open = self.codecs.active();
@@ -2465,6 +2420,7 @@ impl eframe::App for RuporaApp {
         }
         // Window managers can bypass the ordinary close event.
         self.finish_export();
+        self.paste.finish();
         diagnostics::append_event("INFO", "RUPORA exited normally").ok();
     }
 }

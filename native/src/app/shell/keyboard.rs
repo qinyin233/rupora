@@ -1,0 +1,185 @@
+//! Limit keyboard navigation to enabled items in the current popup. Keep
+//! only egui IDs from the previous pass. Commands still use normal buttons.
+use super::*;
+use egui::{
+    Id, Response,
+    menu::{MenuState, SubMenu},
+};
+
+#[derive(Default)]
+pub(in crate::app) struct MenuKeys {
+    rows: Vec<Id>,
+    nested: Vec<Id>,
+    parent: Option<Id>,
+    enter: Option<Id>,
+    deferred: Option<Id>,
+    back: bool,
+    held: Option<Key>,
+}
+
+impl MenuKeys {
+    pub(super) fn row(&mut self, response: Response) -> Response {
+        if response.enabled() {
+            self.rows.push(response.id);
+        }
+        response.reveal_on_focus()
+    }
+
+    pub(super) fn begin(&mut self) {
+        self.rows.clear();
+        self.nested.clear();
+        self.parent = None;
+    }
+
+    // Holding Enter to open a submenu must not also run its first command.
+    // Keep guarding that key after a command hands focus back to the text.
+    pub(super) fn guard_activation(&mut self, ctx: &Context, open: bool) {
+        if !open {
+            self.enter = None;
+            self.deferred = None;
+            self.back = false;
+        }
+        let menu = open && !self.rows.is_empty();
+        if !menu && self.held.is_none() {
+            return;
+        }
+        ctx.input_mut(|input| {
+            let mut skip_space = false;
+            input.events.retain(|event| {
+                if std::mem::take(&mut skip_space)
+                    && matches!(event, egui::Event::Text(text) if text == " ")
+                {
+                    return false;
+                }
+                if let egui::Event::Key {
+                    key: key @ (Key::Enter | Key::Space),
+                    pressed,
+                    repeat,
+                    ..
+                } = event
+                {
+                    if *pressed && *repeat && (menu || self.held == Some(*key)) {
+                        skip_space = *key == Key::Space;
+                        return false;
+                    }
+                    if *pressed && menu {
+                        self.held = Some(*key);
+                    } else if self.held == Some(*key) {
+                        self.held = None;
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    pub(super) fn navigate(&mut self, ctx: &Context) {
+        self.enter = self.deferred.take();
+        self.back = false;
+        if self.rows.is_empty() {
+            return;
+        }
+        let mut focus = ctx.memory(|m| m.focused());
+        let mut handled = false;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if !(modifiers.is_none() || *key == Key::Tab && modifiers.shift_only()) {
+                    return true;
+                }
+                let nested =
+                    self.parent.is_some() && focus.is_none_or(|id| !self.rows.contains(&id));
+                let rows = if nested { &self.nested } else { &self.rows };
+                let current = focus.and_then(|id| rows.iter().position(|item| *item == id));
+                let n = rows.len();
+                focus = match key {
+                    Key::ArrowLeft if nested => {
+                        self.back = true;
+                        self.parent
+                    }
+                    Key::ArrowRight if !nested => {
+                        self.enter = focus;
+                        focus
+                    }
+                    Key::Home => rows.first().copied(),
+                    Key::End => rows.last().copied(),
+                    Key::Tab | Key::ArrowDown | Key::ArrowUp if n > 0 => {
+                        let i = if modifiers.shift || *key == Key::ArrowUp {
+                            (current.unwrap_or(0) + n - 1) % n
+                        } else {
+                            current.map_or(0, |i| (i + 1) % n)
+                        };
+                        Some(rows[i])
+                    }
+                    Key::ArrowLeft | Key::ArrowRight | Key::Tab | Key::ArrowDown | Key::ArrowUp => {
+                        focus
+                    }
+                    _ => return true,
+                };
+                handled = true;
+                false
+            })
+        });
+        if handled {
+            ctx.memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                if let Some(id) = focus {
+                    m.request_focus(id);
+                }
+            });
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl RuporaApp {
+    pub(super) fn command_group(
+        &mut self,
+        ui: &mut Ui,
+        label: &'static str,
+        contents: fn(&mut Self, &mut Ui),
+    ) {
+        let id = ui.next_auto_id();
+        let enter = self.menu_keys.enter == Some(id);
+        if enter {
+            let sub = SubMenu::id_from_widget_id(id);
+            MenuState::mark_shown(ui.ctx(), sub);
+            MenuState::from_ui(ui, |state, _| state.open_item = Some(sub));
+        } else if std::mem::take(&mut self.menu_keys.back) {
+            MenuState::from_ui(ui, |state, _| state.open_item = None);
+        }
+        let first = self.menu_keys.rows.len();
+        let shown = ui.menu_button(label, |ui| {
+            Self::compact_menu_contents(ui, label, |ui| contents(self, ui));
+            ui.is_sizing_pass()
+        });
+        let response = shown.response;
+        let activated =
+            response.command_clicked() && !response.clicked_by(egui::PointerButton::Primary);
+        if let Some(measuring) = shown.inner {
+            // egui measures a new submenu with all of its widgets disabled.
+            // Request keyboard focus once, when it becomes interactive.
+            if (enter || activated) && measuring {
+                self.menu_keys.deferred = Some(response.id);
+                ui.ctx().request_repaint();
+            }
+            self.menu_keys.parent = Some(response.id);
+            self.menu_keys.nested = self.menu_keys.rows.split_off(first);
+            if (enter || activated)
+                && let Some(child) = self.menu_keys.nested.first()
+            {
+                ui.memory_mut(|m| m.request_focus(*child));
+                ui.ctx().request_repaint();
+            }
+        }
+        self.menu_keys.row(response);
+    }
+}

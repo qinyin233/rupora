@@ -1,0 +1,348 @@
+use super::*;
+use egui::{Event, accesskit::TreeUpdate};
+use panel_input::{context, pressed, send};
+
+fn button(tree: &TreeUpdate, prefix: &str) -> egui::Pos2 {
+    let bounds = tree
+        .nodes
+        .iter()
+        .rev()
+        .find(|(_, n)| {
+            n.role() == egui::accesskit::Role::Button
+                && n.label().is_some_and(|s| s.starts_with(prefix))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {prefix}: {:?}",
+                tree.nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label())
+                    .collect::<Vec<_>>()
+            )
+        })
+        .1
+        .bounds()
+        .unwrap();
+    assert!(
+        bounds.x0 >= 0. && bounds.y0 >= 0. && bounds.x1 <= 820. && bounds.y1 <= 560.,
+        "{prefix} {bounds:?}"
+    );
+    egui::pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    )
+}
+
+fn click(app: &mut RuporaApp, ctx: &Context, pos: egui::Pos2) -> TreeUpdate {
+    for pressed in [true, false] {
+        send(
+            app,
+            ctx,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    send(app, ctx, vec![])
+}
+
+fn menu(root: &Path, dark: bool) -> (RuporaApp, Context, TreeUpdate) {
+    let mut app = isolated_app(root);
+    app.new_document();
+    app.state.dark = dark;
+    app.state.show_sidebar = !dark;
+    app.state.view_mode = ViewMode::Edit;
+    app.state.key_bindings.open_file = "F8".to_owned();
+    app.insert_text("山水", EditKind::Other);
+    app.queue_editor_selection(0..2);
+    let ctx = context();
+    apply_theme(&ctx, dark);
+    send(&mut app, &ctx, vec![]);
+    let tree = send(&mut app, &ctx, vec![]);
+    let pos = button(&tree, "更多操作");
+    let tree = click(&mut app, &ctx, pos);
+    (app, ctx, tree)
+}
+
+#[test]
+fn every_main_menu_group_and_insert_command_is_clickable_at_minimum_size() {
+    for dark in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx, tree) = menu(dir.path(), dark);
+        let mut previous = 0.;
+        for item in [
+            "新建文稿 ",
+            "打开文件…",
+            "快速打开…",
+            "打开文件夹…",
+            "保存与编码",
+            "导出",
+            "编辑与查找",
+            "插入 ⏵",
+            "格式 ⏵",
+            "命令面板",
+            "外观与导航",
+            "扩展",
+            "帮助",
+        ] {
+            let pos = button(&tree, item);
+            assert!(pos.x > 520. && pos.y > previous + 20., "{item} {pos}");
+            previous = pos.y;
+        }
+        assert!(tree.nodes.iter().any(|(_, n)| {
+            n.label()
+                .is_some_and(|s| s.starts_with("打开文件…") && s.contains("F8"))
+        }));
+        let items = click(&mut app, &ctx, button(&tree, "插入"));
+        let mut last = 0.;
+        for item in [
+            "粘贴剪贴板图片",
+            "可视化表格…",
+            "插入或编辑链接…",
+            "快速插入链接",
+            "交叉引用…",
+            "目录 [TOC]",
+            "脚注",
+        ] {
+            let pos = button(&items, item);
+            assert!(pos.x < 540. && pos.y > last + 20., "{item} {pos}");
+            last = pos.y;
+        }
+        click(&mut app, &ctx, button(&items, "快速插入链接"));
+        assert!(
+            app.session[0].content.contains("[山水]("),
+            "{}",
+            app.session[0].content
+        );
+        app.undo_active();
+        assert_eq!(app.session[0].content, "山水");
+    }
+}
+
+#[test]
+fn each_heading_button_has_an_accessible_name_and_changes_only_the_selected_paragraph() {
+    for level in 1..=6 {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx, tree) = menu(dir.path(), level % 2 == 0);
+        let items = click(&mut app, &ctx, button(&tree, "格式"));
+        let pos = button(&items, &format!("标题 {level}"));
+        click(&mut app, &ctx, pos);
+        assert_eq!(
+            app.session[0].content,
+            format!("{} 山水", "#".repeat(level))
+        );
+        app.undo_active();
+        assert_eq!(app.session[0].content, "山水");
+    }
+}
+
+#[test]
+fn escaping_the_more_menu_returns_the_keyboard_to_the_selected_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx, _) = menu(dir.path(), false);
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    send(&mut app, &ctx, vec![]);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert_eq!(app.active_selection(0), 0..2);
+    send(&mut app, &ctx, vec![Event::Text("夏".into())]);
+    assert_eq!(app.session[0].content, "夏");
+}
+
+#[test]
+fn starting_a_menu_paste_preserves_typing_before_the_png_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx, tree) = menu(dir.path(), false);
+    app.session[0].path = Some(dir.path().join("临江.md"));
+    let gate = pasting::hold_next_image();
+    let items = click(&mut app, &ctx, button(&tree, "插入 ⏵"));
+    click(&mut app, &ctx, button(&items, "粘贴剪贴板图片"));
+    assert!(app.paste.writing());
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert_eq!(app.active_selection(0), 0..2);
+    send(&mut app, &ctx, vec![Event::Text("漫步".into())]);
+    gate.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.paste.writing() {
+        send(&mut app, &ctx, vec![]);
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(app.session[0].content, "漫步");
+    assert!(app.paste.needs_choice());
+    app.cancel_image();
+    app.undo_active();
+    assert_eq!(app.session[0].content, "山水");
+}
+
+#[test]
+fn escape_closes_the_popup_before_find_and_returns_to_the_same_field() {
+    for field in [FindField::Query, FindField::Replacement] {
+        for heading in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, ctx, _) = menu(dir.path(), false);
+            send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+            app.find_query = "原".into();
+            app.open_find(field);
+            send(&mut app, &ctx, vec![]);
+            send(&mut app, &ctx, vec![Event::Text("春风".into())]);
+            let tree = send(&mut app, &ctx, vec![pressed(Key::ArrowLeft)]);
+            assert!(ctx.memory(|m| m.has_focus(field.id())));
+            let item = if heading {
+                "标题级别"
+            } else {
+                "更多操作"
+            };
+            let popup = click(&mut app, &ctx, button(&tree, item));
+            if !heading {
+                click(&mut app, &ctx, button(&popup, "插入 ⏵"));
+            }
+            assert!(egui::Popup::is_any_open(&ctx));
+            send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+            assert!(!egui::Popup::is_any_open(&ctx), "{item}");
+            assert!(app.find_open, "{item}");
+            assert!(ctx.memory(|m| m.has_focus(field.id())), "{item}");
+            send(&mut app, &ctx, vec![Event::Text("和".into())]);
+            let value = match field {
+                FindField::Query => &app.find_query,
+                FindField::Replacement => &app.replace_query,
+            };
+            assert_eq!(value, "春和风");
+            assert_eq!(app.session[0].content, "山水");
+            send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+            assert!(!app.find_open);
+            assert_eq!(app.active_selection(0), 0..2);
+        }
+    }
+}
+
+fn move_to(app: &mut RuporaApp, ctx: &Context, key: Key, label: &str) {
+    let mut event = pressed(key);
+    let reverse = label.starts_with('←');
+    if reverse && let Event::Key { modifiers, .. } = &mut event {
+        modifiers.shift = true;
+    }
+    let mut release = event.clone();
+    if let Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    send(app, ctx, vec![event]);
+    let tree = send(app, ctx, vec![release]);
+    let focused = tree
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == tree.focus)
+        .and_then(|(_, node)| node.label())
+        .unwrap_or_default();
+    assert!(
+        focused.starts_with(label.trim_start_matches('←')),
+        "{key:?}: expected {label}, got {focused:?}"
+    );
+}
+
+#[test]
+fn menu_keyboard_cycles_and_runs_only_the_selected_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx, _) = menu(dir.path(), false);
+    for (key, label) in [
+        (Key::Tab, "新建文稿 "),
+        (Key::Tab, "←帮助"),
+        (Key::ArrowDown, "新建文稿 "),
+        (Key::Tab, "打开文件… F8"),
+        (Key::End, "帮助"),
+        (Key::ArrowUp, "扩展"),
+        (Key::ArrowUp, "外观与导航"),
+        (Key::ArrowUp, "命令面板"),
+        (Key::ArrowUp, "格式 ⏵"),
+        (Key::ArrowUp, "插入 ⏵"),
+        (Key::ArrowRight, "粘贴剪贴板图片"),
+        (Key::ArrowUp, "脚注"),
+        (Key::ArrowLeft, "插入 ⏵"),
+        (Key::ArrowUp, "编辑与查找"),
+        (Key::Enter, "撤销"),
+        (Key::ArrowDown, "查找"),
+        (Key::ArrowLeft, "编辑与查找"),
+        (Key::ArrowDown, "插入 ⏵"),
+        (Key::Enter, "粘贴剪贴板图片"),
+        (Key::Tab, "可视化表格…"),
+        (Key::ArrowDown, "插入或编辑链接"),
+        (Key::Tab, "快速插入链接"),
+    ] {
+        move_to(&mut app, &ctx, key, label);
+        assert_eq!(app.session[0].content, "山水");
+    }
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    send(&mut app, &ctx, vec![]);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert!(app.session[0].content.starts_with("[山水]("));
+    assert!(!app.session[0].content.contains('\n'));
+    app.undo_active();
+    assert_eq!(app.session[0].content, "山水");
+}
+
+#[test]
+fn heading_menu_traps_arrows_and_tab_away_from_the_shelf() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx, _) = menu(dir.path(), false);
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    let tree = send(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, button(&tree, "标题级别"));
+    move_to(&mut app, &ctx, Key::ArrowDown, "标题 1");
+    move_to(&mut app, &ctx, Key::Tab, "←标题 6");
+    move_to(&mut app, &ctx, Key::Home, "标题 1");
+    move_to(&mut app, &ctx, Key::Tab, "标题 2");
+    send(
+        &mut app,
+        &ctx,
+        vec![pressed(Key::Space), Event::Text(" ".into())],
+    );
+    assert_eq!(app.session[0].content, "## 山水");
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert!(!app.state.dark);
+}
+
+#[test]
+fn holding_a_submenu_key_does_not_activate_the_first_command() {
+    for key in [Key::Enter, Key::Space] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx, _) = menu(dir.path(), false);
+        for (key, label) in [
+            (Key::End, "帮助"),
+            (Key::ArrowUp, "扩展"),
+            (Key::ArrowUp, "外观与导航"),
+            (Key::ArrowUp, "命令面板"),
+            (Key::ArrowUp, "格式 ⏵"),
+        ] {
+            move_to(&mut app, &ctx, key, label);
+        }
+        let mut down = vec![pressed(key)];
+        if key == Key::Space {
+            down.push(Event::Text(" ".into()));
+        }
+        for _ in 0..3 {
+            send(&mut app, &ctx, down.clone());
+            let tree = send(&mut app, &ctx, vec![]);
+            assert_eq!(app.session[0].content, "山水", "{key:?}");
+            assert!(tree.nodes.iter().any(
+                |(id, n)| *id == tree.focus && n.label().is_some_and(|s| s.starts_with("粗体"))
+            ));
+        }
+        let mut release = pressed(key);
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        send(&mut app, &ctx, vec![release.clone()]);
+        send(&mut app, &ctx, down.clone());
+        assert_eq!(app.session[0].content, "**山水**");
+        send(&mut app, &ctx, vec![]);
+        send(&mut app, &ctx, down);
+        assert_eq!(app.session[0].content, "**山水**");
+        send(&mut app, &ctx, vec![release]);
+        send(&mut app, &ctx, vec![Event::Text("峰".into())]);
+        assert!(app.session[0].content.contains('峰'));
+    }
+}
