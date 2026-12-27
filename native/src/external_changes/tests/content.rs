@@ -152,6 +152,61 @@ fn a_later_save_conflict_survives_an_in_flight_unchanged_result() {
 }
 
 #[test]
+fn an_undo_while_a_clean_reload_is_in_flight_still_needs_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in-flight.md");
+    let mut session = DocumentSession::default();
+    let id = open(&mut session, &path, "山。");
+    rewrite_preserving_stamp(&path, "湖。");
+    let pending = inspect(&session, id);
+    edit(&mut session, id, "新山。");
+    session.get_mut(id).unwrap().undo().unwrap();
+    let now = Instant::now();
+    let mut changes = ExternalChanges::new(now);
+    let mut events = Vec::new();
+    changes.apply(&mut session, pending, &mut events);
+    assert!(changes.has_conflict(id));
+    assert!(
+        matches!(events.as_slice(),[ExternalEvent::Conflict { document_id,.. }] if *document_id==id)
+    );
+    for round in 1..=2 {
+        assert!(
+            changes
+                .scan(&mut session, now + SCAN_INTERVAL * round)
+                .is_empty()
+        );
+        assert!(changes.has_conflict(id));
+    }
+    let document = session.get_mut(id).unwrap();
+    assert_eq!(document.content, "山。");
+    document.redo().unwrap();
+    assert_eq!(document.content, "新山。");
+    assert_eq!(fs::read_to_string(path).unwrap(), "湖。");
+}
+
+#[test]
+fn a_restored_file_clears_the_warning_without_consuming_redo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("return.md");
+    let mut session = DocumentSession::default();
+    let id = open(&mut session, &path, "山。");
+    edit(&mut session, id, "新山。");
+    session.get_mut(id).unwrap().undo().unwrap();
+    rewrite_preserving_stamp(&path, "湖。");
+    let now = Instant::now();
+    let mut changes = ExternalChanges::new(now);
+    changes.scan(&mut session, now + SCAN_INTERVAL);
+    assert!(changes.has_conflict(id));
+    rewrite_preserving_stamp(&path, "山。");
+    changes.scan(&mut session, now + SCAN_INTERVAL * 2);
+    assert!(!changes.has_conflict(id));
+    let doc = session.get_mut(id).unwrap();
+    assert!(!doc.dirty);
+    doc.redo().unwrap();
+    assert_eq!(doc.content, "新山。");
+}
+
+#[test]
 fn partial_reads_rotate_and_never_clear_a_known_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = DocumentSession::default();

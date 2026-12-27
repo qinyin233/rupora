@@ -49,6 +49,12 @@ fn classify(
 }
 
 impl Document {
+    // Undo can return to the saved bytes while a local edit still lives in
+    // the redo stack. Installing a replacement would discard that edit.
+    fn preserve_local_edits(&self) -> bool {
+        self.dirty || self.can_redo()
+    }
+
     pub(crate) fn refresh_file_time(&mut self, modified: Option<SystemTime>) {
         if let Some(saved) = self.file_fingerprint.as_mut() {
             Arc::make_mut(saved).modified = modified;
@@ -61,7 +67,7 @@ pub(crate) struct FileCheck {
     token: SnapshotToken,
     encoding: Option<TextEncoding>,
     fingerprint: Option<Arc<FileFingerprint>>,
-    dirty: bool,
+    preserve_edits: bool,
     awaiting_review: bool,
 }
 
@@ -86,7 +92,7 @@ impl FileCheck {
             token: document.snapshot_token(),
             encoding: document.encoding_override().cloned(),
             fingerprint: document.file_fingerprint.clone(),
-            dirty: document.dirty,
+            preserve_edits: document.preserve_local_edits(),
             awaiting_review: document.awaiting_review(),
         })
     }
@@ -143,7 +149,9 @@ impl FileCheck {
         }
         Ok(Some(match change {
             None => Observed::Unchanged,
-            Some(change) if self.dirty || self.awaiting_review || change == Change::Missing => {
+            Some(change)
+                if self.preserve_edits || self.awaiting_review || change == Change::Missing =>
+            {
                 Observed::Conflict(change)
             }
             Some(_) => Observed::Reload(
@@ -165,10 +173,11 @@ impl Review {
         {
             return None;
         }
-        if check.token != document.snapshot_token() || check.dirty != document.dirty {
+        let preserve_edits = document.preserve_local_edits();
+        if check.token != document.snapshot_token() || check.preserve_edits != preserve_edits {
             return match self.observed {
-                Observed::Conflict(change) if document.dirty => Some(Observed::Conflict(change)),
-                Observed::Reload(_) if document.dirty => Some(Observed::Conflict(Change::Modified)),
+                Observed::Conflict(change) if preserve_edits => Some(Observed::Conflict(change)),
+                Observed::Reload(_) if preserve_edits => Some(Observed::Conflict(Change::Modified)),
                 _ => None,
             };
         }

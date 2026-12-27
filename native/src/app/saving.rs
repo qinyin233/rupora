@@ -13,6 +13,38 @@ fn choose_path(title: &str, as_utf8: bool) -> Option<PathBuf> {
         .save_file()
 }
 
+// The generic Windows Yes/No dialog defaults to overwriting and ignores
+// Escape. Give Cancel keyboard focus and require an explicit affirmative.
+#[cfg(windows)]
+fn confirm_overwrite(path: &Path, exists: bool) -> bool {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::GetActiveWindow,
+        WindowsAndMessaging::{IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MessageBoxW},
+    };
+
+    let question = if exists {
+        "文件已被其他程序修改。选择“确定”将用当前文稿覆盖磁盘上的修改。\n选择“取消”可返回文稿，比较两个版本。"
+    } else {
+        "原文件已被移走或删除。选择“确定”将在原位置重新创建文件。\n选择“取消”可返回文稿，重新定位或另存为。"
+    };
+    let text: Vec<u16> = format!("{question}\n\n{}", path.display())
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: Both UTF-16 strings are NUL-terminated and live throughout
+    // the synchronous call. The owner is this UI thread's active window
+    // (or null, also accepted by MessageBoxW).
+    unsafe {
+        MessageBoxW(
+            GetActiveWindow(),
+            text.as_ptr(),
+            windows_sys::w!("检测到外部修改"),
+            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) == IDOK
+    }
+}
+
+#[cfg(not(windows))]
 fn confirm_overwrite(path: &Path, exists: bool) -> bool {
     let question = if exists {
         "文件已被其他程序修改。确定用 RUPORA 中的内容覆盖吗？"

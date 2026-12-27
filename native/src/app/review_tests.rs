@@ -65,6 +65,34 @@ fn tap(app: &mut RuporaApp, ctx: &Context, rect: egui::accesskit::Rect) {
 }
 
 #[test]
+fn undo_to_the_saved_version_keeps_redo_across_external_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let (mut app, path) = setup(dir.path(), &ctx, "山。\n", "新山。\n", "湖。\n");
+    assert!(!app.save_current_path(0, |_, _| false).unwrap());
+    app.undo_active();
+    assert!(app.session[0].can_redo() && !app.session[0].dirty);
+    let now = Instant::now();
+    for round in 1..=3 {
+        let events = app
+            .external_changes
+            .scan(&mut app.session, now + Duration::from_secs(round * 3));
+        app.apply_external_events(events);
+        assert_eq!(app.session[0].content, "山。\n");
+        assert!(app.session[0].can_redo());
+        assert!(app.external_changes.has_conflict(app.session[0].id()));
+    }
+    let tree = send(&mut app, &ctx, vec![]);
+    assert!(has(&tree, "仍可重做"));
+    assert!(has(&tree, "三方合并"));
+    app.redo_active();
+    assert_eq!(app.session[0].content, "新山。\n");
+    assert!(app.session[0].dirty);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "湖。\n");
+    assert!(!has(&send(&mut app, &ctx, vec![]), "仍可重做"));
+}
+
+#[test]
 fn applying_a_review_checkpoints_the_decision_without_waiting_for_the_timer() {
     for (choice, result) in [
         ("都保留", Some("新山。\n湖。\n")),

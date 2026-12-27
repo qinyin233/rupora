@@ -1762,6 +1762,8 @@ impl RuporaApp {
                         "磁盘文件已移动或删除。可重新定位，或将当前内容另存为新文件。"
                     } else if self.session[index].awaiting_review() {
                         "已恢复上次的草稿。磁盘版本也有修改，请核对后再保存。"
+                    } else if !self.session[index].dirty && self.session[index].can_redo() {
+                        "磁盘文件已修改。仍可重做刚才撤销的编辑，或先比较两个版本。"
                     } else {
                         "磁盘文件已发生变化，当前编辑内容尚未覆盖。"
                     },
