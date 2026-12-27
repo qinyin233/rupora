@@ -1773,6 +1773,22 @@ fn failed_draft_backup_survives_status_updates_and_can_be_retried_from_the_foote
 }
 
 #[test]
+fn an_explicit_checkpoint_is_retained_behind_an_older_background_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.insert_text("原稿", EditKind::Other);
+    start_timed_recovery(&mut app);
+    app.insert_text("修订", EditKind::Other);
+    app.schedule_recovery_snapshot();
+    // The previous job is still owned by the store. Do not wait in the UI.
+    assert!(app.recovery_store.writing());
+    poll_timed_recovery(&mut app);
+    assert_eq!(app.recovery_store.load().unwrap()[0].content, "原稿修订");
+    assert!(app.session[0].dirty);
+}
+
+#[test]
 fn narrow_shelf_saves_both_edited_files_by_pointer_or_accessibility_action() {
     use egui::accesskit::{Action, ActionRequest, TreeId};
 
@@ -2542,7 +2558,7 @@ fn middle_format_shortcut_finishes_on_its_original_document() {
                 // Even an unexpected internal view change cannot redirect text.
                 app.activate_document(1);
                 app.close_document(0);
-                app.last_recovery_write = Instant::now() - Duration::from_secs(60);
+                app.next_recovery_write = Instant::now();
             }
         },
     );
@@ -2552,7 +2568,7 @@ fn middle_format_shortcut_finishes_on_its_original_document() {
     assert_eq!(app.session.active_index(), Some(0));
     assert_eq!(app.active_selection(0), 5..5);
     assert!(
-        app.last_recovery_write.elapsed() >= Duration::from_secs(60),
+        app.next_recovery_write <= Instant::now(),
         "supplemental logic must not run recovery/background work"
     );
 }
@@ -3766,7 +3782,7 @@ fn tab_reveals_an_overflowed_close_button_before_enter_closes_its_document() {
 }
 
 fn start_timed_recovery(app: &mut RuporaApp) {
-    app.last_recovery_write = Instant::now() - Duration::from_secs(6);
+    app.next_recovery_write = Instant::now();
     app.save_recovery_snapshot_if_due();
     assert!(app.recovery_store.writing());
 }
@@ -3856,7 +3872,7 @@ fn timed_recovery_keeps_edits_made_during_the_previous_checkpoint_dirty() {
     assert!(app.session[0].dirty);
 
     // Periodic eframe settings persistence must not block on a fresh write.
-    app.last_recovery_write = Instant::now() - Duration::from_secs(6);
+    app.next_recovery_write = Instant::now();
     eframe::App::save(&mut app, &mut TestAppStorage::default());
     assert!(app.recovery_store.writing());
     poll_timed_recovery(&mut app);
@@ -3933,7 +3949,7 @@ fn recovery_timer_skips_unchanged_drafts_and_repairs_a_missing_checkpoint() {
     app.new_document();
     let path = directory.path().join("recovery.json");
     let timer = |app: &mut RuporaApp| {
-        app.last_recovery_write = Instant::now() - Duration::from_secs(6);
+        app.next_recovery_write = Instant::now();
         app.save_recovery_snapshot_if_due();
         if let Some(result) = app.recovery_store.finish_write() {
             result.unwrap();

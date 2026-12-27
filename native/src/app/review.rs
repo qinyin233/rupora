@@ -328,6 +328,8 @@ impl RuporaApp {
                             (_, false) => "已与磁盘版本同步",
                         }
                         .into();
+                        // Even keeping the current text adopts a new baseline.
+                        self.schedule_recovery_snapshot();
                         return;
                     }
                     Err(reason) => dialog.state = State::Failed(reason),

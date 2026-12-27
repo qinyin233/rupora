@@ -387,7 +387,7 @@ impl RuporaApp {
         {
             self.refocus_editor();
         }
-        self.last_recovery_write = Instant::now();
+        self.next_recovery_write = Instant::now() + RECOVERY_INTERVAL;
     }
 }
 

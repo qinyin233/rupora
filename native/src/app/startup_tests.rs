@@ -265,7 +265,9 @@ fn incompatible_checkpoints_stay_protected_after_worker_delivery_and_exit() {
     let reason = app.recovery_error.clone().unwrap();
     app.insert_text("本次草稿", EditKind::Typing);
     app.save_recovery_snapshot();
-    app.last_recovery_write = Instant::now() - Duration::from_secs(6);
+    app.schedule_recovery_snapshot();
+    assert!(!app.recovery_store.writing());
+    app.next_recovery_write = Instant::now();
     app.save_recovery_snapshot_if_due();
     assert_eq!(app.recovery_error.as_deref(), Some(reason.as_str()));
     let tree = wait_for(&mut app, &ctx, "原备份已保护");

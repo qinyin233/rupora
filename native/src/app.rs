@@ -72,6 +72,7 @@ use tables::TableEditorState;
 const APP_STATE_KEY: &str = "rupora-native-state";
 const UI_EXPERIENCE_KEY: &str = "rupora-native-ui-experience";
 const CURRENT_UI_EXPERIENCE: u32 = 3;
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 
 fn restore_persisted_state(storage: Option<&dyn Storage>) -> PersistedState {
     let mut state: PersistedState = storage
@@ -315,7 +316,7 @@ pub struct RuporaApp {
     recovery_store: RecoveryStore,
     startup: Option<startup::Startup>,
     recovered_copies: HashMap<u64, startup::RecoveredCopy>,
-    last_recovery_write: Instant,
+    next_recovery_write: Instant,
     recovery_error: Option<String>,
     find_open: bool,
     find_query: String,
@@ -434,7 +435,7 @@ impl RuporaApp {
             recovery_store,
             startup: None,
             recovered_copies: HashMap::new(),
-            last_recovery_write: Instant::now(),
+            next_recovery_write: Instant::now() + RECOVERY_INTERVAL,
             recovery_error: None,
             find_open: false,
             find_query: String::new(),
@@ -1561,16 +1562,22 @@ impl RuporaApp {
         if let Some(result) = self.recovery_store.poll_write() {
             self.note_recovery_result(result);
         }
-        if self.last_recovery_write.elapsed() >= Duration::from_secs(5) {
+        if Instant::now() >= self.next_recovery_write {
             self.schedule_recovery_snapshot();
         }
     }
 
     fn schedule_recovery_snapshot(&mut self) {
-        if self.saves.busy() || self.recovery_store.writing() {
+        if self.recovery_store.protected() {
             return;
         }
-        self.last_recovery_write = Instant::now();
+        if self.saves.busy() || self.recovery_store.writing() {
+            // A review may have changed the disk baseline while the old
+            // checkpoint was in flight. Retry on the first idle pass.
+            self.next_recovery_write = Instant::now();
+            return;
+        }
+        self.next_recovery_write = Instant::now() + RECOVERY_INTERVAL;
         if let Some(result) = self.recovery_store.schedule(self.session.documents()) {
             self.note_recovery_result(result);
         }
@@ -1580,7 +1587,7 @@ impl RuporaApp {
         if self.recovery_store.protected() {
             return;
         }
-        self.last_recovery_write = Instant::now();
+        self.next_recovery_write = Instant::now() + RECOVERY_INTERVAL;
         let result = self
             .recovery_store
             .save_if_changed(self.session.documents());

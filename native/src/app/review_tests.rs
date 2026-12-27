@@ -65,6 +65,57 @@ fn tap(app: &mut RuporaApp, ctx: &Context, rect: egui::accesskit::Rect) {
 }
 
 #[test]
+fn applying_a_review_checkpoints_the_decision_without_waiting_for_the_timer() {
+    for (choice, result) in [
+        ("都保留", Some("新山。\n湖。\n")),
+        ("保留当前", Some("新山。\n")),
+        ("采用磁盘", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context();
+        let (mut app, path) = setup(dir.path(), &ctx, "山。\n", "新山。\n", "湖。\n");
+        app.new_document();
+        app.insert_text("另一篇草稿", EditKind::Typing);
+        app.activate_document(0);
+        app.save_recovery_snapshot();
+        click(&mut app, &ctx, "三方合并");
+        wait_for(&mut app, &ctx, "都保留");
+        click(&mut app, &ctx, choice);
+        click(&mut app, &ctx, "预览合并");
+        wait_for(&mut app, &ctx, "应用合并");
+        let before = app.recovery_store.load().unwrap();
+        assert_eq!(before[0].base_content.as_deref(), Some("山。\n"));
+        assert_eq!(before[0].content, "新山。\n");
+
+        click(&mut app, &ctx, "应用合并");
+        wait_for(&mut app, &ctx, "");
+        poll_timed_recovery(&mut app);
+        assert!(app.recovery_error.is_none());
+        let mut drafts = app.recovery_store.load().unwrap();
+        let other = drafts.pop().unwrap();
+        assert_eq!(other.path, None);
+        assert_eq!(other.content, "另一篇草稿");
+        if let Some(content) = result {
+            assert_eq!(drafts.len(), 1);
+            assert_eq!(
+                drafts[0].base_content.as_deref(),
+                Some("湖。\n"),
+                "{choice}"
+            );
+            assert_eq!(drafts[0].content, content);
+            assert!(
+                app.recovery_store
+                    .last_write_included(app.session[0].snapshot_token())
+            );
+        } else {
+            assert!(drafts.is_empty());
+            assert!(!app.session[0].dirty);
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), "湖。\n");
+    }
+}
+
+#[test]
 fn double_click_on_preview_does_not_confirm_the_result() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context();
@@ -272,6 +323,7 @@ fn explicit_reload_previews_the_disk_then_remains_undoable() {
     let local = "本地\n第二行";
     let disk = "外部\r\n第二行";
     let (mut app, path) = setup(dir.path(), &ctx, "原稿\n第二行", local, disk);
+    app.save_recovery_snapshot();
     let token = app.session[0].snapshot_token();
     for apply in [false, true] {
         click(&mut app, &ctx, "从磁盘重新加载");
@@ -283,6 +335,7 @@ fn explicit_reload_previews_the_disk_then_remains_undoable() {
         if !apply {
             send(&mut app, &ctx, vec![pressed(Key::Escape)]);
             assert!(app.external_changes.has_conflict(token.document_id()));
+            assert_eq!(app.recovery_store.load().unwrap()[0].content, local);
         } else {
             click(&mut app, &ctx, "载入磁盘版本");
         }
@@ -291,6 +344,8 @@ fn explicit_reload_previews_the_disk_then_remains_undoable() {
     assert_eq!(app.session[0].content, "外部\n第二行");
     assert_eq!(app.session[0].id(), token.document_id());
     assert!(!app.session[0].dirty && !app.external_changes.has_conflict(token.document_id()));
+    poll_timed_recovery(&mut app);
+    assert!(app.recovery_store.load().unwrap().is_empty());
     send(&mut app, &ctx, vec![command_key(Key::Z)]);
     assert_eq!(app.session[0].content, local);
     assert!(app.session[0].dirty);
@@ -304,6 +359,7 @@ fn relink_leaves_the_old_lock_in_place_until_confirmation_and_can_be_cancelled()
     let (mut app, path) = setup(dir.path(), &ctx, "原稿", "昨日记要", "外部");
     let id = app.session[0].id();
     let old = app.session[0].path.clone();
+    app.save_recovery_snapshot();
     let new = dir.path().join("新位置.md");
     fs::rename(&path, &new).unwrap();
     app.external_changes.mark_save_conflict(id, false);
@@ -339,6 +395,12 @@ fn relink_leaves_the_old_lock_in_place_until_confirmation_and_can_be_cancelled()
     assert!(app.session[0].dirty && !app.external_changes.has_conflict(id));
     assert!(Document::open(&new).is_err());
     assert!(Document::open(&path).is_ok());
+    poll_timed_recovery(&mut app);
+    let drafts = app.recovery_store.load().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].path, app.session[0].path);
+    assert_eq!(drafts[0].content, app.session[0].content);
+    assert_eq!(drafts[0].base_content.as_deref(), Some("外部"));
     send(&mut app, &ctx, vec![command_key(Key::Z)]);
     assert_eq!(app.session[0].content, "昨日记要");
     assert_eq!(
