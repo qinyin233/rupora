@@ -1,5 +1,17 @@
 # 原生界面验收记录
 
+## 2026-12-27 Windows 桌面复测
+
+[输入法与系统对话框](native-acceptance-20261227.md)和[编辑、导航与恢复](native-workflows-20261227.md)分别记录程序版本、键盘操作、屏幕与辅助功能结果、磁盘复核和未测范围。用解包程序复查同名文件、菜单焦点、跨段选区、格式与保存重启。097440a 解包版还覆盖进程中断、保留原长度和修改时间的外部改动、三方合并与二次恢复。另列延迟图片处理和专用调试程序结果。
+
+以下命令复跑相关的自动化用例。系统候选框、原生焦点与窗口布局还需在实际桌面复查。
+
+```powershell
+cargo test --locked --lib -- cross_paragraph_ styled_quick_link_ editing::link:: join_single_tilde_ strikethrough_split_ app::shell::names::tests::
+cargo test --locked --lib -- app::tests::menu_tests:: app::tests::link_tests:: app::tests::focus_tests:: ime_cancel_preserves_following_input_and_history
+cargo test --locked --lib -- app::tests::drag_tests:: app::tests::table_tests:: app::tests::field_tests::
+```
+
 ## 2026-12-27 启动与草稿恢复
 
 在 Windows 临时目录中准备原文、本地修改和磁盘修改。以 egui 合成输入、AccessKit 和绘制数据检查浅色、深色、文稿架展开与收起。真实桌面输入法、系统提示框和读屏器仍需单独验收。
