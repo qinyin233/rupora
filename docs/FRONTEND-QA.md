@@ -67,6 +67,8 @@ cargo test --locked --lib -- failed_draft_backup save_all exit_choice
 | 520、820、1440 pt 宽的长文件名 | 辅助功能树中只有一个当前文稿按钮，每种视图各有一个按钮。文件名未挤占关闭按钮，最近列表跳过已打开的文件 |
 | 500 pt 宽，24 篇文稿 | 依次激活末篇、首篇和中间文稿，按实际绘制的文字和裁剪区域验证标题可见 |
 | 820×560，320 pt 宽的文稿架 | 模拟磁盘内容变化和文件缺失。提示与操作分行，比较、三方合并、另存为和重新定位等按钮均落在可见范围内。文稿原文保持不变 |
+| 820×560，外部修改 | 通过指针和辅助功能操作比较页，F7 切换差异段。长段落定位后可自由滚动，复制内容保留原始字符与换行。双击和长按 Enter 或空格均不会自动确认下一页。两处冲突允许查看原文、返回调整选择、核对合并预览。应用前正文不变，应用后可撤销，磁盘文件没有被写入 |
+| 手动重载与重新定位 | 取消保持原稿。重载后可撤销。候选文件已锁定时可重试，确认关联前不释放原锁。关闭后继续输入会回到原标签 |
 | 文稿列表下方的工作区与最近文件 | 打开 15 篇文稿，给屏幕外的「打开文件夹」和最近文件发送焦点请求。下一帧按钮完整进入视口 |
 | 820 pt 宽，15 篇文稿 | 用 Tab 移到第 12 篇的关闭按钮。该行和关闭按钮先滚入视口，当前文稿的未保存提示留在固定区。按住 Enter 只关闭目标文稿 |
 | 两个目录中的同名文稿 | 通过指针事件切换四种视图。加粗、撤销、重做和再撤销只影响活动文稿。关闭指定文件后核对磁盘原文。收起侧栏，从菜单切回指定路径，再点文件名重新展开 |
@@ -79,6 +81,7 @@ cargo test --locked --lib workspace_keeps_one
 cargo test --locked --lib toolbar_switches_views
 cargo test --locked --lib activating_a_format_button
 cargo test --locked --lib conflict_actions_fit
+cargo test --locked --lib -- app::tests::review_tests:: app::review:: document::review:: merge::plan::
 cargo test --locked --lib library_keeps_focused
 cargo test --locked --lib overflowed
 cargo test --locked --lib dragging_workspace_panels

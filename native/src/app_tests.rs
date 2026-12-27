@@ -19,6 +19,8 @@ mod opening_tests;
 mod outline_tests;
 #[path = "app/panel_input.rs"]
 mod panel_input;
+#[path = "app/review_tests.rs"]
+mod review_tests;
 #[path = "app/save_tests.rs"]
 mod save_tests;
 #[path = "app/search_tests.rs"]
@@ -1352,10 +1354,17 @@ fn mixed_order_conflict_action_cannot_follow_a_switch_to_a_different_file() {
         drain_ordered_input(&mut app, &ctx);
         assert_eq!(app.session.active_index(), Some(0));
         assert_eq!(app.session[0].content, "one.md");
-        assert_eq!(
-            app.session[1].content,
-            if switch_first { "two.md" } else { "external" }
-        );
+        // Starting a review no longer commits a merge. A subsequent switch
+        // invalidates it, and a stale action cannot open a review on one.md.
+        assert_eq!(app.session[1].content, "two.md");
+        assert!(!app.reviews.active(), "switch_first = {switch_first}");
+        for document in app.session.documents() {
+            assert!(app.external_changes.has_conflict(document.id()));
+            assert_eq!(
+                fs::read_to_string(document.path.as_ref().unwrap()).unwrap(),
+                "external"
+            );
+        }
     }
 }
 

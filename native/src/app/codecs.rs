@@ -263,6 +263,11 @@ impl RuporaApp {
             picker.choice = choice;
             picker.state = State::Waiting;
         }
+        if matches!(picker.state, State::Applying) && self.modal_input_pending(root.ctx()) {
+            self.codecs.dialog = Some(picker);
+            root.ctx().request_repaint_after(Duration::from_millis(20));
+            return;
+        }
         let confirm = problem.is_none() && modal.inner == Some(Action::Confirm);
         let pending = self.codecs.worker.is_some() || matches!(picker.state, State::Waiting);
         if let Some(document) = self.codecs.advance(&mut picker, confirm) {

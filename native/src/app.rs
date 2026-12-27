@@ -11,7 +11,7 @@ use crate::{
     },
     export,
     extensions::ExtensionRegistry,
-    external_changes::{ExternalChanges, ExternalEvent, ExternalResolution},
+    external_changes::{ExternalChanges, ExternalEvent},
     instance::InstanceCoordinator,
     markdown,
     presentation::*,
@@ -53,6 +53,7 @@ mod opening;
 mod outline;
 mod palette;
 mod quick_open;
+mod review;
 mod save_queue;
 mod saving;
 mod search;
@@ -329,7 +330,7 @@ pub struct RuporaApp {
     shortcut_draft: Option<KeyBindings>,
     codecs: codecs::Codecs,
     link_editor: Option<links::LinkEditor>,
-    external_diff_view: Option<String>,
+    reviews: review::Reviews,
     table_editor: Option<TableEditorState>,
     instance_coordinator: Option<InstanceCoordinator>,
     background: BackgroundTasks,
@@ -501,7 +502,7 @@ impl RuporaApp {
             shortcut_draft: None,
             codecs: codecs::Codecs::default(),
             link_editor: None,
-            external_diff_view: None,
+            reviews: review::Reviews::default(),
             table_editor: None,
             instance_coordinator,
             background: BackgroundTasks::new(extension_registry),
@@ -744,6 +745,24 @@ impl RuporaApp {
         if self.resume_ordered_input(ctx) {
             return;
         }
+        if self.reviews.active() || self.codecs.active() {
+            // Holding a button's activation key must not also click the next
+            // action that appears in the same place on a new page.
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Space | Key::Enter,
+                            pressed: true,
+                            repeat: true,
+                            ..
+                        }
+                    )
+                })
+            });
+            return;
+        }
         let document_editing = ctx.memory(|memory| memory.focused()).is_none_or(|focused| {
             Some(focused) == self.editor_surface.widget_id()
                 || TextEdit::load_state(ctx, focused).is_none()
@@ -804,7 +823,7 @@ impl RuporaApp {
     fn dialog_open(&self) -> bool {
         self.command_palette_open
             || self.shortcut_draft.is_some()
-            || self.external_diff_view.is_some()
+            || self.reviews.active()
             || self.link_editor.is_some()
             || self.codecs.active()
             || self.table_editor.is_some()
@@ -865,7 +884,7 @@ impl RuporaApp {
         document_editing: bool,
     ) -> Option<InputShortcut> {
         // Modal keyboard input must not target the underlying tab.
-        if self.link_editor.is_some() || self.codecs.active() {
+        if self.link_editor.is_some() || self.codecs.active() || self.reviews.active() {
             return None;
         }
         if let egui::Event::PointerButton {
@@ -1691,6 +1710,14 @@ impl RuporaApp {
         })
     }
 
+    // A worker can finish between two passes of a single native packet.
+    // Keep the modal in front of its remaining IME, Escape and click events.
+    fn modal_input_pending(&self, ctx: &Context) -> bool {
+        !self.ordered_raw_input.is_empty()
+            || ctx.input(|input| input.pointer.any_down())
+            || Self::interacting(ctx)
+    }
+
     fn poll_external_changes(&mut self, ctx: &Context) {
         // The editor consumes text and IME events later in this same frame.
         // Do not rebind it underneath a pending edit or composition. Table
@@ -1699,6 +1726,7 @@ impl RuporaApp {
             || self.link_editor.is_some()
             || self.editor_surface.composing()
             || self.codecs.active()
+            || self.reviews.active()
             || Self::interacting(ctx)
         {
             return;
@@ -1767,10 +1795,8 @@ impl RuporaApp {
         let Some(index) = self.session.active_index() else {
             return;
         };
-        let Some(path) = self.session[index].path.clone() else {
-            return;
-        };
-        if self.saves.pending(self.session[index].id())
+        if self.session[index].path.is_none()
+            || self.saves.pending(self.session[index].id())
             || !self.external_changes.has_conflict(self.session[index].id())
         {
             return;
@@ -1832,94 +1858,18 @@ impl RuporaApp {
                 .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "txt"])
                 .pick_file()
             {
-                match self.external_changes.resolve(
-                    &mut self.session,
-                    document_id,
-                    ExternalResolution::Relink(new_path),
-                ) {
-                    Ok(result) => {
-                        let conflicts = result.conflicts;
-                        self.remember_recent(result.path);
-                        self.reconcile_reloaded_document(document_id);
-                        self.status = if conflicts == 0 {
-                            "已重新关联移动后的文件".to_owned()
-                        } else {
-                            format!("已重新关联，但存在 {conflicts} 处合并冲突")
-                        };
-                    }
-                    Err(error) => self.show_error("重新关联失败", &error),
-                }
+                self.review_move(new_path);
             }
-        } else if compare {
-            match self.session[index].external_diff() {
-                Ok(diff) => self.external_diff_view = Some(diff),
-                Err(error) => self.show_error("比较失败", &error),
-            }
-        } else if merge {
-            match self.external_changes.resolve(
-                &mut self.session,
-                document_id,
-                ExternalResolution::Merge,
-            ) {
-                Ok(result) => {
-                    let conflicts = result.conflicts;
-                    self.reconcile_reloaded_document(document_id);
-                    self.status = if conflicts == 0 {
-                        "已自动合并外部修改".to_owned()
-                    } else {
-                        format!("合并完成，存在 {conflicts} 处冲突；请搜索 <<<<<<< 并人工处理")
-                    };
-                }
-                Err(error) => self.show_error("合并失败", &error),
-            }
+        } else if compare || merge {
+            self.open_review(if merge {
+                review::Page::Merge
+            } else {
+                review::Page::Compare
+            });
         } else if reload {
-            let confirmed = !self.session[index].dirty
-                || MessageDialog::new()
-                    .set_level(MessageLevel::Warning)
-                    .set_title("重新加载外部版本")
-                    .set_description("这会丢弃 RUPORA 中尚未保存的修改。确定继续吗？")
-                    .set_buttons(MessageButtons::YesNo)
-                    .show()
-                    == MessageDialogResult::Yes;
-            if confirmed {
-                match self.external_changes.resolve(
-                    &mut self.session,
-                    document_id,
-                    ExternalResolution::Reload,
-                ) {
-                    Ok(_) => {
-                        self.reconcile_reloaded_document(document_id);
-                        self.status = format!("已从磁盘重新加载：{}", path.display());
-                    }
-                    Err(error) => self.show_error("重新加载失败", &error),
-                }
-            }
+            self.review_reload();
         } else if save_as {
             self.save_active(true);
-        }
-    }
-
-    fn external_diff_window(&mut self, root: &mut Ui) {
-        let Some(diff) = self.external_diff_view.as_mut() else {
-            return;
-        };
-        let mut open = true;
-        egui::Window::new("当前编辑版本 ↔ 磁盘版本")
-            .id(egui::Id::new("external-diff"))
-            .default_size([760.0, 560.0])
-            .open(&mut open)
-            .show(root.ctx(), |ui| {
-                ui.label("“-”表示当前编辑器内容，“+”表示磁盘内容。");
-                ui.add(
-                    TextEdit::multiline(diff)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(28)
-                        .interactive(false),
-                );
-            });
-        if !open {
-            self.external_diff_view = None;
         }
     }
 
@@ -2249,11 +2199,12 @@ impl eframe::App for RuporaApp {
         }
         // Some IMEs deliver both a candidate and the key used to accept it.
         // Once split into separate passes that Enter looks like a command.
-        // Suppress the paired key in command fields, table cells and the encoding picker.
+        // Suppress the paired key in command fields, table cells and file dialogs.
         let focused = ctx.memory(|memory| memory.focused());
         let inline_cell = focused.is_some_and(|id| self.editor_surface.editing_table_cell(id));
         if inline_cell
             || self.codecs.active()
+            || self.reviews.active()
             || self
                 .link_editor
                 .as_ref()
@@ -2412,6 +2363,7 @@ impl eframe::App for RuporaApp {
             }
         }
         self.codecs.reap_cancelled();
+        self.reviews.reap_cancelled();
         self.poll_saves(ctx);
         self.poll_export(ctx);
         self.poll_open(ctx);
@@ -2465,10 +2417,11 @@ impl eframe::App for RuporaApp {
         self.shortcut_settings(ui);
         let link_open = self.link_editor.is_some();
         self.link_window(ui);
-        self.external_diff_window(ui);
         self.table_editor_window(ui);
         self.external_change_bar(ui);
         self.status_bar(ui);
+        let review_open = self.reviews.active();
+        self.review_window(ui);
         let codec_open = self.codecs.active();
         self.codec_window(ui);
         self.outline(ui);
@@ -2485,7 +2438,9 @@ impl eframe::App for RuporaApp {
         if self.shortcut_draft.is_none()
             && self.link_editor.is_none()
             && !self.codecs.active()
-            && (codec_open
+            && !self.reviews.active()
+            && (review_open
+                || codec_open
                 || settings_open
                 || link_open
                 || ui.memory(|m| {
@@ -2493,6 +2448,7 @@ impl eframe::App for RuporaApp {
                         layer == shortcuts::settings_layer()
                             || layer == links::modal_layer()
                             || layer == codecs::modal_layer()
+                            || layer == review::modal_layer()
                     })
                 }))
         {

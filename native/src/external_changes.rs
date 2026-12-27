@@ -2,12 +2,16 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use crate::{
-    document::watch::{Change, FileCheck, Observed, Review},
+    document::{
+        review::Prepared,
+        watch::{Change, FileCheck, Observed, Review},
+    },
     session::DocumentSession,
 };
 
@@ -24,18 +28,12 @@ pub(crate) enum ExternalEvent {
     Unavailable(String),
 }
 
-pub(crate) enum ExternalResolution {
-    Reload,
-    Merge,
-    Relink(PathBuf),
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ExternalResolutionResult {
     pub document_id: u64,
     pub previous_path: Option<PathBuf>,
     pub path: PathBuf,
-    pub conflicts: usize,
+    pub selection: Option<Range<usize>>,
 }
 
 pub(crate) struct ExternalChanges {
@@ -59,6 +57,7 @@ impl ExternalChanges {
         self.conflicts.contains_key(&document_id)
     }
 
+    #[cfg(test)]
     pub fn mark_conflict(&mut self, document_id: u64) {
         self.conflicts
             .entry(document_id)
@@ -230,45 +229,28 @@ impl ExternalChanges {
         events
     }
 
-    /// The caller has already collected any confirmation required to discard local edits.
-    /// Document performs the disk operation and commits its state only after it succeeds.
+    /// Install a checked worker reply in its original tab without disk IO.
     pub fn resolve(
         &mut self,
         session: &mut DocumentSession,
-        document_id: u64,
-        resolution: ExternalResolution,
+        prepared: Prepared,
+        selection: Option<Range<usize>>,
     ) -> Result<ExternalResolutionResult, String> {
+        let document_id = prepared.document_id();
         let Some(document) = session.get_mut(document_id) else {
             self.forget(document_id);
             return Err("目标文档已关闭".to_owned());
         };
         let previous_path = document.path.clone();
-        let result = match resolution {
-            ExternalResolution::Reload => document.reload().map(|()| 0),
-            ExternalResolution::Merge => document.merge_external(),
-            ExternalResolution::Relink(path) => document.relink_external(path),
-        };
-        match result {
-            Ok(conflicts) => {
-                let path = document
-                    .path
-                    .clone()
-                    .expect("successful external resolution has a document path");
-                self.forget(document_id);
-                Ok(ExternalResolutionResult {
-                    document_id,
-                    previous_path,
-                    path,
-                    conflicts,
-                })
-            }
-            Err(error) => {
-                if document.path.is_some() {
-                    self.mark_conflict(document_id);
-                }
-                Err(error)
-            }
-        }
+        let selection = prepared.install(document, selection)?;
+        let path = document.path.clone().expect("a reviewed file has a path");
+        self.forget(document_id);
+        Ok(ExternalResolutionResult {
+            document_id,
+            previous_path,
+            path,
+            selection,
+        })
     }
 
     fn record_conflict(
@@ -295,9 +277,20 @@ impl ExternalChanges {
 mod tests {
     use std::{fs, path::Path};
 
-    use crate::document::{Document, EditKind};
+    use crate::document::{
+        Document, EditKind,
+        review::{Operation, Target},
+    };
 
     use super::*;
+
+    fn prepare(session: &DocumentSession, id: u64, op: Operation) -> Result<Prepared, String> {
+        let doc = session.get(id).unwrap();
+        Target::capture(doc)?
+            .request(doc, &op)?
+            .read()?
+            .prepare(&[])
+    }
 
     fn open(session: &mut DocumentSession, path: &Path, content: &str) -> u64 {
         fs::write(path, content).unwrap();
@@ -419,9 +412,8 @@ mod tests {
         changes.apply(&mut session, missing, &mut events);
         assert!(changes.missing(id));
         fs::write(&path, "restored").unwrap();
-        changes
-            .resolve(&mut session, id, ExternalResolution::Reload)
-            .unwrap();
+        let prepared = prepare(&session, id, Operation::Reload).unwrap();
+        changes.resolve(&mut session, prepared, None).unwrap();
         events.clear();
         changes.apply(&mut session, stale, &mut events);
         assert!(events.is_empty());
@@ -669,11 +661,9 @@ mod tests {
                 .scan(&mut session, now + SCAN_INTERVAL * 2)
                 .is_empty()
         );
-        let result = changes
-            .resolve(&mut session, id, ExternalResolution::Merge)
-            .unwrap();
+        let prepared = prepare(&session, id, Operation::Merge).unwrap();
+        let result = changes.resolve(&mut session, prepared, None).unwrap();
         assert_eq!(result.document_id, id);
-        assert_eq!(result.conflicts, 0);
         assert!(!changes.has_conflict(id));
         let document = session.get_mut(id).unwrap();
         assert_eq!(document.content, "LOCAL\nmiddle\nEXTERNAL\n");
@@ -695,11 +685,11 @@ mod tests {
         let mut changes = ExternalChanges::new(Instant::now());
         changes.mark_conflict(id);
         for action in [
-            ExternalResolution::Reload,
-            ExternalResolution::Merge,
-            ExternalResolution::Relink(directory.path().join("also-missing.md")),
+            Operation::Merge,
+            Operation::Reload,
+            Operation::Relink(directory.path().join("also-missing.md")),
         ] {
-            assert!(changes.resolve(&mut session, id, action).is_err());
+            assert!(prepare(&session, id, action).is_err());
             assert!(changes.has_conflict(id));
             assert_eq!(session.get(id).unwrap().content, "local change");
             assert_eq!(session.get(id).unwrap().path, original_path);
@@ -727,26 +717,19 @@ mod tests {
         let previous_path = session.get(id).unwrap().path.clone();
         let mut changes = ExternalChanges::new(Instant::now());
         changes.mark_conflict(id);
-        let result = changes
-            .resolve(
-                &mut session,
-                id,
-                ExternalResolution::Relink(replacement.clone()),
-            )
-            .unwrap();
+        let prepared = prepare(&session, id, Operation::Relink(replacement.clone())).unwrap();
+        let result = changes.resolve(&mut session, prepared, None).unwrap();
         assert_eq!(result.previous_path, previous_path);
         assert_eq!(
             result.path.canonicalize().unwrap(),
             replacement.canonicalize().unwrap()
         );
-        assert_eq!(result.conflicts, 0);
         assert_eq!(session.get(id).unwrap().content, "local\n");
         assert_eq!(session.active_id(), Some(id));
         assert!(!changes.has_conflict(id));
         changes.mark_conflict(id);
-        let result = changes
-            .resolve(&mut session, id, ExternalResolution::Reload)
-            .unwrap();
+        let prepared = prepare(&session, id, Operation::Reload).unwrap();
+        let result = changes.resolve(&mut session, prepared, None).unwrap();
         assert_eq!(result.document_id, id);
         assert_eq!(session.get(id).unwrap().content, "saved\n");
         assert!(!session.get(id).unwrap().dirty);
@@ -764,16 +747,13 @@ mod tests {
         let mut changes = ExternalChanges::new(now);
         changes.mark_conflict(closed);
         changes.mark_conflict(active);
+        let prepared = prepare(&session, closed, Operation::Reload).unwrap();
         session.remove(closed).unwrap();
         assert!(changes.scan(&mut session, now).is_empty());
         assert!(!changes.has_conflict(closed));
         assert!(changes.has_conflict(active));
         assert_eq!(session.active_id(), Some(active));
-        assert!(
-            changes
-                .resolve(&mut session, closed, ExternalResolution::Reload)
-                .is_err()
-        );
+        assert!(changes.resolve(&mut session, prepared, None).is_err());
         changes.forget(active);
         assert!(!changes.has_conflict(active));
     }

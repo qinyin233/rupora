@@ -25,6 +25,7 @@ use crate::{
 pub(crate) mod codec;
 pub(crate) mod loader;
 mod marks;
+pub(crate) mod review;
 pub(crate) mod saving;
 pub(crate) use marks::TextMark;
 pub(crate) mod watch;

@@ -1,46 +1,6 @@
 use super::panel_input::*;
 use super::*;
-use egui::accesskit::{Action, TreeUpdate};
-
-fn send(app: &mut RuporaApp, ctx: &Context, events: Vec<egui::Event>) -> TreeUpdate {
-    let size = egui::vec2(820., 560.);
-    let mut frame = editor_frame_at_size(app, ctx, events, size);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !app.ordered_raw_input.is_empty()
-        || app.ordered_shell_pending
-        || app.ordered_input_pass.is_some()
-    {
-        frame = editor_frame_at_size(app, ctx, vec![], size);
-        assert!(Instant::now() < deadline);
-    }
-    frame.platform_output.accesskit_update.unwrap()
-}
-
-fn wait_for(app: &mut RuporaApp, ctx: &Context, label: &str) -> TreeUpdate {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let tree = send(app, ctx, vec![]);
-        if label.is_empty() && !app.codecs.active()
-            || !label.is_empty()
-                && tree
-                    .nodes
-                    .iter()
-                    .any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(label)))
-        {
-            return tree;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "waiting for {label}, {:?}",
-            tree.nodes
-                .iter()
-                .filter_map(|(_, n)| n.label().or(n.value()))
-                .take(60)
-                .collect::<Vec<_>>()
-        );
-        std::thread::yield_now();
-    }
-}
+use egui::accesskit::Action;
 
 fn setup(root: &Path, ctx: &Context, bytes: &[u8]) -> (RuporaApp, PathBuf) {
     let path = root.join("观测.md");
@@ -151,7 +111,17 @@ fn cancel_modal_ignores_late_results_and_blocks_shortcuts() {
         &ctx,
         vec![target(&tree, "重新打开", Action::Click)],
     );
-    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            command_key(Key::N),
+            egui::Event::Ime(egui::ImeEvent::Commit("候选".into())),
+            pressed(Key::Escape),
+        ],
+    );
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.session[0].content, "ABC");
     assert!(!app.codecs.active());
     for _ in 0..4 {
         send(&mut app, &ctx, vec![]);

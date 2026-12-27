@@ -1,3 +1,5 @@
+pub(crate) mod plan;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeResult {
     pub content: String,
@@ -10,10 +12,25 @@ pub fn three_way_merge(base: &str, local: &str, external: &str) -> MergeResult {
             content,
             conflicts: 0,
         },
-        Err(content) => MergeResult {
-            conflicts: content.matches("<<<<<<<").count(),
-            content,
-        },
+        Err(content) => {
+            let markers = || {
+                content
+                    .split_inclusive('\n')
+                    .filter(|line| *line == "<<<<<<< ours\n")
+                    .count()
+            };
+            // Example patches inside Markdown are user data, even when
+            // they contain an exact copy of a generated marker.
+            let conflicts = if [base, local, external]
+                .iter()
+                .any(|text| text.contains("<<<<<<< ours"))
+            {
+                plan::Plan::build(base, local, external).map_or_else(|_| markers(), |p| p.count())
+            } else {
+                markers()
+            };
+            MergeResult { content, conflicts }
+        }
     }
 }
 
@@ -27,6 +44,18 @@ mod tests {
         let result = three_way_merge(base, "ONE\ntwo\nthree\n", "one\ntwo\nTHREE\n");
         assert_eq!(result.content, "ONE\ntwo\nTHREE\n");
         assert_eq!(result.conflicts, 0);
+    }
+
+    #[test]
+    fn literal_examples_do_not_inflate_the_conflict_count() {
+        let lines = "~~~\n<<<<<<< ours\n=======\n>>>>>>> theirs\n~~~\n";
+        let result = three_way_merge(
+            &format!("{lines}a"),
+            &format!("{lines}b"),
+            &format!("{lines}c"),
+        );
+        assert!(result.content.starts_with(lines));
+        assert_eq!(result.conflicts, 1);
     }
 
     #[test]
