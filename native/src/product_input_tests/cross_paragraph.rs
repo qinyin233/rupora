@@ -340,3 +340,111 @@ fn cross_paragraph_shift_replacement_keeps_unselected_inline_content() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn cross_paragraph_breaks_close_the_left_style_before_the_newline() {
+    let source = "# 湖岸记\n\nA**中文**🙂B\n\n甲🙂\n乙\n";
+    for (event, br) in [
+        (key(Key::Enter, egui::Modifiers::NONE), "\n\n"),
+        (key(Key::Enter, egui::Modifiers::SHIFT), "  \n"),
+        (egui::Event::Paste("春\r\n\r\n秋".into()), "春\n\n秋"),
+    ] {
+        for reversed in [false, true] {
+            let (mut app, ctx, _directory, original) = across(source, reversed);
+            frame(&mut app, &ctx, true, vec![event.clone()]);
+            let prefix = format!("# 湖岸记\n\nA**中**{br}");
+            let expected = format!("{prefix}🙂\n乙\n");
+            assert_eq!(
+                app.session[0].content, expected,
+                "{event:?} reversed={reversed}"
+            );
+            let at = prefix.chars().count();
+            assert_eq!(app.active_selection(0), at..at);
+            assert!(markdown::render_html_fragment(&expected).contains("A<strong>中</strong>"));
+            app.undo_active();
+            frame(&mut app, &ctx, true, vec![]);
+            assert_eq!(app.session[0].content, source);
+            assert_eq!(app.active_selection(0), original);
+            app.redo_active();
+            frame(&mut app, &ctx, true, vec![]);
+            assert_eq!(app.session[0].content, expected);
+            assert_eq!(app.active_selection(0), at..at);
+            frame(&mut app, &ctx, true, vec![egui::Event::Text("新".into())]);
+            assert_eq!(app.session[0].content, format!("{prefix}新🙂\n乙\n"));
+        }
+    }
+}
+
+#[test]
+fn cross_paragraph_multiline_paste_keeps_both_styles_and_destinations() {
+    for (source, expected) in [
+        ("**中文**\n\n甲乙", "**中**春\n\n秋乙"),
+        ("**中文**\n\n*甲乙*", "**中**春\n\n秋*乙*"),
+        ("***中文***\n\n~~甲乙~~", "***中***春\n\n秋~~乙~~"),
+        (
+            "[中文](left.md)\n\n[甲乙](right.md)",
+            "[中](left.md)春\n\n秋[乙](right.md)",
+        ),
+        (
+            "[**中文**](left.md)\n\n*甲乙*",
+            "[**中**](left.md)春\n\n秋*乙*",
+        ),
+        (
+            "<strong>中文</strong>\n\n甲乙",
+            "<strong>中</strong>春\n\n秋乙",
+        ),
+        ("**中文**\n\n过渡\n\n甲乙", "**中**春\n\n秋乙"),
+        ("中文\n\n*甲乙*", "中春\n\n秋*乙*"),
+    ] {
+        let (mut app, ctx, _directory, _) = across(source, false);
+        frame(
+            &mut app,
+            &ctx,
+            true,
+            vec![egui::Event::Paste("春\n\n秋".into())],
+        );
+        assert_eq!(app.session[0].content, expected, "{source:?}");
+        let end = expected[..expected.find('秋').unwrap()].chars().count() + 1;
+        assert_eq!(app.active_selection(0), end..end, "{source:?}");
+    }
+}
+
+fn across(
+    source: &str,
+    reversed: bool,
+) -> (
+    RuporaApp,
+    Context,
+    tempfile::TempDir,
+    std::ops::Range<usize>,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let from = source[..source.find('文').unwrap()].chars().count();
+    let to = source[..source.find('甲').unwrap()].chars().count() + 1;
+    let mut app = app_at(directory.path(), source, from..to);
+    if reversed {
+        app.editor_surface
+            .select_cursor(egui::text::CCursorRange::two(
+                CCursor::new(to),
+                CCursor::new(from),
+            ));
+    }
+    let ctx = Context::default();
+    install_fonts(&ctx);
+    frame(&mut app, &ctx, true, vec![]);
+    assert_eq!(app.active_selection(0), from..to);
+    (app, ctx, directory, from..to)
+}
+
+#[test]
+fn cross_paragraph_paste_preserves_markers_even_when_visible_text_matches() {
+    let source = "**中文**\n\n甲乙";
+    for text in ["文\n甲", "文\n\n甲"] {
+        let (mut app, ctx, _directory, _) = across(source, false);
+        frame(&mut app, &ctx, true, vec![egui::Event::Paste(text.into())]);
+        let prefix = format!("**中**{text}");
+        assert_eq!(app.session[0].content, format!("{prefix}乙"));
+        let at = prefix.chars().count();
+        assert_eq!(app.active_selection(0), at..at);
+    }
+}

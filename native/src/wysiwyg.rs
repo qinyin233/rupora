@@ -63,6 +63,12 @@ struct InlineWrapper {
     implicit_reference: bool,
 }
 
+struct RetainedDelimiter {
+    bytes: Range<usize>,
+    closing: bool,
+    flanking: bool,
+}
+
 struct PendingInlineWrapper {
     visual_start: usize,
     source_start: usize,
@@ -656,7 +662,13 @@ impl VisualProjection {
             replacement,
         );
         let at = start + replacement.chars().count();
-        self.apply_edit(source, &edited, at..at)
+        // The selection is known here. A minimal text diff can shrink past a
+        // hidden delimiter or vanish when pasted text matches the selection.
+        let change = TextChange {
+            old: start..end,
+            new: start..at,
+        };
+        Some(self.apply_change(source, &edited, at..at, change))
     }
 
     pub fn apply_edit(
@@ -666,7 +678,17 @@ impl VisualProjection {
         visual_selection: Range<usize>,
     ) -> Option<VisualSourceEdit> {
         let selection = clamp_range(visual_selection, edited.chars().count());
-        let mut change = text_change_anchored_at_selection(&self.text, edited, &selection)?;
+        let change = text_change_anchored_at_selection(&self.text, edited, &selection)?;
+        Some(self.apply_change(source, edited, selection, change))
+    }
+
+    fn apply_change(
+        &self,
+        source: &str,
+        edited: &str,
+        selection: Range<usize>,
+        mut change: TextChange,
+    ) -> VisualSourceEdit {
         for wrapper in &self.inline_wrappers {
             let touches_wrapper = if change.old.is_empty() {
                 wrapper.visual.start <= change.old.start && change.old.start <= wrapper.visual.end
@@ -694,7 +716,7 @@ impl VisualProjection {
             let explicit =
                 Self::from_markdown_with_context(&explicit_source, None, self.references.clone());
             if explicit.text() == self.text {
-                return explicit.apply_edit(&explicit_source, edited, selection);
+                return explicit.apply_change(&explicit_source, edited, selection, change);
             }
         }
         for wrapper in &self.inline_wrappers {
@@ -871,6 +893,7 @@ impl VisualProjection {
                 }
             }
         }
+        let multiline = replacement.contains(['\r', '\n']);
         let mut unwrapped_inline = Vec::new();
         for wrapper in &self.inline_wrappers {
             let syntax = &source[wrapper.source.clone()];
@@ -885,8 +908,13 @@ impl VisualProjection {
             let touches_end = (change.old.start < wrapper.visual.end
                 && wrapper.visual.end <= change.old.end)
                 || (insertion && change.old.start == wrapper.visual.end);
-            let invalid_math =
-                is_math && (leading_space && touches_start || trailing_space && touches_end);
+            // Multiline replacements crossing an edge leave the surviving
+            // math on its own side of the break, outside the inserted text.
+            let outside_math = multiline
+                && (change.old.start < wrapper.visual.start || change.old.end > wrapper.visual.end);
+            let invalid_math = is_math
+                && !outside_math
+                && (leading_space && touches_start || trailing_space && touches_end);
             let intersects_autolink = (change.old.start < wrapper.visual.end
                 && wrapper.visual.start < change.old.end)
                 || (insertion
@@ -1018,15 +1046,31 @@ impl VisualProjection {
             }
         }
         let mut output = source.to_owned();
-        let retained = self
-            .retained_inline_syntax(&change.old, source_start..source_end)
-            .into_iter()
-            .filter(|range| {
-                !unwrapped_inline
-                    .iter()
-                    .any(|wrapper| wrapper.start <= range.start && range.end <= wrapper.end)
-            })
-            .collect::<Vec<_>>();
+        let mut retained =
+            self.retained_inline_syntax(source, &change.old, source_start..source_end);
+        let mut retained_flanking_closers = Vec::new();
+        let mut retained_flanking_openers = Vec::new();
+        retained.retain(|delimiter| {
+            let range = &delimiter.bytes;
+            if unwrapped_inline
+                .iter()
+                .any(|wrapper| wrapper.start <= range.start && range.end <= wrapper.end)
+            {
+                return false;
+            }
+            // A closing delimiter after a line break cannot close emphasis,
+            // and a paragraph boundary would also break links and inline code.
+            // Finish the surviving left spans before inserting multiple lines.
+            if multiline && delimiter.closing {
+                let start = source_start + decoded_prefix.len();
+                decoded_prefix.push_str(&source[range.clone()]);
+                if delimiter.flanking && image_closers.is_empty() {
+                    retained_flanking_closers.push((start, start + range.len()));
+                }
+                return false;
+            }
+            true
+        });
         let encode_marker_space = table_divider_insertion.is_some()
             || table_separator_insertion.is_some()
             || container_marker_insertion.is_some();
@@ -1036,8 +1080,8 @@ impl VisualProjection {
         let insert_text = |replacement: &str| {
             let mut inserted = decoded_prefix.clone();
             inserted.push_str(replacement);
-            for range in &retained {
-                inserted.push_str(&source[range.clone()]);
+            for delimiter in &retained {
+                inserted.push_str(&source[delimiter.bytes.clone()]);
             }
             // Retained openers surround the unselected entity remainder too.
             inserted.push_str(&decoded_suffix);
@@ -1083,22 +1127,14 @@ impl VisualProjection {
         let replacement_content_len =
             decoded_prefix.len() + encoded_replacement.as_deref().unwrap_or(replacement).len();
         let mut retained_offset = source_start + replacement_content_len;
-        let mut retained_flanking_closers = Vec::new();
-        let mut retained_flanking_openers = Vec::new();
-        for range in &retained {
+        for delimiter in &retained {
             let start = retained_offset;
-            retained_offset += range.end - range.start;
-            if image_closers.is_empty() {
-                for wrapper in self
-                    .inline_wrappers
-                    .iter()
-                    .filter(|wrapper| inline_flanking_wrapper(source, &wrapper.source))
-                {
-                    if *range == (wrapper.content.end..wrapper.source.end) {
-                        retained_flanking_closers.push((start, retained_offset));
-                    } else if *range == (wrapper.source.start..wrapper.content.start) {
-                        retained_flanking_openers.push((start, retained_offset));
-                    }
+            retained_offset += delimiter.bytes.len();
+            if delimiter.flanking && image_closers.is_empty() {
+                if delimiter.closing {
+                    retained_flanking_closers.push((start, retained_offset));
+                } else {
+                    retained_flanking_openers.push((start, retained_offset));
                 }
             }
         }
@@ -1197,10 +1233,19 @@ impl VisualProjection {
             }
             delta += length as isize;
         }
+        // Shift+Enter supplies two Markdown spaces, but the projected
+        // text only contains the break. Validate repairs against that text.
+        let hard_break_visual = (replacement == "  \n"
+            && (!retained_flanking_openers.is_empty() || !retained_flanking_closers.is_empty()))
+        .then(|| {
+            let mut visible = edited.to_owned();
+            visible.replace_range(replacement_start..replacement_start + 2, "");
+            visible
+        });
         let (repair_bytes, repair_text, mut whitespace_repair) = self
             .repair_inline_flanking_boundaries(
                 source,
-                edited,
+                hard_break_visual.as_deref().unwrap_or(edited),
                 &change.old,
                 source_start,
                 source_end,
@@ -1297,10 +1342,10 @@ impl VisualProjection {
             }
         }
 
-        Some(VisualSourceEdit {
+        VisualSourceEdit {
             selection: output[..start_byte].chars().count()..output[..end_byte].chars().count(),
             source: output,
-        })
+        }
     }
 
     fn hidden_link_syntax_lost_after_edit(
@@ -1393,30 +1438,36 @@ impl VisualProjection {
 
     fn retained_inline_syntax(
         &self,
+        source: &str,
         changed: &Range<usize>,
         removed: Range<usize>,
-    ) -> Vec<Range<usize>> {
+    ) -> Vec<RetainedDelimiter> {
         let mut ranges = Vec::new();
         for wrapper in &self.inline_wrappers {
-            let syntax = if wrapper.visual.start < changed.start
+            let (syntax, closing) = if wrapper.visual.start < changed.start
                 && changed.start < wrapper.visual.end
                 && wrapper.visual.end <= changed.end
             {
-                wrapper.content.end..wrapper.source.end
+                (wrapper.content.end..wrapper.source.end, true)
             } else if changed.start <= wrapper.visual.start
                 && wrapper.visual.start < changed.end
                 && changed.end < wrapper.visual.end
             {
-                wrapper.source.start..wrapper.content.start
+                (wrapper.source.start..wrapper.content.start, false)
             } else {
                 continue;
             };
             let intersection = syntax.start.max(removed.start)..syntax.end.min(removed.end);
             if !intersection.is_empty() {
-                ranges.push(intersection);
+                ranges.push(RetainedDelimiter {
+                    flanking: intersection == syntax
+                        && inline_flanking_wrapper(source, &wrapper.source),
+                    bytes: intersection,
+                    closing,
+                });
             }
         }
-        ranges.sort_by_key(|range| range.start);
+        ranges.sort_by_key(|delimiter| delimiter.bytes.start);
         ranges
     }
 
@@ -1727,6 +1778,28 @@ impl VisualProjection {
                     preserve_surviving_styles = true;
                 }
             }
+        }
+        // Both surviving spans can acquire invalid flanks at once, e.g.
+        // replacing the middle of two _emphasized_ words with two lines.
+        // Try only the outer edges of each run, independent of nesting depth.
+        if replacement.contains('\n')
+            && let (Some(&(left, _)), Some(&(_, right)), Some(&(next, _)), Some(&(_, last))) = (
+                retained_flanking_closers.first(),
+                retained_flanking_closers.last(),
+                retained_flanking_openers.first(),
+                retained_flanking_openers.last(),
+            )
+            && right < next
+            && [left, right, next, last]
+                .iter()
+                .all(|&at| output.is_char_boundary(at))
+        {
+            for prefix in [&[right][..], &[left], &[left, right]] {
+                for suffix in [&[next][..], &[last], &[next, last]] {
+                    candidates.push([prefix, suffix].concat());
+                }
+            }
+            preserve_surviving_styles = true;
         }
         let mut adjacent_flanking_boundaries = Vec::new();
         for adjacent in self
@@ -4083,6 +4156,90 @@ fn shift_index(index: usize, delta: isize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_paragraph_multiline_edits_preserve_text_styles_and_caret_at_both_edges() {
+        let left = [
+            "**中文**",
+            "*中文*",
+            "_中文_",
+            "__中文__",
+            "***中文***",
+            "~~中文~~",
+            "[中文](a.md)",
+            "[**中文**](b.md)",
+            "<strong>中文</strong>",
+            "<em>中文</em>",
+            "`中文`",
+            "**中 文**",
+            "中文",
+            "★ **中文**",
+            "$中文$",
+        ];
+        let right = [
+            "**甲乙**",
+            "*甲乙*",
+            "_甲乙_",
+            "__甲乙__",
+            "~~甲乙~~",
+            "***甲乙***",
+            "[甲乙](c.md)",
+            "[**甲乙**](d.md)",
+            "<strong>甲乙</strong>",
+            "`甲乙`",
+            "甲乙",
+            "**甲 乙**",
+            "$甲乙$",
+        ];
+        for first in left {
+            for last in right {
+                let source = format!("{first}\n\n{last}");
+                let old = VisualProjection::from_markdown(&source);
+                let start = source.find('文').unwrap();
+                let end = source.find('甲').unwrap() + '甲'.len_utf8();
+                let before = &old.text()[..old.text().find('文').unwrap()];
+                let after = &old.text()[old.text().find('甲').unwrap() + '甲'.len_utf8()..];
+                for replacement in ["\n\n", "  \n", "春\n\n秋", "春\n秋", "\n春", "秋\n"] {
+                    let edit = old.replace_across_inline_spans(&source, start..end, replacement);
+                    if first == "中文" && last == "甲乙" {
+                        assert!(edit.is_none()); // ordinary text replacement
+                        continue;
+                    }
+                    let edit = edit.unwrap();
+                    let actual = VisualProjection::from_markdown(&edit.source);
+                    let visible = if replacement == "  \n" {
+                        "\n"
+                    } else {
+                        replacement
+                    };
+                    let caret = before.chars().count() + visible.chars().count();
+                    assert_eq!(
+                        actual.text(),
+                        format!("{before}{visible}{after}"),
+                        "{source:?} → {:?}",
+                        edit.source
+                    );
+                    assert_eq!(
+                        actual.visual_char_range(&edit.source, edit.selection),
+                        caret..caret,
+                        "{source:?} → {:?}",
+                        edit.source
+                    );
+                    for ch in ['中', '乙'] {
+                        let style = |p: &VisualProjection| {
+                            p.style_at(p.text().chars().position(|c| c == ch).unwrap())
+                        };
+                        assert_eq!(
+                            style(&actual),
+                            style(&old),
+                            "{source:?} → {:?} at {ch}",
+                            edit.source
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn typing_inside_visual_container_markers_keeps_the_markdown_structure() {
