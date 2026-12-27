@@ -39,7 +39,7 @@ pub(super) struct AccessibleRemainder {
     pub(super) document_id: u64,
     active: BlockId,
     context: std::rc::Weak<DocumentContext>,
-    text: Rc<str>,
+    text: Rc<SurroundingText>,
 }
 
 struct DocumentContext {
@@ -156,7 +156,7 @@ impl RenderCache {
 }
 
 impl<'a> PreparedDocument<'a, '_> {
-    pub(crate) fn accessible_remainder(&self, active: BlockId) -> Rc<str> {
+    pub(crate) fn accessible_remainder(&self, active: BlockId) -> Rc<SurroundingText> {
         let mut state = self.cache.state.borrow_mut();
         if let Some(entry) = &state.accessible
             && entry.active == active
@@ -164,7 +164,7 @@ impl<'a> PreparedDocument<'a, '_> {
         {
             return entry.text.clone();
         }
-        let text: Rc<str> = accessible_document_remainder(
+        let text: Rc<SurroundingText> = accessible_document_remainder(
             self.source,
             self.blocks,
             active,
@@ -391,19 +391,19 @@ mod tests {
         let document = cache.prepare_document(1, source, index.blocks(), index.references());
         assert!(cache.state.borrow().accessible.is_none());
         let remainder = document.accessible_remainder(first);
-        assert_eq!(&*remainder, "\nsecond");
+        assert_eq!(remainder.after, "\nsecond");
         let next = cache.prepare_document(1, source, index.blocks(), index.references());
         assert!(Rc::ptr_eq(&remainder, &next.accessible_remainder(first)));
-        assert_eq!(&*next.accessible_remainder(second), "\nfirst");
+        assert_eq!(next.accessible_remainder(second).before, "first\n");
 
         let updated = "updated\n\nsecond";
         index.update(updated);
         let changed = cache.prepare_document(1, updated, index.blocks(), index.references());
-        assert_eq!(&*changed.accessible_remainder(second), "\nupdated");
+        assert_eq!(changed.accessible_remainder(second).before, "updated\n");
         let other_index = markdown::BlockIndex::new(source);
         let other =
             cache.prepare_document(2, source, other_index.blocks(), other_index.references());
-        assert_eq!(&*other.accessible_remainder(second), "\nfirst");
+        assert_eq!(other.accessible_remainder(second).before, "first\n");
         cache.forget_document(2);
         assert!(cache.state.borrow().accessible.is_none());
     }

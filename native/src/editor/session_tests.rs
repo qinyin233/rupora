@@ -758,6 +758,47 @@ fn long_previews_reach_the_requested_paragraph_without_painting_the_whole_docume
 }
 
 #[test]
+fn writing_accessibility_keeps_the_reading_order_when_the_active_paragraph_moves() {
+    for prefix in ["甲🙂".to_owned(), "🙂".repeat(254), "🙂山".repeat(276)] {
+        let source = format!("{prefix}\n\n湖心\n\n乙");
+        let expected = format!("{prefix}\n湖心\n乙");
+        let mut document = document(&source);
+        let mut surface = EditorSurface::default();
+        let ctx = context();
+        ctx.enable_accesskit();
+        surface.bind_document(Some(&document), bookmark(0..0));
+        let end = source.chars().count();
+        for at in [end - 1, end - 5, 0] {
+            surface.queue_editor_selection(at..at + 1);
+            let (output, _) = frame(&mut surface, &mut document, &ctx, ViewMode::Hybrid, vec![]);
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let node = |id| &tree.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+            let editor = node(tree.focus);
+            let mut text = String::new();
+            for &id in editor.children() {
+                let run = node(id);
+                assert_eq!(run.role(), egui::accesskit::Role::TextRun);
+                text.push_str(run.value().unwrap());
+            }
+            assert_eq!(text, expected, "caret at {at}");
+            let selection = editor.text_selection().unwrap();
+            let selected = node(selection.anchor.node)
+                .value()
+                .unwrap()
+                .chars()
+                .nth(selection.anchor.character_index);
+            assert_eq!(selected, source.chars().nth(at));
+            assert_eq!(selection.focus.node, selection.anchor.node);
+            assert_eq!(
+                selection.focus.character_index,
+                selection.anchor.character_index + 1
+            );
+            assert_eq!(document.content, source);
+        }
+    }
+}
+
+#[test]
 fn writing_accessibility_follows_focus_and_offscreen_edits_when_enabled_mid_session() {
     let source = format!("First\n\n{}Last **paragraph**", "Middle\n\n".repeat(200));
     let mut document = document(&source);

@@ -1022,34 +1022,51 @@ pub(crate) fn set_wysiwyg_document_accessibility(ui: &Ui, title: &str) {
     });
 }
 
+#[derive(Default)]
+pub(crate) struct SurroundingText {
+    before: String,
+    after: String,
+}
+
 pub(crate) fn accessible_document_remainder(
     source: &str,
     blocks: &[markdown::MarkdownBlock],
     active_id: BlockId,
     references: &Arc<markdown::ReferenceDefinitions>,
-) -> String {
+) -> SurroundingText {
     const MAX_ACCESSIBLE_REMAINDER_CHARS: usize = 1_048_576;
 
-    let mut output = String::new();
+    let mut output = SurroundingText::default();
     let mut remaining = MAX_ACCESSIBLE_REMAINDER_CHARS;
-    for block in blocks.iter().filter(|block| block.id != active_id) {
+    let mut before = true;
+    for block in blocks {
         if remaining == 0 {
             break;
+        }
+        if block.id == active_id {
+            before = false;
+            continue;
         }
         let text = accessible_markdown_block_text(&source[block.range.clone()], references);
         if text.is_empty() {
             continue;
         }
-        if remaining > 0 {
-            output.push('\n');
-            remaining = remaining.saturating_sub(1);
-        }
-        let mut appended = 0usize;
+        // The editable paragraph is supplied by TextEdit. Put a separator
+        // at the end of preceding paragraphs and before subsequent ones.
+        remaining -= 1;
+        let dest = if before {
+            &mut output.before
+        } else {
+            output.after.push('\n');
+            &mut output.after
+        };
         for character in text.chars().take(remaining) {
-            output.push(character);
-            appended += 1;
+            dest.push(character);
+            remaining -= 1;
         }
-        remaining = remaining.saturating_sub(appended);
+        if before {
+            dest.push('\n');
+        }
     }
     output
 }
@@ -1058,26 +1075,36 @@ pub(crate) fn append_accessible_text_runs(
     ui: &mut Ui,
     parent_id: egui::Id,
     salt: (u64, BlockId),
-    text: &str,
+    text: &SurroundingText,
     bounds: egui::Rect,
 ) {
     const MAX_TEXT_RUN_CHARS: usize = 255;
 
-    let mut chunk = String::new();
-    let mut chunk_chars = 0usize;
-    let mut chunk_index = 0usize;
-    for character in text.chars() {
-        chunk.push(character);
-        chunk_chars += 1;
-        if chunk_chars == MAX_TEXT_RUN_CHARS {
-            append_accessible_text_run(ui, parent_id, salt, chunk_index, &chunk, bounds);
-            chunk.clear();
-            chunk_chars = 0;
-            chunk_index += 1;
+    // TextEdit has already created the active runs and anchored the selection
+    // to their IDs. Reorder the children without rebuilding those runs.
+    let mut index = 0;
+    let mut append = |part: &str| {
+        let first = index;
+        let mut start = 0;
+        for (end, _) in part.char_indices().step_by(MAX_TEXT_RUN_CHARS).skip(1) {
+            append_accessible_text_run(ui, parent_id, salt, index, &part[start..end], bounds);
+            start = end;
+            index += 1;
         }
-    }
-    if !chunk.is_empty() {
-        append_accessible_text_run(ui, parent_id, salt, chunk_index, &chunk, bounds);
+        if start < part.len() {
+            append_accessible_text_run(ui, parent_id, salt, index, &part[start..], bounds);
+            index += 1;
+        }
+        index - first
+    };
+    append(&text.after);
+    let prefix_runs = append(&text.before);
+    if prefix_runs > 0 {
+        ui.ctx().accesskit_node_builder(parent_id, |node| {
+            let mut children = node.children().to_vec();
+            children.rotate_right(prefix_runs);
+            node.set_children(children);
+        });
     }
 }
 
@@ -1962,7 +1989,8 @@ mod tests {
             let references = markdown::reference_definitions(&source);
             let remainder =
                 accessible_document_remainder(&source, &blocks, blocks[0].id, &references);
-            assert_eq!(remainder, format!("\n{expected}"));
+            assert!(remainder.before.is_empty());
+            assert_eq!(remainder.after, format!("\n{expected}"));
         }
     }
 
@@ -1977,8 +2005,8 @@ mod tests {
         let blocks = markdown::blocks(source);
         let references = markdown::reference_definitions(source);
         let remainder = accessible_document_remainder(source, &blocks, blocks[0].id, &references);
-        assert!(remainder.contains("ACCESS-FINAL-END-20260813"));
-        assert!(!remainder.contains("ACCESS-FINAL\n"));
+        assert!(remainder.after.contains("ACCESS-FINAL-END-20260813"));
+        assert!(!remainder.after.contains("ACCESS-FINAL\n"));
 
         let output = context.run_ui(RawInput::default(), |ui| {
             ui.memory_mut(|memory| memory.request_focus(editor_id));
