@@ -8,13 +8,14 @@ mod tree;
 #[derive(Default)]
 pub(super) struct Library {
     pub(super) loader: WorkspaceLoader,
-    pub(super) files: FileIndex,
+    pub(super) files: std::sync::Arc<FileIndex>,
     failure: Option<(PathBuf, String)>,
     pending_status: Option<String>,
     tree: tree::WorkspaceTree,
 }
 
 pub(super) enum WorkspaceAction {
+    Search,
     Pick,
     Load(PathBuf),
     File(PathBuf),
@@ -51,7 +52,7 @@ impl RuporaApp {
                     self.status = format!("{action}：{}", root.display());
                 }
                 self.library.tree.refresh(&workspace, refreshing);
-                self.library.files = files;
+                self.library.files = files.into();
                 if let Some(picker) = self.quick_open.as_mut() {
                     picker.invalidated = true;
                 }
@@ -70,6 +71,7 @@ impl RuporaApp {
     pub(super) fn handle_workspace_action(&mut self, action: WorkspaceAction) {
         match action {
             WorkspaceAction::Pick => self.execute(AppCommand::OpenFolder),
+            WorkspaceAction::Search => self.execute(AppCommand::WorkspaceSearch),
             WorkspaceAction::Load(root) => self.open_workspace(root),
             WorkspaceAction::File(path) => self.open_paths([path]),
             WorkspaceAction::Cancel | WorkspaceAction::Close => {
@@ -79,7 +81,7 @@ impl RuporaApp {
                 if matches!(action, WorkspaceAction::Close) {
                     self.workspace = None;
                     self.library.tree = tree::WorkspaceTree::default();
-                    self.library.files = FileIndex::default();
+                    self.library.files = Default::default();
                     if let Some(picker) = self.quick_open.as_mut() {
                         picker.invalidated = true;
                     }
@@ -166,8 +168,11 @@ impl RuporaApp {
                     ui,
                     &folder_name(&workspace.root),
                     &workspace.root.display().to_string(),
-                    if pending.is_none() { 2 } else { 1 },
+                    if pending.is_none() { 3 } else { 2 },
                 );
+                if control(ui, AppIcon::Search, "搜索工作区", palette) {
+                    action = Some(WorkspaceAction::Search);
+                }
                 if pending.is_none() && control(ui, AppIcon::Refresh, "刷新工作区", palette) {
                     action = Some(WorkspaceAction::Load(workspace.root.clone()));
                 }

@@ -143,6 +143,7 @@ impl QuickOpen {
 
 impl RuporaApp {
     pub(super) fn open_quick_open(&mut self) {
+        self.workspace_search.close();
         self.line_jump = None;
         if self.quick_open.is_none() {
             self.command_query.clear();

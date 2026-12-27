@@ -533,6 +533,17 @@ impl RuporaApp {
                     self.open_find(FindField::Query);
                 }
                 if ui
+                    .add(
+                        Button::new("搜索工作区…").shortcut_text(shortcuts::display_shortcut(
+                            ui,
+                            &self.state.key_bindings.workspace_search,
+                        )),
+                    )
+                    .command_clicked()
+                {
+                    self.execute(AppCommand::WorkspaceSearch);
+                }
+                if ui
                     .add_enabled(
                         self.session.active_id().is_some(),
                         Button::new("转到行…").shortcut_text(shortcuts::display_shortcut(

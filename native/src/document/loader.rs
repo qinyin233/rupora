@@ -18,7 +18,14 @@ pub(crate) struct OpenResult {
 impl OpenResult {
     // Keep the canonical path even when another tab already holds the lock.
     pub fn read(requested: PathBuf) -> Self {
+        Self::read_path(requested, false)
+    }
+
+    fn read_path(requested: PathBuf, indexed: bool) -> Self {
         match canonical_document_path(&requested) {
+            Ok(path) if indexed && requested != path => {
+                Self::failed(requested, "文件位置已更改，请刷新工作区后重新搜索".into())
+            }
             Ok(path) => Self {
                 alias: (requested != path).then_some(requested),
                 document: Document::open_canonical(&path),
@@ -43,14 +50,18 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(path: PathBuf, wake: impl FnOnce() + Send + 'static) -> Result<Self, String> {
+    fn start(
+        path: PathBuf,
+        indexed: bool,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
         let (sender, result) = mpsc::channel();
         thread::Builder::new()
             .name("rupora-open".into())
             .spawn(move || {
                 // Always hand off ownership before waking the UI, including
                 // on cancellation. Draining the result releases its lock.
-                let _ = sender.send(OpenResult::read(path));
+                let _ = sender.send(OpenResult::read_path(path, indexed));
                 wake();
             })
             .map_err(|error| format!("无法启动文件读取任务：{error}"))?;
@@ -61,33 +72,49 @@ impl Worker {
     }
 }
 
+struct QueuedPath {
+    path: PathBuf,
+    indexed: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentLoader {
     worker: Option<Worker>,
-    paths: VecDeque<PathBuf>,
+    paths: VecDeque<QueuedPath>,
     total: usize,
 }
 
 impl DocumentLoader {
     pub fn enqueue(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.enqueue_paths(paths, false);
+    }
+
+    /// Only open the canonical path scanned by the search worker. A symlink
+    /// introduced later must not redirect the user to another document.
+    pub fn enqueue_indexed(&mut self, path: PathBuf) {
+        self.enqueue_paths([path], true);
+    }
+
+    fn enqueue_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>, indexed: bool) {
         if self.paths.is_empty() {
             self.total = 0;
         }
         let old = self.paths.len();
-        self.paths.extend(paths);
+        self.paths
+            .extend(paths.into_iter().map(|path| QueuedPath { path, indexed }));
         self.total += self.paths.len() - old;
     }
 
     pub fn progress(&self) -> Option<(&Path, usize, usize)> {
         Some((
-            self.paths.front()?,
+            &self.paths.front()?.path,
             self.total - self.paths.len() + 1,
             self.total,
         ))
     }
 
     pub fn remaining_paths(&self) -> impl Iterator<Item = &PathBuf> {
-        self.paths.iter()
+        self.paths.iter().map(|entry| &entry.path)
     }
 
     pub fn pending(&self) -> bool {
@@ -115,7 +142,7 @@ impl DocumentLoader {
         if cancelled {
             return None;
         }
-        let path = self.paths.pop_front()?;
+        let path = self.paths.pop_front()?.path;
         Some(result.unwrap_or_else(|| OpenResult::failed(path, "文件读取任务意外中断".into())))
     }
 
@@ -124,8 +151,9 @@ impl DocumentLoader {
         if self.worker.is_some() {
             return None;
         }
-        let path = self.paths.front()?.clone();
-        match Worker::start(path.clone(), wake) {
+        let entry = self.paths.front()?;
+        let path = entry.path.clone();
+        match Worker::start(path.clone(), entry.indexed, wake) {
             Ok(worker) => self.worker = Some(worker),
             Err(error) => {
                 self.paths.pop_front();

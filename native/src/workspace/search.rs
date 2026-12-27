@@ -10,19 +10,18 @@ use std::{
 #[derive(Debug, Default)]
 pub(crate) struct FileIndex {
     files: Vec<(PathBuf, String)>,
-    alias: Option<(PathBuf, PathBuf)>,
+    roots: Option<(PathBuf, PathBuf)>,
 }
 
 impl FileIndex {
     pub fn new(workspace: &Workspace) -> Self {
         // Documents use canonical paths. Preserve the user's chosen root in
         // the shelf, even when it is a symlink, without statting every file.
-        let alias = crate::document::canonical_document_path(&workspace.root)
+        let roots = crate::document::canonical_document_path(&workspace.root)
             .ok()
-            .filter(|canonical| canonical != &workspace.root)
             .map(|canonical| (canonical, workspace.root.clone()));
         let mut index = Self {
-            alias,
+            roots,
             ..Self::default()
         };
         index.add(&workspace.root, &workspace.entries);
@@ -30,13 +29,35 @@ impl FileIndex {
     }
 
     pub fn workspace_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
-        if let Some((canonical, chosen)) = &self.alias
+        if let Some((canonical, chosen)) = &self.roots
             && !path.starts_with(chosen)
             && let Ok(relative) = path.strip_prefix(canonical)
         {
             return Cow::Owned(chosen.join(relative));
         }
         Cow::Borrowed(path)
+    }
+
+    pub(super) fn folder(&self, path: &Path) -> String {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let folder = self
+            .roots
+            .as_ref()
+            .and_then(|(_, root)| parent.strip_prefix(root).ok())
+            .unwrap_or(parent);
+        folder.to_string_lossy().into_owned()
+    }
+
+    pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|(path, _)| path.as_path())
+    }
+
+    /// The root may itself be an alias. No entry below it was a symlink
+    /// during enumeration. Reject redirections introduced since then.
+    pub(super) fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        let (canonical, chosen) = self.roots.as_ref()?;
+        let expected = canonical.join(path.strip_prefix(chosen).ok()?);
+        (crate::document::canonical_document_path(path).ok()? == expected).then_some(expected)
     }
 
     fn add(&mut self, root: &Path, entries: &[WorkspaceEntry]) {

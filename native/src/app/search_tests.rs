@@ -1,0 +1,466 @@
+use super::panel_input::*;
+use super::*;
+use egui::accesskit::{Action, Role, TreeUpdate};
+
+fn shortcut() -> egui::Event {
+    let mut key = command_key(Key::F);
+    if let egui::Event::Key { modifiers, .. } = &mut key {
+        modifiers.shift = true;
+    }
+    key
+}
+
+fn send(app: &mut RuporaApp, ctx: &Context, events: Vec<egui::Event>) -> TreeUpdate {
+    let frame = editor_frame_at_size(app, ctx, events, egui::vec2(820., 560.));
+    frame.platform_output.accesskit_update.unwrap()
+}
+
+fn drain(app: &mut RuporaApp, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.opening.busy()
+        || !app.ordered_raw_input.is_empty()
+        || app.ordered_shell_pending
+        || app.ordered_input_pass.is_some()
+    {
+        send(app, ctx, vec![]);
+        assert!(Instant::now() < deadline, "editor did not settle");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    send(app, ctx, vec![]);
+}
+
+fn results(app: &mut RuporaApp, ctx: &Context) -> TreeUpdate {
+    drain(app, ctx);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.workspace_search.progress.done {
+        assert!(
+            app.workspace_search.open && !app.command_query.is_empty(),
+            "no active search for {:?}",
+            app.command_query
+        );
+        assert!(
+            Instant::now() < deadline,
+            "search for {:?} timed out",
+            app.command_query
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        send(app, ctx, vec![]);
+    }
+    send(app, ctx, vec![])
+}
+
+fn scan(app: &mut RuporaApp, root: &Path) {
+    let limit = Instant::now() + Duration::from_secs(10);
+    app.open_workspace(root.to_owned());
+    while app.library.loader.target().is_some() {
+        app.poll_workspace();
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(app.workspace.is_some());
+}
+
+#[test]
+fn workspace_search_preserves_custom_shortcuts_and_current_document_find() {
+    let mut storage = TestAppStorage::default();
+    let mut state = PersistedState::default();
+    state.key_bindings.quick_open = "Cmd+Shift+F".into();
+    eframe::set_value(&mut storage, APP_STATE_KEY, &state);
+    let mut keys = restore_persisted_state(Some(&storage)).key_bindings;
+    assert_eq!(keys.quick_open, "Cmd+Shift+F");
+    assert_ne!(keys.workspace_search, "Ctrl+Shift+F");
+    assert!(shortcuts::shortcut_error(&mut keys).is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.queue_editor_selection(0..0);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![command_key(Key::F)]);
+    drain(&mut app, &ctx);
+    assert!(app.find_open);
+    assert!(!app.workspace_search.open);
+}
+
+#[test]
+fn workspace_search_keyboard_opens_disk_results_and_replays_typing_on_the_exact_match() {
+    for mode in [ViewMode::Hybrid, ViewMode::Edit, ViewMode::Split] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in ["春天", "秋天"] {
+            fs::create_dir(root.join(folder)).unwrap();
+            fs::write(
+                root.join(folder).join("日志.md"),
+                format!("{folder}\r\n\r\n前🦀水鸟尾"),
+            )
+            .unwrap();
+        }
+        let mut app = isolated_app(root);
+        app.new_document();
+        app.state.view_mode = mode;
+        app.queue_editor_selection(0..0);
+        scan(&mut app, root);
+        let ctx = context();
+        send(&mut app, &ctx, vec![]);
+        send(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("草稿".into()),
+                shortcut(),
+                egui::Event::Text("水鸟".into()),
+            ],
+        );
+        let tree = results(&mut app, &ctx);
+        assert_eq!(app.session[0].content, "草稿", "{mode:?}");
+        assert_eq!(app.command_query, "水鸟");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(search::query_id()));
+        let row = "日志.md · 第 3 行，第 3 列 · 秋天";
+        node(&tree, row);
+        assert_eq!(app.workspace_search.hits.len(), 2);
+        send(
+            &mut app,
+            &ctx,
+            vec![
+                pressed(Key::ArrowDown),
+                pressed(Key::Enter),
+                egui::Event::Text("白鹭".into()),
+            ],
+        );
+        drain(&mut app, &ctx);
+        assert!(!app.workspace_search.open);
+        assert_eq!(app.session[0].content, "草稿", "{mode:?}");
+        let doc = app.session.active().unwrap();
+        assert!(doc.path.as_ref().unwrap().ends_with("秋天/日志.md"));
+        assert_eq!(doc.content, "秋天\n\n前🦀白鹭尾", "{mode:?}");
+        assert_eq!(app.state.view_mode, mode);
+        app.undo_active();
+        assert_eq!(app.session.active().unwrap().content, "秋天\n\n前🦀水鸟尾");
+    }
+}
+
+#[test]
+fn workspace_search_ime_enter_escape_and_dirty_tabs_leave_documents_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.state.view_mode = ViewMode::Edit;
+    app.new_document();
+    app.insert_text("开头🦀结尾", EditKind::Other);
+    let draft = app.session.active_id();
+    app.new_document();
+    app.insert_text("春季", EditKind::Other);
+    app.queue_editor_selection(0..2);
+    let token = app.session[1].snapshot_token();
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![shortcut()]);
+    drain(&mut app, &ctx);
+    assert_eq!(app.command_query, "春季");
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            command_key(Key::A),
+            egui::Event::Ime(egui::ImeEvent::Commit("🦀".into())),
+            pressed(Key::Enter),
+        ],
+    );
+    let tree = results(&mut app, &ctx);
+    assert_eq!(app.command_query, "🦀");
+    node(&tree, "未命名.md · 第 1 行，第 3 列 · 未保存");
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    drain(&mut app, &ctx);
+    assert_eq!(app.session[1].snapshot_token(), token);
+    assert_eq!(app.active_selection(1), 0..2);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("🦀".into())],
+    );
+    results(&mut app, &ctx);
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    drain(&mut app, &ctx);
+    assert_eq!(app.session.active_id(), draft);
+    assert_eq!(app.active_selection(0), 2..3);
+    assert_eq!(app.session[0].content, "开头🦀结尾");
+    assert_eq!(app.session[1].snapshot_token(), token);
+}
+
+#[test]
+fn workspace_search_rejects_changed_files_and_recovers_followup_text() {
+    for typed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("later.md");
+        fs::write(&path, "前匹配尾").unwrap();
+        let mut app = isolated_app(dir.path());
+        app.new_document();
+        app.insert_text("起点", EditKind::Other);
+        let start = app.session.active_id();
+        scan(&mut app, dir.path());
+        let ctx = context();
+        send(&mut app, &ctx, vec![]);
+        send(
+            &mut app,
+            &ctx,
+            vec![shortcut(), egui::Event::Text("匹配".into())],
+        );
+        results(&mut app, &ctx);
+        fs::write(&path, "前改变尾").unwrap();
+        let mut input = vec![pressed(Key::Enter)];
+        if typed {
+            input.push(egui::Event::Text("新内容".into()));
+        }
+        send(&mut app, &ctx, input);
+        drain(&mut app, &ctx);
+        assert_eq!(app.session[0].content, "起点");
+        if typed {
+            assert_eq!(app.session.active().unwrap().content, "新内容");
+            assert!(app.session.active().unwrap().path.is_none());
+        } else {
+            assert_eq!(app.session.active_id(), start);
+            assert!(app.status.contains("已过期"), "{}", app.status);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "前改变尾");
+    }
+}
+
+#[test]
+fn workspace_search_virtual_rows_keep_keyboard_selection_visible_and_accessible() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.state.view_mode = ViewMode::Edit;
+    app.insert_text(&"一只白鹭飞过\n".repeat(1600), EditKind::Other);
+    app.queue_editor_selection(0..0);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("白鹭".into())],
+    );
+    let tree = results(&mut app, &ctx);
+    assert!(app.workspace_search.progress.limited);
+    assert!(
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::ListBoxOption)
+            .count()
+            < 18
+    );
+    send(&mut app, &ctx, vec![pressed(Key::ArrowUp)]);
+    let tree = send(&mut app, &ctx, vec![]);
+    assert_eq!(app.command_selected, Some(499));
+    let last = "未命名.md · 第 500 行，第 3 列 · 未保存";
+    let id = node(&tree, last);
+    let current = tree
+        .nodes
+        .iter()
+        .find(|(i, _)| *i == id)
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    assert!(current.y0 > 80. && current.y1 < 560., "{current:?}");
+    send(&mut app, &ctx, vec![target(&tree, last, Action::Click)]);
+    drain(&mut app, &ctx);
+    assert!(!app.workspace_search.open);
+    assert_eq!(app.active_selection(0), 3495..3497);
+}
+
+#[test]
+fn workspace_search_refresh_discards_stale_hits_and_preserves_case_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("old.md"), "ABC").unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    scan(&mut app, dir.path());
+    let ctx = context();
+    let initial = send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&initial, "搜索工作区", Action::Click)],
+    );
+    drain(&mut app, &ctx);
+    send(&mut app, &ctx, vec![egui::Event::Text("abc".into())]);
+    let tree = results(&mut app, &ctx);
+    assert_eq!(app.workspace_search.hits.len(), 1);
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "区分英文字母大小写", Action::Click)],
+    );
+    results(&mut app, &ctx);
+    assert!(app.workspace_search.hits.is_empty());
+    fs::write(dir.path().join("new.md"), "abc").unwrap();
+    scan(&mut app, dir.path());
+    let tree = results(&mut app, &ctx);
+    node(&tree, "new.md · 第 1 行，第 1 列");
+    assert_eq!(app.workspace_search.hits.len(), 1);
+    fs::write(dir.path().join("new.md"), "clear").unwrap();
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "重新搜索", Action::Click)],
+    );
+    results(&mut app, &ctx);
+    assert!(app.workspace_search.hits.is_empty());
+}
+
+#[test]
+fn workspace_search_navigation_keeps_the_query_caret_and_fits_narrow_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.insert_text(&"春天呢\n".repeat(20), EditKind::Other);
+    app.queue_editor_selection(0..0);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("春天".into())],
+    );
+    results(&mut app, &ctx);
+    for (width, height, visible) in [(410., 493., 4), (358., 384., 2)] {
+        let mut frame = |events| {
+            editor_frame_at_size(&mut app, &ctx, events, egui::vec2(width, height))
+                .platform_output
+                .accesskit_update
+                .unwrap()
+        };
+        for _ in 0..5 {
+            frame(vec![]);
+        }
+        let tree = frame(vec![]);
+        let rows: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::ListBoxOption)
+            .filter_map(|(_, n)| n.bounds())
+            .filter(|r| r.y1 <= f64::from(height) - 48.)
+            .collect();
+        assert_eq!(rows.len(), visible, "{width} {rows:?}");
+        for rect in rows {
+            assert!(
+                rect.x0 > 6. && rect.x1 < f64::from(width) - 6. && rect.y0 > 100.,
+                "{rect:?}"
+            );
+        }
+    }
+    send(&mut app, &ctx, vec![pressed(Key::ArrowUp)]);
+    send(&mut app, &ctx, vec![egui::Event::Text("呢".into())]);
+    results(&mut app, &ctx);
+    assert_eq!(app.command_query, "春天呢");
+    assert_eq!(app.command_selected, Some(0));
+    assert_eq!(app.workspace_search.hits.len(), 20);
+}
+
+#[test]
+fn workspace_search_safely_reveals_source_only_matches_and_long_documents() {
+    for (mode, source, expected) in [
+        (
+            ViewMode::Hybrid,
+            "| 名称 | 数量 |\n| --- | --- |\n| 候鸟 | 2 |".into(),
+            ViewMode::Edit,
+        ),
+        (
+            ViewMode::Hybrid,
+            "```候鸟\ncode\n```".into(),
+            ViewMode::Edit,
+        ),
+        (ViewMode::Preview, "# 候鸟\n".into(), ViewMode::Edit),
+        (
+            ViewMode::Split,
+            format!("{}\n\n最后一行的候鸟。", "枯草与芦苇\n\n".repeat(1600)),
+            ViewMode::Split,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(dir.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        let at = source[..source.find("候鸟").unwrap()].chars().count();
+        app.insert_text(&source, EditKind::Other);
+        app.queue_editor_selection(0..0);
+        let ctx = context();
+        send(&mut app, &ctx, vec![]);
+        send(
+            &mut app,
+            &ctx,
+            vec![shortcut(), egui::Event::Text("候鸟".into())],
+        );
+        results(&mut app, &ctx);
+        send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+        drain(&mut app, &ctx);
+        assert_eq!(app.state.view_mode, expected, "{mode:?}");
+        assert_eq!(app.active_selection(0), at..at + 2);
+        assert_eq!(app.session[0].content, source);
+    }
+}
+
+#[test]
+fn workspace_search_invalidates_previous_results_before_enter_or_a_stale_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.insert_text("文稿包含鹭鸟", EditKind::Other);
+    app.queue_editor_selection(0..0);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("鹭鸟".into())],
+    );
+    let old = results(&mut app, &ctx);
+    let stale = target(&old, "未命名.md · 第 1 行，第 5 列 · 未保存", Action::Click);
+    app.session[0].commit_edit(EditKind::Other, None, None, "鹭鸟改变位置".into());
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert!(app.workspace_search.open);
+    results(&mut app, &ctx);
+    send(&mut app, &ctx, vec![stale]);
+    drain(&mut app, &ctx);
+    assert!(app.workspace_search.open);
+    assert_eq!(app.workspace_search.hits[0].selection, 0..2);
+    send(&mut app, &ctx, vec![command_key(Key::P)]);
+    drain(&mut app, &ctx);
+    assert!(!app.workspace_search.open);
+    assert!(app.quick_open.is_some());
+    assert!(app.command_query.is_empty());
+}
+
+#[test]
+fn workspace_search_deleted_targets_do_not_fall_back_to_the_regular_open_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.md");
+    fs::write(&path, "查找文本").unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.insert_text("保留内容", EditKind::Other);
+    app.queue_editor_selection(1..1);
+    let token = app.session[0].snapshot_token();
+    scan(&mut app, dir.path());
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("查找".into())],
+    );
+    results(&mut app, &ctx);
+    fs::remove_file(&path).unwrap();
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    drain(&mut app, &ctx);
+    assert_eq!(app.session[0].snapshot_token(), token);
+    assert_eq!(app.active_selection(0), 1..1);
+    assert!(app.status.contains("重新搜索"), "{}", app.status);
+    let tree = send(&mut app, &ctx, vec![]);
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("重试打开文稿"))
+    );
+}

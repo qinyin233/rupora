@@ -112,6 +112,7 @@ impl RuporaApp {
             current,
             destination: None,
         });
+        self.workspace_search.close();
         self.quick_open = None;
         self.command_query.clear();
         self.command_selected = None;

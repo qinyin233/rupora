@@ -20,6 +20,7 @@ const COMMANDS: &[(&str, AppCommand)] = &[
     ("撤销", AppCommand::Undo),
     ("重做", AppCommand::Redo),
     ("查找", AppCommand::Find),
+    ("搜索工作区", AppCommand::WorkspaceSearch),
     ("转到行", AppCommand::GoToLine),
     ("替换", AppCommand::Replace),
     ("导出 HTML", AppCommand::ExportHtml),
@@ -63,6 +64,7 @@ fn shortcut_label(command: AppCommand, bindings: &KeyBindings) -> Option<&str> {
         AppCommand::Undo => &bindings.undo,
         AppCommand::Redo => &bindings.redo,
         AppCommand::Find => &bindings.find,
+        AppCommand::WorkspaceSearch => &bindings.workspace_search,
         AppCommand::GoToLine => &bindings.go_to_line,
         AppCommand::Replace => &bindings.replace,
         AppCommand::Format(MarkdownCommand::Bold) => &bindings.bold,
@@ -115,7 +117,10 @@ pub(super) fn navigate(
 
 impl RuporaApp {
     pub(super) fn open_command_palette(&mut self) {
-        if self.quick_open.take().is_some() || self.line_jump.take().is_some() {
+        if self.quick_open.is_some() || self.line_jump.is_some() || self.workspace_search.open {
+            self.quick_open = None;
+            self.line_jump = None;
+            self.workspace_search.close();
             self.command_selected = None;
             self.command_query.clear();
         }
@@ -126,6 +131,7 @@ impl RuporaApp {
     pub(super) fn close_command_palette(&mut self) {
         self.quick_open = None;
         self.line_jump = None;
+        self.workspace_search.close();
         self.command_palette_open = false;
         self.command_focus_requested = false;
         self.command_query.clear();
@@ -135,6 +141,10 @@ impl RuporaApp {
 
     pub(super) fn command_palette(&mut self, root: &mut Ui) {
         if !self.command_palette_open {
+            return;
+        }
+        if self.workspace_search.open {
+            self.workspace_search_window(root);
             return;
         }
         if self.line_jump.is_some() {

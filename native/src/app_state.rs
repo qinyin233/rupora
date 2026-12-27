@@ -49,6 +49,7 @@ pub(crate) struct KeyBindings {
     pub(crate) open_file: String,
     pub(crate) open_folder: String,
     pub(crate) quick_open: String,
+    pub(crate) workspace_search: String,
     pub(crate) go_to_line: String,
     pub(crate) save: String,
     pub(crate) save_as: String,
@@ -72,6 +73,7 @@ impl Default for KeyBindings {
             open_file: "Ctrl+O".to_owned(),
             open_folder: "Ctrl+Shift+O".to_owned(),
             quick_open: "Ctrl+P".to_owned(),
+            workspace_search: "Ctrl+Shift+F".to_owned(),
             go_to_line: "Ctrl+G".to_owned(),
             save: "Ctrl+S".to_owned(),
             save_as: "Ctrl+Shift+S".to_owned(),
@@ -96,6 +98,7 @@ pub(crate) enum AppCommand {
     Open,
     OpenFolder,
     QuickOpen,
+    WorkspaceSearch,
     GoToLine,
     Find,
     Replace,
@@ -135,6 +138,7 @@ mod tests {
             serde_json::from_str(r#"{"save":"F8","find":"Ctrl+L"}"#).unwrap();
         assert_eq!(bindings.save, "F8");
         assert_eq!(bindings.go_to_line, "Ctrl+G");
+        assert_eq!(bindings.workspace_search, "Ctrl+Shift+F");
         assert_eq!(bindings.find, "Ctrl+L");
         assert_eq!(bindings.close_document, "Ctrl+W");
         assert_eq!(bindings.next_document, "Ctrl+Tab");

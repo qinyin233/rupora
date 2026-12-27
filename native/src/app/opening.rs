@@ -5,6 +5,7 @@ use crate::document::{
     SnapshotToken,
     loader::{DocumentLoader, OpenResult},
 };
+use crate::workspace::content::{Hit, Target};
 
 #[derive(Default)]
 pub(super) struct Opening {
@@ -15,6 +16,7 @@ pub(super) struct Opening {
     origin: Option<SnapshotToken>,
     failures: VecDeque<(PathBuf, String)>,
     restore: Option<Restore>,
+    search_hit: Option<Hit>,
 }
 
 struct Restore {
@@ -175,8 +177,36 @@ impl RuporaApp {
         }
         // Text after a quick-open confirmation in the same event batch must
         // see the new editor before its packet replays.
-        let immediate_input = self
-            .ordered_raw_input
+        let immediate_input = self.has_immediate_input();
+        if !self.opening.loader.pending() && !should_queue(&paths) {
+            if !self.open_paths_now(paths) && immediate_input {
+                self.preserve_open_input();
+            }
+        } else {
+            self.start_open(paths);
+            self.opening.waiting_for_editor = immediate_input;
+        }
+    }
+
+    pub(super) fn start_open(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.prepare_open();
+        self.opening.loader.enqueue(paths);
+    }
+
+    /// A result might point to a slow volume or a changed file. Open it on
+    /// the usual worker even if the last observed file size was small.
+    pub(super) fn open_search_hit(&mut self, hit: Hit) {
+        let Target::File(path, _) = &hit.source.target else {
+            return;
+        };
+        self.prepare_open();
+        self.opening.loader.enqueue_indexed(path.clone());
+        self.opening.search_hit = Some(hit);
+        self.opening.waiting_for_editor = self.has_immediate_input();
+    }
+
+    fn has_immediate_input(&self) -> bool {
+        self.ordered_raw_input
             .iter()
             .take_while(|raw| !has_pointer_gesture(raw))
             .any(|raw| {
@@ -191,18 +221,11 @@ impl RuporaApp {
                             | egui::Event::Key { pressed: true, .. }
                     )
                 })
-            });
-        if !self.opening.loader.pending() && !should_queue(&paths) {
-            if !self.open_paths_now(paths) && immediate_input {
-                self.preserve_open_input();
-            }
-        } else {
-            self.start_open(paths);
-            self.opening.waiting_for_editor = immediate_input;
-        }
+            })
     }
 
-    pub(super) fn start_open(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+    fn prepare_open(&mut self) {
+        self.opening.search_hit = None;
         if self.session.active_id().is_none() {
             self.new_document();
         }
@@ -211,7 +234,6 @@ impl RuporaApp {
         if let Some(plan) = &mut self.opening.restore {
             plan.select = false;
         }
-        self.opening.loader.enqueue(paths);
     }
 
     /// Returns whether the requested final target is active. A mixed drop
@@ -269,6 +291,7 @@ impl RuporaApp {
 
     pub(super) fn cancel_open(&mut self) {
         self.opening.restore = None;
+        self.opening.search_hit = None;
         self.opening.loader.cancel();
         self.status = "已取消打开".into();
         self.resume_open_input(false);
@@ -366,9 +389,38 @@ impl RuporaApp {
             || (self.opening.follow
                 && (self.initial_placeholder()
                     || (self.opening.restore.is_none() && !self.opening.busy())));
-        let selected = self.install_open(opened, foreground);
+        let hit = if self.opening.busy() {
+            None
+        } else {
+            self.opening.search_hit.take()
+        };
+        // A different tab may have acquired the path between the search
+        // and the read. Validate the exact version that would be selected.
+        let selected = if let Some(hit) = hit.as_ref()
+            && self
+                .session
+                .documents()
+                .iter()
+                .find(|doc| doc.path.as_ref() == Some(&opened.path))
+                .or_else(|| opened.document.as_ref().ok())
+                .is_none_or(|doc| !hit.source.matches(doc))
+        {
+            // A retry from the normal file error list would lose the path
+            // and version checks. Offer a new search instead.
+            self.status = match &opened.document {
+                Err(error) => format!("无法定位搜索结果，请重新搜索。{error}"),
+                Ok(_) => "搜索结果已过期，文件内容发生变化，请重新搜索".into(),
+            };
+            false
+        } else {
+            self.install_open(opened, foreground)
+        };
         if selected {
-            self.refocus_editor();
+            if let Some(hit) = hit {
+                self.reveal_search_hit(&hit);
+            } else {
+                self.refocus_editor();
+            }
         }
         if let Some(plan) = &mut self.opening.restore {
             plan.remaining -= 1;

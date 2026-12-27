@@ -110,7 +110,7 @@ pub(super) fn parse_shortcut(specification: &str) -> Option<egui::KeyboardShortc
     })
 }
 
-fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 18] {
+fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 19] {
     [
         ("新建", &mut keys.new_document),
         ("关闭当前文稿", &mut keys.close_document),
@@ -125,6 +125,7 @@ fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 18] {
         ("撤销", &mut keys.undo),
         ("重做", &mut keys.redo),
         ("查找", &mut keys.find),
+        ("搜索工作区", &mut keys.workspace_search),
         ("替换", &mut keys.replace),
         ("命令面板", &mut keys.command_palette),
         ("粗体", &mut keys.bold),
@@ -142,6 +143,7 @@ pub(super) fn preserve_existing_bindings(keys: &mut KeyBindings) {
     for (value, default) in [
         (&mut keys.quick_open, "Ctrl+P"),
         (&mut keys.go_to_line, "Ctrl+G"),
+        (&mut keys.workspace_search, "Ctrl+Shift+F"),
     ] {
         if value != default {
             continue;

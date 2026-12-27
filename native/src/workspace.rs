@@ -7,6 +7,7 @@ use std::{
     },
 };
 
+pub(crate) mod content;
 mod loader;
 mod search;
 pub(crate) use loader::WorkspaceLoader;

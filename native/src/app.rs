@@ -52,6 +52,7 @@ mod outline;
 mod palette;
 mod quick_open;
 mod saving;
+mod search;
 mod shell;
 mod shortcuts;
 mod tables;
@@ -309,6 +310,7 @@ pub struct RuporaApp {
     command_palette_open: bool,
     quick_open: Option<quick_open::QuickOpen>,
     line_jump: Option<location::LineJump>,
+    workspace_search: search::WorkspaceSearch,
     command_query: String,
     command_selected: Option<usize>,
     command_focus_requested: bool,
@@ -474,6 +476,7 @@ impl RuporaApp {
             command_palette_open: false,
             quick_open: None,
             line_jump: None,
+            workspace_search: Default::default(),
             command_query: String::new(),
             command_selected: None,
             command_focus_requested: false,
@@ -855,6 +858,7 @@ impl RuporaApp {
             (&bindings.new_document, AppCommand::New),
             (&bindings.command_palette, AppCommand::Palette),
             (&bindings.replace, AppCommand::Replace),
+            (&bindings.workspace_search, AppCommand::WorkspaceSearch),
             (&bindings.find, AppCommand::Find),
             (&bindings.close_document, AppCommand::CloseDocument),
             (&bindings.previous_document, AppCommand::PreviousDocument),
@@ -1118,6 +1122,7 @@ impl RuporaApp {
             AppCommand::Replace => self.open_find(FindField::Replacement),
             AppCommand::Palette => self.open_command_palette(),
             AppCommand::QuickOpen => self.open_quick_open(),
+            AppCommand::WorkspaceSearch => self.open_workspace_search(),
             AppCommand::GoToLine => self.open_line_jump(),
             AppCommand::ShortcutSettings => {
                 self.editor_surface.cancel_focus_request();
@@ -2137,6 +2142,7 @@ impl eframe::App for RuporaApp {
                 && focused.is_some_and(|id| {
                     id == palette::query_id()
                         || id == quick_open::query_id()
+                        || id == search::query_id()
                         || id == location::query_id()
                         || id == FindField::Query.id()
                         || id == FindField::Replacement.id()

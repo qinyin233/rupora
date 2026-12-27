@@ -224,12 +224,13 @@ impl Document {
     }
 
     fn open_with_lock(path: &Path, lock: Option<DocumentLock>) -> Result<Self, String> {
-        let bounded = read_regular_file_bounded(path, MAX_DOCUMENT_BYTES)?
-            .ok_or_else(|| format!("文档不存在：{}", path.display()))?;
-        let file_fingerprint = fingerprint_from_metadata(&bounded.metadata, &bounded.bytes);
-        let decoded = decode_bytes(bounded.bytes)
-            .map_err(|error| format!("无法安全解码 {}：{error}", path.display()))?;
-        let (content, line_ending) = normalize_document(Cow::Owned(decoded.text));
+        let mut limit = MAX_DOCUMENT_BYTES;
+        let FileText {
+            content,
+            line_ending,
+            encoding,
+            fingerprint: file_fingerprint,
+        } = read_text(path, &mut limit)?;
         let (block_index, analysis) = BlockIndex::for_document(&content);
         Ok(Self {
             id: next_document_id(),
@@ -238,7 +239,7 @@ impl Document {
             analysis,
             saved_content: content.clone(),
             content,
-            encoding: decoded.encoding,
+            encoding,
             line_ending,
             dirty: false,
             untitled_id: 0,
@@ -278,6 +279,10 @@ impl Document {
             document_id: self.id,
             revision: self.revision,
         }
+    }
+
+    pub(crate) fn matches_file(&self, fingerprint: &FileFingerprint) -> bool {
+        !self.dirty && self.file_fingerprint.as_deref() == Some(fingerprint)
     }
 
     pub fn snapshot(&self) -> DocumentSnapshot {
@@ -1043,7 +1048,7 @@ pub(crate) fn absolute_path_identity(path: &Path) -> PathBuf {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FileFingerprint {
+pub(crate) struct FileFingerprint {
     modified: Option<SystemTime>,
     length: u64,
     content_hash: u64,
@@ -1276,6 +1281,31 @@ pub(crate) fn normalize_line_endings(text: &str) -> String {
 struct BoundedFile {
     bytes: Vec<u8>,
     metadata: fs::Metadata,
+}
+
+pub(crate) struct FileText {
+    pub content: String,
+    pub fingerprint: FileFingerprint,
+    encoding: TextEncoding,
+    line_ending: LineEnding,
+}
+
+/// Share the on-disk decoding, size limit and version check with read-only
+/// searches. A failed decode still counts against the worker's I/O budget.
+pub(crate) fn read_text(path: &Path, remaining: &mut u64) -> Result<FileText, String> {
+    let bounded = read_regular_file_bounded(path, MAX_DOCUMENT_BYTES.min(*remaining))?
+        .ok_or_else(|| format!("文档不存在：{}", path.display()))?;
+    *remaining -= bounded.bytes.len() as u64;
+    let fingerprint = fingerprint_from_metadata(&bounded.metadata, &bounded.bytes);
+    let decoded = decode_bytes(bounded.bytes)
+        .map_err(|error| format!("无法安全解码 {}：{error}", path.display()))?;
+    let (content, line_ending) = normalize_document(Cow::Owned(decoded.text));
+    Ok(FileText {
+        content,
+        fingerprint,
+        encoding: decoded.encoding,
+        line_ending,
+    })
 }
 
 fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<Option<BoundedFile>, String> {
