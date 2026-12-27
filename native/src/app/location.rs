@@ -242,10 +242,13 @@ impl RuporaApp {
         if !open || submit {
             self.close_command_palette();
             if open && let Some(Ok(target)) = state.destination {
-                if target.source_only {
-                    self.execute(AppCommand::SetView(ViewMode::Edit));
-                }
-                self.queue_editor_selection(target.at..target.at);
+                self.editor_surface.cancel_focus_request();
+                self.navigate(|app| {
+                    if target.source_only {
+                        app.execute(AppCommand::SetView(ViewMode::Edit));
+                    }
+                    app.queue_editor_selection(target.at..target.at);
+                });
                 self.status = format!(
                     "已转到第 {} 行，第 {} 列",
                     target.position.line, target.position.column

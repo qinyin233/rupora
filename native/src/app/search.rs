@@ -362,8 +362,10 @@ impl RuporaApp {
                 if let Some(index) = self.session.index_of(token.document_id())
                     && hit.source.matches(&self.session[index])
                 {
-                    self.select_document(index);
-                    self.reveal_search_hit(&hit);
+                    self.navigate(|app| {
+                        app.select_document(index);
+                        app.reveal_search_hit(&hit);
+                    });
                 } else {
                     self.status = "文稿已更改或关闭，请重新搜索".into();
                 }
@@ -443,6 +445,7 @@ impl RuporaApp {
         if !open || hit.is_some() {
             self.close_command_palette();
             if let Some(hit) = hit {
+                self.editor_surface.cancel_focus_request();
                 self.choose_search_hit(hit);
             }
         }

@@ -7,7 +7,18 @@ use std::{
     thread,
 };
 
+#[derive(Clone)]
+pub(crate) enum Origin {
+    File,
+    Search,
+    Link(Option<String>),
+}
+
 pub(crate) struct OpenResult {
+    pub origin: Origin,
+    /// Valid only for the newly loaded document. A tab that already owns
+    /// the path may have unsaved changes and must use its own headings.
+    pub heading: Option<HeadingLocation>,
     pub path: PathBuf,
     /// A missing file can only be identified by the spelling the caller
     /// used. Once it exists, retain that spelling alongside its real path.
@@ -18,26 +29,38 @@ pub(crate) struct OpenResult {
 impl OpenResult {
     // Keep the canonical path even when another tab already holds the lock.
     pub fn read(requested: PathBuf) -> Self {
-        Self::read_path(requested, false)
+        Self::read_from(requested, Origin::File)
     }
 
-    fn read_path(requested: PathBuf, indexed: bool) -> Self {
-        match canonical_document_path(&requested) {
-            Ok(path) if indexed && requested != path => {
-                Self::failed(requested, "文件位置已更改，请刷新工作区后重新搜索".into())
+    pub fn read_from(requested: PathBuf, origin: Origin) -> Self {
+        // Search and links arrive with a verified canonical path. Never
+        // follow a new alias created between validation and the worker.
+        let path = match canonical_document_path(&requested) {
+            Ok(path) if !matches!(origin, Origin::File) && requested != path => {
+                return Self::failed(requested, origin, "文件位置已更改，请重新选择".into());
             }
-            Ok(path) => Self {
-                alias: (requested != path).then_some(requested),
-                document: Document::open_canonical(&path),
-                path,
-            },
-            Err(error) => Self::failed(requested, error),
+            Ok(path) => path,
+            Err(error) => return Self::failed(requested, origin, error),
+        };
+        let mut document = Document::open_canonical(&path);
+        let heading = match (&origin, &mut document) {
+            (Origin::Link(Some(id)), Ok(doc)) => doc.resolve_anchor(id),
+            _ => None,
+        };
+        Self {
+            origin,
+            heading,
+            alias: (requested != path).then_some(requested),
+            document,
+            path,
         }
     }
 
-    fn failed(path: PathBuf, error: String) -> Self {
+    fn failed(path: PathBuf, origin: Origin, error: String) -> Self {
         Self {
             path,
+            origin,
+            heading: None,
             alias: None,
             document: Err(error),
         }
@@ -52,7 +75,7 @@ struct Worker {
 impl Worker {
     fn start(
         path: PathBuf,
-        indexed: bool,
+        origin: Origin,
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
         let (sender, result) = mpsc::channel();
@@ -61,7 +84,7 @@ impl Worker {
             .spawn(move || {
                 // Always hand off ownership before waking the UI, including
                 // on cancellation. Draining the result releases its lock.
-                let _ = sender.send(OpenResult::read_path(path, indexed));
+                let _ = sender.send(OpenResult::read_from(path, origin));
                 wake();
             })
             .map_err(|error| format!("无法启动文件读取任务：{error}"))?;
@@ -74,7 +97,7 @@ impl Worker {
 
 struct QueuedPath {
     path: PathBuf,
-    indexed: bool,
+    origin: Origin,
 }
 
 #[derive(Default)]
@@ -86,22 +109,22 @@ pub(crate) struct DocumentLoader {
 
 impl DocumentLoader {
     pub fn enqueue(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        self.enqueue_paths(paths, false);
+        self.enqueue_paths(paths, Origin::File);
     }
 
-    /// Only open the canonical path scanned by the search worker. A symlink
-    /// introduced later must not redirect the user to another document.
-    pub fn enqueue_indexed(&mut self, path: PathBuf) {
-        self.enqueue_paths([path], true);
+    pub fn enqueue_target(&mut self, path: PathBuf, origin: Origin) {
+        self.enqueue_paths([path], origin);
     }
 
-    fn enqueue_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>, indexed: bool) {
+    fn enqueue_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>, origin: Origin) {
         if self.paths.is_empty() {
             self.total = 0;
         }
         let old = self.paths.len();
-        self.paths
-            .extend(paths.into_iter().map(|path| QueuedPath { path, indexed }));
+        self.paths.extend(paths.into_iter().map(|path| QueuedPath {
+            path,
+            origin: origin.clone(),
+        }));
         self.total += self.paths.len() - old;
     }
 
@@ -142,8 +165,10 @@ impl DocumentLoader {
         if cancelled {
             return None;
         }
-        let path = self.paths.pop_front()?.path;
-        Some(result.unwrap_or_else(|| OpenResult::failed(path, "文件读取任务意外中断".into())))
+        let entry = self.paths.pop_front()?;
+        Some(result.unwrap_or_else(|| {
+            OpenResult::failed(entry.path, entry.origin, "文件读取任务意外中断".into())
+        }))
     }
 
     /// Launch after the triggering UI action, before the next native frame.
@@ -153,11 +178,11 @@ impl DocumentLoader {
         }
         let entry = self.paths.front()?;
         let path = entry.path.clone();
-        match Worker::start(path.clone(), entry.indexed, wake) {
+        match Worker::start(path.clone(), entry.origin.clone(), wake) {
             Ok(worker) => self.worker = Some(worker),
             Err(error) => {
-                self.paths.pop_front();
-                return Some(OpenResult::failed(path, error));
+                let entry = self.paths.pop_front()?;
+                return Some(OpenResult::failed(path, entry.origin, error));
             }
         }
         None
@@ -207,6 +232,8 @@ mod tests {
                 alias: None,
                 path: path.clone(),
                 document: Ok(old),
+                origin: Origin::File,
+                heading: None,
             };
             fs::write(&path, "after").unwrap();
             if send_first {

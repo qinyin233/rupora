@@ -193,6 +193,8 @@ pub(crate) struct EditorSurface {
     source_layout: source::paged::SourceLayout,
     visible_line: Option<usize>,
     preview_jump: Option<BlockId>,
+    reading: Option<(crate::document::SnapshotToken, ReadingPosition)>,
+    pending_reading: Option<(crate::document::SnapshotToken, ReadingPosition)>,
     ime_interrupted_frame: Option<u64>,
     hybrid_pointer_anchor: Option<HybridPointerAnchor>,
     image_drag: Option<image_resize::Drag>,
@@ -207,6 +209,7 @@ pub(crate) struct EditorSurface {
 
 impl EditorSurface {
     pub(crate) fn cancel_focus_request(&mut self) {
+        self.pending_reading = None;
         self.pending_editor_cursor = None;
         self.split_preview_cursor = None;
     }
@@ -248,8 +251,34 @@ impl EditorSurface {
         ));
     }
     pub(crate) fn select_cursor(&mut self, cursor: CCursorRange) {
+        self.pending_reading = None;
         self.editor_cursor = Some(cursor);
         self.pending_editor_cursor = Some(cursor);
+    }
+    pub(crate) fn reading_position(
+        &self,
+        token: crate::document::SnapshotToken,
+    ) -> Option<ReadingPosition> {
+        let position = if self.pending_editor_cursor.is_some() {
+            self.pending_reading
+        } else {
+            self.reading
+        };
+        position
+            .filter(|(snapshot, _)| *snapshot == token)
+            .map(|(_, position)| position)
+    }
+
+    pub(crate) fn restore_position(
+        &mut self,
+        cursor: CCursorRange,
+        token: crate::document::SnapshotToken,
+        column: Option<usize>,
+        reading: Option<ReadingPosition>,
+    ) {
+        self.omitted_cell = column.map(|col| (token, cursor.primary.index.0, col));
+        self.select_cursor(cursor);
+        self.pending_reading = reading.map(|at| (token, at));
     }
     pub(crate) fn defer_history(&mut self, redo: bool) {
         self.deferred_command = Some(if redo {
@@ -286,6 +315,8 @@ impl EditorSurface {
         self.inline_cell_id = None;
         self.visible_line = None;
         self.preview_jump = None;
+        self.pending_reading = None;
+        self.reading = None;
         self.pending_editor_cursor = self.editor_cursor;
         self.split_preview_cursor = None;
         self.source_position = None;
@@ -301,6 +332,8 @@ impl EditorSurface {
         self.inline_cell_id = None;
         self.visible_line = None;
         self.preview_jump = None;
+        self.pending_reading = None;
+        self.reading = None;
         self.split_preview_cursor = None;
         self.source_position = None;
         self.source_layout = Default::default();

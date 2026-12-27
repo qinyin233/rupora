@@ -134,10 +134,12 @@ impl RuporaApp {
         };
 
         if let Some(range) = found {
-            self.queue_editor_selection(range);
-            if self.state.view_mode == ViewMode::Preview {
-                self.state.view_mode = ViewMode::Edit;
-            }
+            self.navigate(|app| {
+                if app.state.view_mode == ViewMode::Preview {
+                    app.execute(AppCommand::SetView(ViewMode::Edit));
+                }
+                app.queue_editor_selection(range);
+            });
             self.status = "已找到匹配项".to_owned();
         } else {
             self.status = format!("未找到“{}”", self.find_query);

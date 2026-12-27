@@ -51,6 +51,8 @@ pub(crate) struct KeyBindings {
     pub(crate) quick_open: String,
     pub(crate) workspace_search: String,
     pub(crate) go_to_line: String,
+    pub(crate) navigate_back: String,
+    pub(crate) navigate_forward: String,
     pub(crate) save: String,
     pub(crate) save_as: String,
     pub(crate) undo: String,
@@ -76,6 +78,18 @@ impl Default for KeyBindings {
             quick_open: "Ctrl+P".to_owned(),
             workspace_search: "Ctrl+Shift+F".to_owned(),
             go_to_line: "Ctrl+G".to_owned(),
+            navigate_back: if cfg!(target_os = "macos") {
+                "Ctrl+["
+            } else {
+                "Alt+Left"
+            }
+            .into(),
+            navigate_forward: if cfg!(target_os = "macos") {
+                "Ctrl+]"
+            } else {
+                "Alt+Right"
+            }
+            .into(),
             save: "Ctrl+S".to_owned(),
             save_as: "Ctrl+Shift+S".to_owned(),
             undo: "Ctrl+Z".to_owned(),
@@ -102,6 +116,8 @@ pub(crate) enum AppCommand {
     QuickOpen,
     WorkspaceSearch,
     GoToLine,
+    NavigateBack,
+    NavigateForward,
     Find,
     Replace,
     Palette,

@@ -15,7 +15,7 @@ pub(super) struct PageMeasurements {
 // The index is valid for this document context only. A resize changes the
 // heights but preserves block order, unlike a change to the Markdown.
 #[derive(Clone, Copy)]
-struct ReadingPosition {
+pub(crate) struct ReadingPosition {
     index: usize,
     fraction: f32,
     inset: f32,
@@ -130,6 +130,22 @@ impl<'a> PreparedDocument<'a, '_> {
 }
 
 impl<'view, 'a> BlockViewport<'view, 'a> {
+    pub(crate) fn reading_position(&self) -> Option<ReadingPosition> {
+        self.page
+            .restore
+            .get()
+            .map(|(at, _)| at)
+            .or(self.page.first_visible.get())
+    }
+
+    /// A history jump can return to the middle of a tall block. Reuse
+    /// the same fractional correction as a resize, including when widths
+    /// changed while a different tab was active.
+    pub(crate) fn restore_position(&mut self, at: ReadingPosition) {
+        self.reveal(at.index);
+        self.page.restore.set(Some((at, 4)));
+    }
+
     /// An explicit navigation request takes precedence over resize recovery.
     pub(crate) fn cancel_restore(&self) {
         self.page.restore.set(None);

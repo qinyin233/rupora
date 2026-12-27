@@ -47,6 +47,10 @@ pub(super) fn parse_shortcut(specification: &str) -> Option<egui::KeyboardShortc
                 letter = token.len() == 1;
                 key = Some(match token {
                     "TAB" => Key::Tab,
+                    "LEFT" | "ARROWLEFT" => Key::ArrowLeft,
+                    "RIGHT" | "ARROWRIGHT" => Key::ArrowRight,
+                    "[" => Key::OpenBracket,
+                    "]" => Key::CloseBracket,
                     "A" => Key::A,
                     "B" => Key::B,
                     "C" => Key::C,
@@ -94,6 +98,12 @@ pub(super) fn parse_shortcut(specification: &str) -> Option<egui::KeyboardShortc
     if letter && !(modifiers.command || modifiers.alt) {
         return None;
     }
+    // Keep unmodified and word-selection arrows in the editor.
+    if matches!(key, Key::ArrowLeft | Key::ArrowRight)
+        && (!modifiers.alt || (cfg!(target_os = "macos") && !modifiers.command))
+    {
+        return None;
+    }
     if key == Key::Tab {
         if !modifiers.command {
             return None;
@@ -110,7 +120,7 @@ pub(super) fn parse_shortcut(specification: &str) -> Option<egui::KeyboardShortc
     })
 }
 
-fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 20] {
+fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 22] {
     [
         ("新建", &mut keys.new_document),
         ("关闭当前文稿", &mut keys.close_document),
@@ -120,6 +130,8 @@ fn shortcut_rows(keys: &mut KeyBindings) -> [(&'static str, &mut String); 20] {
         ("打开工作区", &mut keys.open_folder),
         ("快速打开", &mut keys.quick_open),
         ("转到行", &mut keys.go_to_line),
+        ("返回上一位置", &mut keys.navigate_back),
+        ("前进到下一位置", &mut keys.navigate_forward),
         ("保存", &mut keys.save),
         ("另存为", &mut keys.save_as),
         ("撤销", &mut keys.undo),

@@ -258,10 +258,11 @@ impl RuporaApp {
         if !open || choose.is_some() {
             self.close_command_palette();
             if let Some(item) = choose.and_then(|i| picker.items.get(i)) {
+                self.editor_surface.cancel_focus_request();
                 match &item.target {
                     Target::Document(id) => {
                         if let Some(index) = self.session.index_of(*id) {
-                            self.select_document(index);
+                            self.visit_document(index);
                         }
                     }
                     Target::File(path) => {

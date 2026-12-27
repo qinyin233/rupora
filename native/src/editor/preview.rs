@@ -24,6 +24,11 @@ impl EditorSurface {
         } else {
             self.pending_editor_cursor.take()
         };
+        let restore = self
+            .pending_reading
+            .take()
+            .filter(|(snapshot, _)| !split && *snapshot == token && requested.is_some())
+            .map(|(_, at)| at);
         let target_index =
             requested.map(|cursor| block_index_for_char(source, blocks, cursor.primary.index.0));
         let scroll_to_block = target_index.map(|index| blocks[index].id);
@@ -69,7 +74,9 @@ impl EditorSurface {
                             dark,
                             base_path,
                         );
-                        if let Some(index) = target_index {
+                        if let Some(at) = restore {
+                            viewport.restore_position(at);
+                        } else if let Some(index) = target_index {
                             viewport.reveal(index);
                         } else if scroll_offset.is_some() {
                             viewport.cancel_restore();
@@ -125,6 +132,7 @@ impl EditorSurface {
                                 );
                             }
                             if let Some(cursor) = requested
+                                && restore.is_none()
                                 && scroll_to_block == Some(block.id)
                             {
                                 // A tall code block or paragraph can span many screens.
@@ -230,7 +238,15 @@ impl EditorSurface {
                             ui.add_space(12.0);
                             viewport.finish_block(ui, start, Some(&prepared));
                         }
-                        self.preview_jump = visible_jump.map(|(id, _)| id);
+                        if !split {
+                            self.reading = viewport.reading_position().map(|at| (token, at));
+                        }
+                        // During a history restore, this frame still clips
+                        // against the page we're leaving. Keep its explicit
+                        // destination until the new offset takes effect.
+                        self.preview_jump = visible_jump
+                            .map(|(id, _)| id)
+                            .or(restore.and(scroll_to_block));
                         self.visible_line = visible_jump.map(|(_, line)| line).or(first_line);
                         ui.add_space(60.0);
                     });

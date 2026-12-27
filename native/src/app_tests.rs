@@ -19,6 +19,8 @@ mod panel_input;
 mod search_tests;
 #[path = "app/table_tests.rs"]
 mod table_tests;
+#[path = "app/trail_tests.rs"]
+mod trail_tests;
 
 #[derive(Default)]
 struct TestAppStorage(std::collections::HashMap<String, String>);

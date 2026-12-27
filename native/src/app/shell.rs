@@ -23,6 +23,16 @@ impl RuporaApp {
                     {
                         self.state.show_sidebar = !expanded;
                     }
+                    // Keep the pair in a fixed place, even at the beginning
+                    // of a session. Smaller windows use the navigation menu.
+                    if self.session.active_id().is_some()
+                        && width >= if expanded { 466. } else { 720. }
+                    {
+                        self.history_controls(ui, palette, false);
+                        ui.add_space(4.);
+                        ui.separator();
+                        ui.add_space(4.);
+                    }
                     if !expanded && self.session.active_id().is_some() {
                         if width >= 645.0 {
                             if app_icon_button(ui, AppIcon::New, false, "新建文稿", palette)
@@ -121,6 +131,46 @@ impl RuporaApp {
             });
     }
 
+    fn history_controls(&mut self, ui: &mut Ui, palette: AppPalette, menu: bool) {
+        for (forward, icon, label) in [
+            (false, AppIcon::Back, "返回上一位置"),
+            (true, AppIcon::Forward, "前进到下一位置"),
+        ] {
+            let keys = &self.state.key_bindings;
+            let shortcut = shortcuts::display_shortcut(
+                ui,
+                if forward {
+                    &keys.navigate_forward
+                } else {
+                    &keys.navigate_back
+                },
+            );
+            let destination = self
+                .trail
+                .destination(forward)
+                .and_then(|id| self.session.get(id));
+            let enabled =
+                destination.is_some() && !self.dialog_open() && !self.editor_surface.composing();
+            let button = if menu {
+                ui.add_enabled(enabled, Button::new(label).shortcut_text(shortcut))
+            } else {
+                ui.add_enabled(enabled, icon_button_widget(icon, false, palette))
+                    .on_hover_ui(|ui| {
+                        ui.label(format!("{label}  {shortcut}"));
+                        if let Some(doc) = destination {
+                            ui.weak(doc.title());
+                        }
+                    })
+            };
+            if button.command_clicked() {
+                self.follow_history(forward);
+                if menu {
+                    ui.close();
+                }
+            }
+        }
+    }
+
     fn format_tools(&mut self, ui: &mut Ui, palette: AppPalette) {
         let width = ui.available_width();
         if width < 76.0 {
@@ -162,7 +212,9 @@ impl RuporaApp {
             ui.separator();
             ui.add_space(4.0);
         }
-        if ui.available_width() > 135.0 {
+        // Keep bold, italic, strike and link reachable together at the
+        // minimum desktop width, including with the document shelf closed.
+        if ui.available_width() >= 178.0 {
             let header = app_icon_button(ui, AppIcon::Heading, false, "标题级别", palette);
             egui::Popup::menu(&header).show(|ui| {
                 for level in 1..=6 {
@@ -567,6 +619,8 @@ impl RuporaApp {
                 ui.separator();
                 ui.menu_button("外观与导航", |ui| {
                     Self::compact_menu_contents(ui, "appearance-menu-scroll", |ui| {
+                        self.history_controls(ui, palette, true);
+                        ui.separator();
                         let theme_label = if self.state.dark { "浅色" } else { "深色" };
                         if ui.button(theme_label).command_clicked() {
                             self.state.dark = !self.state.dark;
@@ -839,7 +893,7 @@ impl RuporaApp {
                     }
                 }
                 if let Some(index) = activate {
-                    self.select_document(index);
+                    self.visit_document(index);
                 }
                 if let Some(index) = close {
                     self.close_document(index);
@@ -890,7 +944,7 @@ impl RuporaApp {
             });
         });
         if let Some(index) = activate {
-            self.select_document(index);
+            self.visit_document(index);
         }
     }
 

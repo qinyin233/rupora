@@ -23,6 +23,8 @@ use crate::{
 };
 
 pub(crate) mod loader;
+mod marks;
+pub(crate) use marks::TextMark;
 pub(crate) mod watch;
 
 const MAX_HISTORY_ENTRIES: usize = 256;
@@ -155,6 +157,11 @@ pub(crate) struct DocumentRenderView<'a> {
     pub references: std::sync::Arc<crate::markdown::ReferenceDefinitions>,
 }
 
+pub(crate) struct HeadingLocation {
+    pub at: usize,
+    pub title: String,
+}
+
 #[derive(Debug)]
 pub struct Document {
     id: u64,
@@ -175,6 +182,7 @@ pub struct Document {
     undo_history: Vec<EditTransaction>,
     redo_history: Vec<EditTransaction>,
     typing_group_open: bool,
+    marks: marks::Marks,
     block_index: BlockIndex,
     analysis_stale: bool,
     block_index_stale: bool,
@@ -201,6 +209,7 @@ impl Document {
             undo_history: Vec::new(),
             redo_history: Vec::new(),
             typing_group_open: false,
+            marks: marks::Marks::default(),
             block_index,
             analysis_stale: false,
             block_index_stale: false,
@@ -247,6 +256,7 @@ impl Document {
             undo_history: Vec::new(),
             redo_history: Vec::new(),
             typing_group_open: false,
+            marks: marks::Marks::default(),
             block_index,
             analysis_stale: false,
             block_index_stale: false,
@@ -353,6 +363,7 @@ impl Document {
     /// using the public content field must call this or `record_edit`; prefer
     /// `edit` for actions so a missing notification cannot lose an edit.
     pub fn update_after_edit(&mut self) {
+        self.marks = marks::Marks::default();
         self.mark_after_edit(Instant::now());
         self.refresh_derived_state();
     }
@@ -422,6 +433,18 @@ impl Document {
         self.block_index.anchors(&self.analysis)
     }
 
+    pub(crate) fn resolve_anchor(&mut self, id: &str) -> Option<HeadingLocation> {
+        let heading = self
+            .heading_anchors()
+            .into_iter()
+            .find(|a| a.id == id)?
+            .heading;
+        Some(HeadingLocation {
+            at: crate::editing::char_index_for_line(&self.content, heading.line),
+            title: heading.text,
+        })
+    }
+
     /// Refreshes structure, then borrows one consistent set of rendering inputs.
     pub(crate) fn render_view(&mut self) -> DocumentRenderView<'_> {
         self.refresh_block_index();
@@ -458,12 +481,15 @@ impl Document {
             && previous.patch.apply_reverse(&mut before)
         {
             previous.patch = TextPatch::between(&before, &self.content);
+            self.marks.forward(&previous.patch, true);
             previous.selection_after = selection_after;
             previous.created_at = now;
             previous.after_hash = after_hash;
         } else {
+            let patch = TextPatch::between(&before, &self.content);
+            self.marks.forward(&patch, false);
             self.undo_history.push(EditTransaction {
-                patch: TextPatch::between(&before, &self.content),
+                patch,
                 before_hash,
                 after_hash,
                 selection_before,
@@ -504,6 +530,7 @@ impl Document {
         let outcome = HistoryOutcome {
             selection: transaction.selection_before.clone(),
         };
+        self.marks.reverse(&transaction.patch);
         self.redo_history.push(transaction);
         self.typing_group_open = false;
         trim_history(&mut self.redo_history);
@@ -522,6 +549,7 @@ impl Document {
         let outcome = HistoryOutcome {
             selection: transaction.selection_after.clone(),
         };
+        self.marks.forward(&transaction.patch, false);
         self.undo_history.push(transaction);
         self.typing_group_open = false;
         trim_history(&mut self.undo_history);

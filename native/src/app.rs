@@ -57,6 +57,7 @@ mod search;
 mod shell;
 mod shortcuts;
 mod tables;
+mod trail;
 use shortcuts::event_matches_shortcut;
 #[cfg(test)]
 use shortcuts::parse_shortcut;
@@ -305,6 +306,7 @@ pub struct RuporaApp {
     workspace: Option<Workspace>,
     library: library::Library,
     opening: opening::Opening,
+    trail: trail::Trail,
     exporting: exporting::Exports,
     outline_state: outline::OutlineState,
     external_changes: ExternalChanges,
@@ -472,6 +474,7 @@ impl RuporaApp {
             workspace,
             library: library::Library::default(),
             opening: opening::Opening::default(),
+            trail: trail::Trail::default(),
             exporting: exporting::Exports::default(),
             outline_state: outline::OutlineState::default(),
             external_changes: ExternalChanges::new(Instant::now()),
@@ -562,7 +565,7 @@ impl RuporaApp {
             return;
         }
         let offset = if forward { 1 } else { count - 1 };
-        self.select_document((current + offset) % count);
+        self.visit_document((current + offset) % count);
     }
 
     // A user-initiated switch should leave the editor ready for typing,
@@ -608,6 +611,7 @@ impl RuporaApp {
 
     fn remove_initial_placeholder(&mut self) {
         if self.ordered_input_pass.is_none() && self.initial_placeholder() {
+            self.trail.forget(self.session[0].id());
             self.editor_surface.forget(self.session[0].id());
             self.session.remove(self.session[0].id());
         }
@@ -693,6 +697,7 @@ impl RuporaApp {
         }
 
         let id = self.session[index].id();
+        self.trail.forget(id);
         self.external_changes.forget(id);
         let was_active = self.session.active_index() == Some(index);
         self.store_active_view_state();
@@ -846,6 +851,22 @@ impl RuporaApp {
         if self.link_editor.is_some() {
             return None;
         }
+        if let egui::Event::PointerButton {
+            button: button @ (egui::PointerButton::Extra1 | egui::PointerButton::Extra2),
+            pressed: true,
+            ..
+        } = event
+            && !self.dialog_open()
+            && !self.editor_surface.composing()
+        {
+            return Some(InputShortcut::App(
+                if *button == egui::PointerButton::Extra1 {
+                    AppCommand::NavigateBack
+                } else {
+                    AppCommand::NavigateForward
+                },
+            ));
+        }
         if document_editing
             && self.shortcut_draft.is_none()
             && let Some(command) = self.editor_input_command(event)
@@ -869,6 +890,8 @@ impl RuporaApp {
             (&bindings.quick_open, AppCommand::QuickOpen),
             (&bindings.go_to_line, AppCommand::GoToLine),
             (&bindings.edit_link, AppCommand::EditLink),
+            (&bindings.navigate_back, AppCommand::NavigateBack),
+            (&bindings.navigate_forward, AppCommand::NavigateForward),
         ]
         .into_iter()
         .find_map(|(binding, action)| {
@@ -876,6 +899,15 @@ impl RuporaApp {
                 return None;
             }
             if self.shortcut_draft.is_some() {
+                return Some(InputShortcut::Consumed);
+            }
+            if matches!(
+                action,
+                AppCommand::NavigateBack | AppCommand::NavigateForward
+            ) && (self.dialog_open()
+                || self.editor_surface.composing()
+                || matches!(event, egui::Event::Key { repeat: true, .. }))
+            {
                 return Some(InputShortcut::Consumed);
             }
             if let command @ (AppCommand::CloseDocument
@@ -1096,7 +1128,9 @@ impl RuporaApp {
                 self.ordered_raw_input.push_front(suffix);
             }
             self.execute_shortcut_action(stage.command.expect("shell command"));
-            if self.session.active_id() != Some(document_id) {
+            if self.session.active_id() != Some(document_id)
+                && self.state.view_mode != ViewMode::Preview
+            {
                 let cursor = self
                     .editor_surface
                     .bookmark()
@@ -1128,7 +1162,7 @@ impl RuporaApp {
     fn execute(&mut self, command: AppCommand) {
         match command {
             AppCommand::New => {
-                self.new_document();
+                self.navigate(Self::new_document);
                 if !self.dialog_open() {
                     self.refocus_editor();
                 }
@@ -1140,6 +1174,8 @@ impl RuporaApp {
             }
             AppCommand::NextDocument => self.cycle_document(true),
             AppCommand::PreviousDocument => self.cycle_document(false),
+            AppCommand::NavigateBack => self.follow_history(false),
+            AppCommand::NavigateForward => self.follow_history(true),
             AppCommand::Open => self.open_dialog(),
             AppCommand::OpenFolder => self.open_folder_dialog(),
             AppCommand::Find => self.open_find(FindField::Query),
@@ -1398,7 +1434,7 @@ impl RuporaApp {
             return;
         };
         let char_index = editing::char_index_for_line(&self.session[index].content, one_based_line);
-        self.queue_editor_selection(char_index..char_index);
+        self.navigate(|app| app.queue_editor_selection(char_index..char_index));
         self.status = format!("已跳转到第 {one_based_line} 行");
     }
 
@@ -1690,6 +1726,7 @@ impl RuporaApp {
     }
 
     fn reconcile_reloaded_document(&mut self, id: u64) {
+        self.trail.forget(id);
         self.editor_surface.forget(id);
         if self.session.active_id() == Some(id) {
             self.editor_surface
@@ -1998,7 +2035,7 @@ impl RuporaApp {
         if destination.starts_with('#') {
             let anchor = decode_uri_fragment(destination.trim_start_matches('#'))
                 .unwrap_or_else(|| destination.trim_start_matches('#').to_owned());
-            self.jump_to_anchor(index, &anchor);
+            self.navigate(|app| app.jump_to_anchor(index, &anchor));
             return;
         }
         let path_part = destination.split(['#', '?']).next().unwrap_or(destination);
@@ -2039,40 +2076,31 @@ impl RuporaApp {
             .map(|workspace| workspace.root.as_path())
             .unwrap_or(base);
 
-        if !resolved.exists() {
-            self.status = format!("链接目标不存在：{}", resolved.display());
-        } else if !path_is_within(&resolved, allowed_root) {
+        let Ok(target) = crate::document::canonical_document_path(&resolved) else {
+            self.status = format!("链接目标不存在或不可访问：{}", resolved.display());
+            return;
+        };
+        if !path_is_within(&target, allowed_root) {
             self.status = format!("已阻止打开工作区之外的本地路径：{}", resolved.display());
         } else if is_markdown_path(&resolved) {
-            let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
-            if fragment.is_none() {
-                self.open_paths([resolved]);
-                return;
-            }
-            if self.open_paths_now([resolved])
-                && let Some(fragment) = fragment
-                && let Some(target_index) = self.session.documents().iter().position(|document| {
-                    document.path.as_ref().is_some_and(|path| {
-                        path.canonicalize().unwrap_or_else(|_| path.clone()) == canonical
-                    })
-                })
-            {
-                self.jump_to_anchor(target_index, &fragment);
-            }
-        } else if let Err(error) = open::that(&resolved) {
+            self.open_linked_document(target, fragment);
+        } else if let Err(error) = open::that(&target) {
             self.status = format!("无法打开 {}：{error}", resolved.display());
         }
     }
 
     fn jump_to_anchor(&mut self, index: usize, anchor: &str) {
-        let target = self.session[index]
-            .heading_anchors()
-            .into_iter()
-            .find(|heading| heading.id == anchor);
-        if let Some(target) = target {
+        let target = self.session[index].resolve_anchor(anchor);
+        if target.is_some() {
             self.activate_document(index);
-            self.jump_to_line(target.heading.line);
-            self.status = format!("已定位到：{}", target.heading.text);
+        }
+        self.reveal_anchor(anchor, target);
+    }
+
+    fn reveal_anchor(&mut self, anchor: &str, target: Option<crate::document::HeadingLocation>) {
+        if let Some(target) = target {
+            self.queue_editor_selection(target.at..target.at);
+            self.status = format!("已定位到：{}", target.title);
         } else {
             self.status = format!("找不到文档内锚点：#{anchor}");
         }
@@ -2513,11 +2541,13 @@ const fn uri_hex_value(value: u8) -> Option<u8> {
 }
 
 fn path_is_within(path: &Path, allowed_root: &Path) -> bool {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let allowed_root = allowed_root
-        .canonicalize()
-        .unwrap_or_else(|_| allowed_root.to_path_buf());
-    path.starts_with(allowed_root)
+    let (Ok(path), Ok(root)) = (
+        crate::document::canonical_document_path(path),
+        crate::document::canonical_document_path(allowed_root),
+    ) else {
+        return false;
+    };
+    path.starts_with(root)
 }
 
 fn prompt_to_save(title: &str) -> MessageDialogResult {

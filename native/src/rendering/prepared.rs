@@ -6,6 +6,7 @@ use std::{cell::OnceCell, collections::HashSet};
 
 mod viewport;
 use viewport::PageMeasurements;
+pub(crate) use viewport::ReadingPosition;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct RenderingDependencies {

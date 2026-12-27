@@ -147,6 +147,15 @@ pub(crate) fn paint_app_icon(painter: &egui::Painter, rect: Rect, icon: AppIcon,
             line(&[p(12.0, 7.1), p(16.5, 7.1), p(16.5, 2.6)]);
             dot(p(16.4, 11.8), 0.8);
         }
+        AppIcon::Back | AppIcon::Forward => {
+            let (tip, wing) = if matches!(icon, AppIcon::Back) {
+                (3., 9.)
+            } else {
+                (17., 11.)
+            };
+            line(&[p(20. - tip, 10.), p(tip, 10.)]);
+            line(&[p(wing, 4.), p(tip, 10.), p(wing, 16.)]);
+        }
         AppIcon::ArrowUp | AppIcon::ArrowDown => {
             let (top, wing) = match icon {
                 AppIcon::ArrowUp => (3.5, 8.7),

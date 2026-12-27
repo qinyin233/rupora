@@ -3,7 +3,7 @@
 use super::*;
 use crate::document::{
     SnapshotToken,
-    loader::{DocumentLoader, OpenResult},
+    loader::{DocumentLoader, OpenResult, Origin},
 };
 use crate::workspace::content::{Hit, Target};
 
@@ -179,7 +179,7 @@ impl RuporaApp {
         // see the new editor before its packet replays.
         let immediate_input = self.has_immediate_input();
         if !self.opening.loader.pending() && !should_queue(&paths) {
-            if !self.open_paths_now(paths) && immediate_input {
+            if !self.navigate(|app| app.open_paths_now(paths)) && immediate_input {
                 self.preserve_open_input();
             }
         } else {
@@ -200,9 +200,44 @@ impl RuporaApp {
             return;
         };
         self.prepare_open();
-        self.opening.loader.enqueue_indexed(path.clone());
+        self.opening
+            .loader
+            .enqueue_target(path.clone(), Origin::Search);
         self.opening.search_hit = Some(hit);
         self.opening.waiting_for_editor = self.has_immediate_input();
+    }
+
+    /// Resolve links in an already open tab against unsaved text. Otherwise
+    /// use the same size threshold, queue and input ownership as quick open.
+    pub(super) fn open_linked_document(&mut self, path: PathBuf, fragment: Option<String>) {
+        let origin = Origin::Link(fragment);
+        let immediate = self.has_immediate_input();
+        if !self.opening.loader.pending() {
+            if let Some(index) = self
+                .session
+                .documents()
+                .iter()
+                .position(|d| d.path.as_ref() == Some(&path))
+            {
+                self.navigate(|app| {
+                    app.select_document(index);
+                    if let Origin::Link(Some(id)) = origin {
+                        app.jump_to_anchor(index, &id);
+                    }
+                });
+                return;
+            }
+            if !should_queue(std::slice::from_ref(&path)) {
+                let opened = OpenResult::read_from(path, origin);
+                if !self.navigate(|app| app.install_open(opened, true)) && immediate {
+                    self.preserve_open_input();
+                }
+                return;
+            }
+        }
+        self.prepare_open();
+        self.opening.loader.enqueue_target(path, origin);
+        self.opening.waiting_for_editor = immediate;
     }
 
     fn has_immediate_input(&self) -> bool {
@@ -250,6 +285,8 @@ impl RuporaApp {
         let OpenResult {
             path,
             alias,
+            origin,
+            heading,
             document,
         } = opened;
         self.opening
@@ -265,13 +302,22 @@ impl RuporaApp {
         {
             if foreground {
                 self.select_document(index);
+                if let Origin::Link(Some(id)) = origin {
+                    self.jump_to_anchor(index, &id);
+                }
             }
             return foreground;
         }
         let document = match document {
             Ok(document) => document,
             Err(error) => {
-                self.opening.failures.push_back((path, error));
+                // Retrying a pinned target as a plain file would discard
+                // its path check and destination.
+                if matches!(origin, Origin::File) {
+                    self.opening.failures.push_back((path, error));
+                } else {
+                    self.status = format!("无法打开 {}：{error}", path.display());
+                }
                 return false;
             }
         };
@@ -281,6 +327,9 @@ impl RuporaApp {
             self.store_active_view_state();
             self.session.insert(document);
             self.restore_active_view_state();
+            if let Origin::Link(Some(id)) = origin {
+                self.reveal_anchor(&id, heading);
+            }
         } else {
             self.status = format!("已在后台打开：{}", document.title());
             self.session.insert_background(document);
@@ -389,6 +438,11 @@ impl RuporaApp {
             || (self.opening.follow
                 && (self.initial_placeholder()
                     || (self.opening.restore.is_none() && !self.opening.busy())));
+        let origin = if foreground && self.opening.restore.is_none() {
+            self.navigation_position()
+        } else {
+            None
+        };
         let hit = if self.opening.busy() {
             None
         } else {
@@ -421,6 +475,7 @@ impl RuporaApp {
             } else {
                 self.refocus_editor();
             }
+            self.record_jump(origin);
         }
         if let Some(plan) = &mut self.opening.restore {
             plan.remaining -= 1;

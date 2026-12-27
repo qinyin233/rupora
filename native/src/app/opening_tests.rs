@@ -532,3 +532,119 @@ fn background_open_clears_only_the_repaired_request_after_an_alias_becomes_avail
     assert_eq!(app.session[0].content, "恢复正文");
     assert!(app.session[0].path.as_ref().unwrap().ends_with("恢复.md"));
 }
+
+fn linked_notes(root: &Path) -> (RuporaApp, usize) {
+    let source = root.join("计划.md");
+    fs::write(&source, "[记录](长篇.md#水位)").unwrap();
+    let mut text = "北岸观测记录，白鹭。\n\n".repeat(11000);
+    assert!(text.len() >= 256 * 1024);
+    let at = text.chars().count();
+    text.push_str("## 水位\n\n水深 3 米");
+    fs::write(root.join("长篇.md"), text).unwrap();
+    let mut app = isolated_app(root);
+    app.state.view_mode = ViewMode::Edit;
+    assert!(app.open_paths_now([source]));
+    app.queue_editor_selection(3..3);
+    (app, at)
+}
+
+#[test]
+fn background_link_reveals_the_fragment_and_reuses_an_edited_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, at) = linked_notes(dir.path());
+    let ctx = context();
+    app.open_preview_destination(0, "长篇.md#%E6%B0%B4%E4%BD%8D");
+    assert!(app.opening.busy());
+    assert_eq!(app.session.active_index(), Some(0));
+    assert_eq!(app.active_selection(0), 3..3);
+    finish(&mut app, &ctx);
+    assert_eq!(app.session.active_index(), Some(1));
+    assert_eq!(app.active_selection(1), at..at);
+    assert_eq!(app.status, "已定位到：水位");
+    app.session[1].edit(EditKind::Other, None, |s| {
+        s.insert_str(0, "新🙂\n\n");
+        None
+    });
+    app.follow_history(false);
+    assert_eq!(app.session.active_index(), Some(0));
+    assert_eq!(app.active_selection(0), 3..3);
+    app.open_preview_destination(0, "长篇.md#水位");
+    assert!(!app.opening.busy());
+    assert_eq!(app.active_selection(1), at + 4..at + 4);
+    assert!(app.session[1].dirty);
+    assert_eq!(app.session.documents().len(), 2);
+}
+
+#[test]
+fn background_link_cannot_move_a_caret_after_typing_or_cancellation() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = linked_notes(dir.path());
+        let ctx = context();
+        frame(&mut app, &ctx, vec![]);
+        app.open_preview_destination(0, "长篇.md#水位");
+        app.launch_open(&ctx);
+        if cancel {
+            app.cancel_open();
+        }
+        frame(&mut app, &ctx, vec![egui::Event::Text("稿".into())]);
+        finish(&mut app, &ctx);
+        assert_eq!(app.session.active_index(), Some(0));
+        assert_eq!(app.active_selection(0), 4..4);
+        assert!(app.session[0].content.contains('稿'));
+        assert_eq!(app.session.documents().len(), if cancel { 1 } else { 2 });
+        assert!(!app.status.contains("已定位"));
+        assert_eq!(app.trail.destination(false), None);
+    }
+}
+
+#[test]
+fn background_link_only_follows_the_final_request_and_its_own_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = linked_notes(dir.path());
+    let other = dir.path().join("短篇.md");
+    fs::write(&other, "### 水位\n\n## 日期\n\n阴").unwrap();
+    let ctx = context();
+    app.open_preview_destination(0, "长篇.md#水位");
+    app.open_preview_destination(0, "短篇.md#日期");
+    finish(&mut app, &ctx);
+    assert_eq!(app.session.active_index(), Some(2));
+    let expected = "### 水位\n\n".chars().count();
+    assert_eq!(app.active_selection(2), expected..expected);
+    assert_eq!(app.status, "已定位到：日期");
+    app.follow_history(false);
+    assert_eq!(app.session.active_index(), Some(0));
+    assert_eq!(app.active_selection(0), 3..3);
+    assert_eq!(app.trail.destination(false), None);
+    app.follow_history(true);
+    assert_eq!(app.active_selection(2), expected..expected);
+}
+
+#[test]
+fn background_link_reports_a_missing_heading_without_claiming_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = linked_notes(dir.path());
+    app.open_preview_destination(0, "长篇.md#过期标题");
+    finish(&mut app, &context());
+    assert_eq!(app.session.active_index(), Some(1));
+    assert_eq!(app.active_selection(1), 0..0);
+    assert_eq!(app.status, "找不到文档内锚点：#过期标题");
+}
+
+#[cfg(unix)]
+#[test]
+fn background_link_does_not_follow_an_alias_introduced_while_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let (mut app, _) = linked_notes(&root);
+    app.open_preview_destination(0, "长篇.md#水位");
+    let outside = dir.path().join("其他.md");
+    fs::write(&outside, "## 水位").unwrap();
+    fs::rename(root.join("长篇.md"), root.join("已移走.md")).unwrap();
+    std::os::unix::fs::symlink(outside, root.join("长篇.md")).unwrap();
+    finish(&mut app, &context());
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.active_selection(0), 3..3);
+    assert!(app.status.contains("文件位置已更改"));
+}

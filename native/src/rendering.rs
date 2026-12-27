@@ -39,6 +39,7 @@ use crate::{
 mod grid;
 mod prepared;
 pub(crate) use grid::CellTarget;
+pub(crate) use prepared::ReadingPosition;
 
 const MAX_BLOCK_HEIGHT_CACHE: usize = 65_536;
 
