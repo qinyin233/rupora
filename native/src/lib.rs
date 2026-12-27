@@ -25,6 +25,7 @@ mod editor;
 mod external_changes;
 mod presentation;
 mod rendering;
+mod resource_path;
 mod session;
 mod svg_fonts;
 mod typography;

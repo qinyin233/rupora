@@ -388,16 +388,8 @@ pub(crate) fn document_image_uri(
 }
 
 fn local_image_path(base_directory: &Path, destination: &str) -> Result<PathBuf, String> {
-    let path_part = destination.split(['?', '#']).next().unwrap_or_default();
-    if path_part.is_empty() {
-        return Err("图片路径为空".to_owned());
-    }
-    if has_uri_scheme(path_part) && !Path::new(path_part).is_absolute() {
-        return Err("远程图片不会自动联网加载".to_owned());
-    }
-    let decoded =
-        decode_local_resource_path(destination).ok_or_else(|| "图片路径编码无效".to_owned())?;
-    let path = PathBuf::from(decoded);
+    let path = crate::resource_path::local_path(destination)
+        .map_err(|reason| format!("无法加载图片。{reason}"))?;
     Ok(if path.is_absolute() {
         path
     } else {
@@ -423,48 +415,6 @@ fn image_uri_for_path(resolved: &Path) -> Result<String, String> {
     } else {
         format!("file://{path}")
     })
-}
-
-pub(crate) fn decode_local_resource_path(destination: &str) -> Option<String> {
-    let path_part = destination.split(['?', '#']).next().unwrap_or_default();
-    if path_part.is_empty() || (has_uri_scheme(path_part) && !Path::new(path_part).is_absolute()) {
-        return None;
-    }
-    percent_decode_path(path_part)
-}
-
-fn has_uri_scheme(value: &str) -> bool {
-    let before_slash = value
-        .find(['/', '\\'])
-        .map_or(value, |index| &value[..index]);
-    before_slash.contains(':')
-}
-
-fn percent_decode_path(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'%' {
-            let high = bytes.get(cursor + 1).and_then(|value| hex_value(*value))?;
-            let low = bytes.get(cursor + 2).and_then(|value| hex_value(*value))?;
-            decoded.push((high << 4) | low);
-            cursor += 3;
-        } else {
-            decoded.push(bytes[cursor]);
-            cursor += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
-
-const fn hex_value(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(crate) fn render_math_widget(
@@ -807,10 +757,10 @@ mod tests {
     fn rejects_invalid_percent_encoded_image_paths() {
         let directory = tempfile::tempdir().unwrap();
         assert!(document_image_uri(directory.path(), "bad%ZZ.png").is_err());
+        assert!(local_image_path(directory.path(), "%2F%2Fshare/image.png").is_err());
         assert_eq!(
-            decode_local_resource_path("notes/My%20Note.md#part").as_deref(),
-            Some("notes/My Note.md")
+            local_image_path(directory.path(), "notes/My%20Note.md#part").unwrap(),
+            directory.path().join("notes/My Note.md")
         );
-        assert!(decode_local_resource_path("https://example.com/note.md").is_none());
     }
 }

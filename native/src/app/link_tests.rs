@@ -419,3 +419,91 @@ fn closing_the_window_keeps_unapplied_fields_even_for_a_clean_document() {
     send(&mut app, &ctx, vec![pressed(Key::Enter)]);
     assert_eq!(app.session[0].content, "[notes.md](notes.md)");
 }
+
+#[test]
+fn link_routing_only_gives_explicit_web_and_mail_addresses_to_system_handlers() {
+    use editing::link::{Destination, destination};
+    for (raw, scheme) in [
+        ("HTTPS://example.org/水位?a=1#片段", "https"),
+        ("http://localhost:8042/", "http"),
+        ("mailto:team@example.org?subject=记录", "mailto"),
+    ] {
+        let Ok(Destination::External(url)) = destination(raw) else {
+            panic!("{raw}")
+        };
+        assert_eq!(url.scheme(), scheme);
+    }
+    assert!(matches!(
+        destination("##照片"),
+        Ok(Destination::Heading("#照片"))
+    ));
+    assert!(matches!(
+        destination(" 日记.md"),
+        Ok(Destination::Relative(" 日记.md"))
+    ));
+    for invalid in [
+        "",
+        "app-custom:thing",
+        "file:///home/notes.md",
+        "data:text/plain,hello",
+        "//example.invalid/x",
+        "https:missing-host",
+        "https://",
+        "https://example.org/\n",
+        "mailto:",
+        "mailto://team@example.com",
+        "a\0b",
+    ] {
+        assert!(destination(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn attachment_confirmation_uses_the_real_file_name_and_checks_again_after_the_dialog() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::document::canonical_document_path(temp.path()).unwrap();
+    for name in ["图.PNG", "a.jpg", "报告.Pdf"] {
+        let file = root.join(name);
+        fs::write(&file, "sample").unwrap();
+        assert_eq!(
+            check_attachment(&file, &root, |_| panic!("unexpected dialog")),
+            Ok(())
+        );
+    }
+    let file = root.join("观测记录.pdf.archive");
+    fs::write(&file, "test").unwrap();
+    assert_eq!(
+        check_attachment(&file, &root, |shown| {
+            assert_eq!(shown, file);
+            false
+        }),
+        Err("已取消打开附件")
+    );
+    assert!(check_attachment(&file, &root, |_| true).is_ok());
+    let result = check_attachment(&file, &root, |shown| {
+        fs::rename(shown, root.join("已移动")).unwrap();
+        true
+    });
+    assert_eq!(result, Err("附件位置已更改，请重新选择"));
+}
+
+#[test]
+fn preview_never_visits_paths_outside_the_workspace_or_decoded_network_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("笔记");
+    fs::create_dir(&root).unwrap();
+    let path = root.join("今天.md");
+    fs::write(&path, "# 春天").unwrap();
+    fs::write(temp.path().join("其他.md"), "# 其他").unwrap();
+    let mut app = isolated_app(temp.path());
+    assert!(app.open_paths_now([path]));
+    let id = app.session.active_id();
+    app.open_preview_destination(0, "%2E%2E/其他.md");
+    assert!(app.status.contains("工作区之外"));
+    assert_eq!(app.session.active_id(), id);
+    assert_eq!(app.session.documents().len(), 1);
+    for raw in ["%2F%2Fshare", "%5C%5Cshare", "%2F%5Cname", "%00", "a%0Ab"] {
+        assert!(local_path(raw).is_err());
+    }
+    assert!(local_path("notes/报告.pdf").is_ok());
+}

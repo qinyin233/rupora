@@ -578,12 +578,11 @@ fn resolve_local_resource(
     resource_root: &Path,
     destination: &str,
 ) -> Result<PathBuf, String> {
-    let path_part = destination.split(['?', '#']).next().unwrap_or_default();
-    let decoded = percent_decode_path(path_part)?;
-    let path = Path::new(&decoded);
+    let path = crate::resource_path::local_path(destination)
+        .map_err(|reason| format!("无法解析图片 {destination}：{reason}"))?;
     let absolute_destination = path.is_absolute();
     let candidate = if absolute_destination {
-        path.to_path_buf()
+        path
     } else {
         base_directory.join(path)
     };
@@ -594,39 +593,6 @@ fn resolve_local_resource(
         return Err(format!("图片路径越过文档目录：{destination}"));
     }
     Ok(canonical)
-}
-
-fn percent_decode_path(value: &str) -> Result<String, String> {
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if index + 2 >= bytes.len() {
-                return Err(format!("图片路径包含无效转义：{value}"));
-            }
-            let high = hex_value(bytes[index + 1]);
-            let low = hex_value(bytes[index + 2]);
-            let Some(decoded) = high.zip(low).map(|(high, low)| (high << 4) | low) else {
-                return Err(format!("图片路径包含无效转义：{value}"));
-            };
-            output.push(decoded);
-            index += 3;
-        } else {
-            output.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(output).map_err(|_| format!("图片路径不是有效 UTF-8：{value}"))
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn encoded_image_sources(images: &LocalImages) -> BTreeMap<String, &LocalImage> {
@@ -1308,6 +1274,14 @@ mod tests {
         let images = load_local_images(&source, Some(directory.path())).unwrap();
         assert_eq!(images.len(), 1);
         assert!(images.contains_key(&destination));
+    }
+
+    #[test]
+    fn rejects_encoded_network_images_before_file_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = load_local_images("![share](%2F%2Fshare/image.png)", Some(directory.path()))
+            .unwrap_err();
+        assert!(error.contains("网络共享"), "{error}");
     }
 
     #[test]

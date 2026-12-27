@@ -110,7 +110,7 @@ impl LinkDraft {
         if self.label.contains(['\r', '\n']) || self.title.contains(['\r', '\n']) {
             return Err(SINGLE_LINE);
         }
-        valid_destination(&self.destination)
+        destination(&self.destination).map(|_| ())
     }
 
     pub fn apply(
@@ -241,7 +241,15 @@ fn url_source(url: &str) -> String {
     }
 }
 
-fn valid_destination(value: &str) -> Result<(), &'static str> {
+pub(crate) enum Destination<'a> {
+    Heading(&'a str),
+    Relative(&'a str),
+    External(url::Url),
+}
+
+/// Links may come from an existing file or a reference definition, not
+/// only the editor dialog. Only a validated URL can go to a URL handler.
+pub(crate) fn destination(value: &str) -> Result<Destination<'_>, &'static str> {
     let url = value.trim();
     if url.is_empty() {
         return Err("请输入链接地址");
@@ -256,41 +264,50 @@ fn valid_destination(value: &str) -> Result<(), &'static str> {
         return if anchor.is_empty() {
             Err("请填写标题锚点")
         } else {
-            Ok(())
+            Ok(Destination::Heading(anchor))
         };
     }
     if markdown::is_local_link_destination(url) {
         return if url.starts_with('?') {
             Err("请填写相对路径")
         } else {
-            Ok(())
+            Ok(Destination::Relative(value))
         };
     }
     let Some((scheme, rest)) = url.split_once(':') else {
         return Err("请选择相对路径或填写完整网址");
     };
     if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+        const INVALID: &str = "请填写完整网址，例如 https://example.com";
         if rest
             .strip_prefix("//")
             .is_none_or(|s| s.starts_with(['/', '\\']))
             || url.contains('\\')
-            || !url::Url::parse(url).is_ok_and(|u| u.has_host())
         {
-            return Err("请填写完整网址，例如 https://example.com");
+            return Err(INVALID);
         }
+        let address = url::Url::parse(url).map_err(|_| INVALID)?;
+        if !address.has_host() {
+            return Err(INVALID);
+        }
+        Ok(Destination::External(address))
     } else if scheme.eq_ignore_ascii_case("mailto") {
+        const INVALID: &str = "请填写邮件地址，例如 mailto:me@example.com";
         let email = rest.split(['?', '#']).next().unwrap_or_default();
         if email.contains(char::is_whitespace)
+            || email.contains(['/', '\\'])
             || !email
                 .split_once('@')
                 .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
         {
-            return Err("请填写邮件地址，例如 mailto:me@example.com");
+            return Err(INVALID);
         }
+        Ok(Destination::External(
+            url::Url::parse(url).map_err(|_| INVALID)?,
+        ))
     } else {
-        return Err("支持 HTTP、HTTPS、mailto、相对路径和标题锚点");
+        Err("支持 HTTP、HTTPS、mailto、相对路径和标题锚点")
     }
-    Ok(())
 }
 
 /// The parser reports the entire link for both Start and End. The furthest

@@ -14,9 +14,9 @@ use crate::{
     external_changes::{ExternalChanges, ExternalEvent, ExternalResolution},
     instance::InstanceCoordinator,
     markdown,
-    native_preview::decode_local_resource_path,
     presentation::*,
     recovery::{RecoveryEntry, RecoveryStore},
+    resource_path::{decode_uri_component as decode_uri_fragment, local_path},
     session::{DocumentSession, SnapshotApplyError},
     table::{self, MarkdownTable},
     updater::{self, UpdateStatus},
@@ -2032,17 +2032,26 @@ impl RuporaApp {
     }
 
     fn open_preview_destination(&mut self, index: usize, destination: &str) {
-        if destination.starts_with('#') {
-            let anchor = decode_uri_fragment(destination.trim_start_matches('#'))
-                .unwrap_or_else(|| destination.trim_start_matches('#').to_owned());
-            self.navigate(|app| app.jump_to_anchor(index, &anchor));
+        use editing::link::Destination;
+        // Previously saved absolute paths are still subject to the same
+        // workspace checks. The editor itself only creates relative paths.
+        let path_part = destination.split(['#', '?']).next().unwrap_or_default();
+        if Path::new(path_part).is_absolute() {
+            self.open_local_preview_link(index, destination);
             return;
         }
-        let path_part = destination.split(['#', '?']).next().unwrap_or(destination);
-        if markdown::is_local_link_destination(destination) || Path::new(path_part).is_absolute() {
-            self.open_local_preview_link(index, destination);
-        } else if let Err(error) = open::that(destination) {
-            self.status = format!("无法打开链接 {destination}：{error}");
+        match editing::link::destination(destination) {
+            Ok(Destination::Heading(raw)) => {
+                let anchor = decode_uri_fragment(raw).unwrap_or_else(|| raw.to_owned());
+                self.navigate(|app| app.jump_to_anchor(index, &anchor));
+            }
+            Ok(Destination::Relative(url)) => self.open_local_preview_link(index, url),
+            Ok(Destination::External(url)) => {
+                if let Err(error) = open::that(url.as_str()) {
+                    self.status = format!("无法打开链接：{error}");
+                }
+            }
+            Err(reason) => self.status = format!("未打开链接。{reason}"),
         }
     }
 
@@ -2050,11 +2059,13 @@ impl RuporaApp {
         let fragment = destination
             .split_once('#')
             .and_then(|(_, fragment)| decode_uri_fragment(fragment));
-        let Some(path_part) = decode_local_resource_path(destination) else {
-            self.status = format!("本地链接路径编码无效：{destination}");
-            return;
+        let link_path = match local_path(destination) {
+            Ok(path) => path,
+            Err(reason) => {
+                self.status = format!("未打开链接。{reason}");
+                return;
+            }
         };
-        let link_path = PathBuf::from(path_part);
         let base = self.session[index]
             .path
             .as_deref()
@@ -2082,8 +2093,10 @@ impl RuporaApp {
         };
         if !path_is_within(&target, allowed_root) {
             self.status = format!("已阻止打开工作区之外的本地路径：{}", resolved.display());
-        } else if is_markdown_path(&resolved) {
+        } else if is_markdown_path(&resolved) || is_markdown_path(&target) {
             self.open_linked_document(target, fragment);
+        } else if let Err(reason) = check_attachment(&target, allowed_root, confirm_attachment) {
+            self.status = reason.into();
         } else if let Err(error) = open::that(&target) {
             self.status = format!("无法打开 {}：{error}", resolved.display());
         }
@@ -2493,8 +2506,10 @@ fn is_image_path(path: &Path) -> bool {
 }
 
 fn markdown_resource_destination(path: &Path, base: &Path) -> String {
-    let absolute_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let absolute_base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let absolute_path =
+        crate::document::canonical_document_path(path).unwrap_or_else(|_| path.to_path_buf());
+    let absolute_base =
+        crate::document::canonical_document_path(base).unwrap_or_else(|_| base.to_path_buf());
     let destination = pathdiff::diff_paths(&absolute_path, &absolute_base)
         .filter(|relative| !relative.as_os_str().is_empty())
         .unwrap_or(absolute_path);
@@ -2513,31 +2528,43 @@ fn resource_url(destination: &Path) -> String {
         .replace(')', "%29")
 }
 
-fn decode_uri_fragment(fragment: &str) -> Option<String> {
-    let bytes = fragment.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let high = uri_hex_value(*bytes.get(index + 1)?)?;
-            let low = uri_hex_value(*bytes.get(index + 2)?)?;
-            decoded.push((high << 4) | low);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
+fn check_attachment(
+    path: &Path,
+    allowed_root: &Path,
+    confirm: impl FnOnce(&Path) -> bool,
+) -> Result<(), &'static str> {
+    if !path.is_file() && !path.is_dir() {
+        return Err("链接目标不是普通文件或目录");
     }
-    String::from_utf8(decoded).ok()
+    let familiar = path.is_file()
+        && (is_image_path(path)
+            || path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")));
+    if !familiar && !confirm(path) {
+        return Err("已取消打开附件");
+    }
+    // A system dialog may be open for an arbitrary time. Re-check the
+    // actual target instead of launching a replacement alias.
+    if !crate::document::canonical_document_path(path).is_ok_and(|actual| actual == path)
+        || !path_is_within(path, allowed_root)
+    {
+        return Err("附件位置已更改，请重新选择");
+    }
+    Ok(())
 }
 
-const fn uri_hex_value(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
+fn confirm_attachment(path: &Path) -> bool {
+    MessageDialog::new()
+        .set_level(MessageLevel::Warning)
+        .set_title("用系统应用打开附件？")
+        .set_description(format!(
+            "此链接会在 Rupora 之外打开目标。某些文件能运行程序，请确认来源可信后再继续。\n\n{}",
+            path.display()
+        ))
+        .set_buttons(MessageButtons::YesNo)
+        .show()
+        == MessageDialogResult::Yes
 }
 
 fn path_is_within(path: &Path, allowed_root: &Path) -> bool {
