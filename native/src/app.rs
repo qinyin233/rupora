@@ -489,7 +489,9 @@ impl RuporaApp {
         let Some(document) = self.session.active() else {
             return;
         };
-        let view = self.editor_surface.remember(document.id());
+        let view = self
+            .editor_surface
+            .remember(document.id(), self.state.view_mode);
         if let Some(path) = document.path.as_ref() {
             if let Some(cursor) = view.cursor {
                 self.state
@@ -525,7 +527,9 @@ impl RuporaApp {
                 .unwrap_or(0.0),
             ..Default::default()
         };
-        self.editor_surface.bind_document(document, fallback);
+        if let Some(mode) = self.editor_surface.bind_document(document, fallback) {
+            self.state.view_mode = mode;
+        }
         if self.state.view_mode == ViewMode::Preview
             && let Some(document) = self.session.active_mut()
         {
@@ -557,6 +561,18 @@ impl RuporaApp {
         self.status = "已新建文档".to_owned();
     }
 
+    // Only a real draft should leave reading mode. Empty placeholders
+    // used during background opening must preserve it for the target.
+    fn new_draft(&mut self) {
+        self.new_document();
+        if self.state.view_mode == ViewMode::Preview {
+            self.execute(AppCommand::SetView(ViewMode::Hybrid));
+        }
+        if !self.dialog_open() {
+            self.refocus_editor();
+        }
+    }
+
     fn cycle_document(&mut self, forward: bool) {
         let Some(current) = self.session.active_index() else {
             return;
@@ -569,19 +585,23 @@ impl RuporaApp {
         self.visit_document((current + offset) % count);
     }
 
+    fn document_position(&self, index: usize) -> String {
+        format!(
+            "{} / {} · {}",
+            index + 1,
+            self.session.documents().len(),
+            self.session[index].title()
+        )
+    }
+
     // A user-initiated switch should leave the editor ready for typing,
     // including when this document has never had a selection.
     fn select_document(&mut self, index: usize) {
         self.activate_document(index);
-        let Some(document) = self.session.documents().get(index) else {
+        if self.session.active_index() != Some(index) {
             return;
-        };
-        self.status = format!(
-            "{} / {} · {}",
-            index + 1,
-            self.session.documents().len(),
-            document.title()
-        );
+        }
+        self.status = self.document_position(index);
         if !self.dialog_open() {
             self.refocus_editor();
         }
@@ -710,16 +730,20 @@ impl RuporaApp {
         self.saves.forget(id);
         self.external_changes.forget(id);
         self.recovered_copies.remove(&id);
-        let was_active = self.session.active_index() == Some(index);
+        let active = self.session.active_index();
+        let showing_position = active.is_some_and(|i| self.status == self.document_position(i));
         self.store_active_view_state();
         self.editor_surface.forget(id);
         self.session.remove(id);
-        if self.session.documents().is_empty() {
-            self.new_document();
-            self.refocus_editor();
-        } else if was_active {
-            self.restore_active_view_state();
-            self.select_document(self.session.active_index().expect("active successor"));
+        if let Some(next) = self.session.active_index() {
+            if active == Some(index) {
+                self.restore_active_view_state();
+                self.select_document(next);
+            } else if showing_position {
+                self.status = self.document_position(next);
+            }
+        } else {
+            self.new_draft();
         }
         self.save_recovery_snapshot();
     }
@@ -1213,12 +1237,7 @@ impl RuporaApp {
 
     fn execute(&mut self, command: AppCommand) {
         match command {
-            AppCommand::New => {
-                self.navigate(Self::new_document);
-                if !self.dialog_open() {
-                    self.refocus_editor();
-                }
-            }
+            AppCommand::New => self.navigate(Self::new_draft),
             AppCommand::CloseDocument => {
                 if let Some(index) = self.session.active_index() {
                     self.close_document(index);

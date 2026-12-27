@@ -377,7 +377,7 @@ impl RuporaApp {
             }
             self.status = "恢复期间输入的文字已保留在新草稿中".into();
         } else if self.session.documents().is_empty() {
-            self.new_document();
+            self.new_draft();
         }
         self.restore_active_view_state();
         if self

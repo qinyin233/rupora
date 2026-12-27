@@ -264,3 +264,119 @@ fn a_damaged_bookmark_and_a_legacy_session_use_the_caret() {
         assert_eq!(app.active_selection(0), 1..1);
     }
 }
+
+#[test]
+fn new_from_reading_accepts_typing_and_leaves_the_article_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = paragraphs();
+    let (mut app, ctx) = open(dir.path(), &src);
+    let at = scroll(&mut app, &ctx);
+    send(&mut app, &ctx, vec![command_key(Key::N)]);
+    assert_eq!(app.state.view_mode, ViewMode::Hybrid);
+    assert_eq!(app.session.active_index(), Some(1));
+    send(&mut app, &ctx, vec![egui::Event::Text("新稿🙂".into())]);
+    assert_eq!(app.session[1].content, "新稿🙂");
+    app.execute(AppCommand::PreviousDocument);
+    assert_eq!(app.state.view_mode, ViewMode::Preview);
+    assert_eq!(first_line(&mut app, &ctx), at);
+    assert_eq!(app.session[0].content, src);
+    assert!(!app.session[0].dirty);
+    app.execute(AppCommand::NextDocument);
+    assert_eq!(app.state.view_mode, ViewMode::Hybrid);
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![egui::Event::Text("末".into())]);
+    assert_eq!(app.session[1].content, "新稿🙂末");
+}
+
+#[test]
+fn closing_the_last_article_leaves_an_editable_blank_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = open(dir.path(), "# 湖岸");
+    app.execute(AppCommand::CloseDocument);
+    assert!(app.session[0].path.is_none());
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![egui::Event::Text("甲".into())]);
+    assert_eq!(app.session[0].content, "甲");
+}
+
+#[test]
+fn closing_a_background_tab_refreshes_the_footer_without_moving_the_caret() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.new_document();
+    app.new_document();
+    app.select_document(1);
+    app.session[1].content = "甲🙂乙".to_owned();
+    app.session[1].update_after_edit();
+    app.queue_editor_selection(1..2);
+    let active = app.session[1].id();
+    assert!(app.status.starts_with("2 / 3"));
+    app.close_document(0);
+    assert!(app.status.starts_with("1 / 2"), "{}", app.status);
+    assert_eq!(app.session.active_id(), Some(active));
+    assert_eq!(app.active_selection(0), 1..2);
+    app.close_document(1);
+    assert!(!app.status.contains("/ 2"));
+    assert_eq!(app.session.active_id(), Some(active));
+    assert_eq!(app.active_selection(0), 1..2);
+}
+
+#[test]
+fn new_while_reading_keeps_text_from_the_same_input_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = open(dir.path(), "文章");
+    send(
+        &mut app,
+        &ctx,
+        vec![command_key(Key::N), egui::Event::Text("新稿🙂".into())],
+    );
+    assert_eq!(app.session[0].content, "文章");
+    assert_eq!(app.session[1].content, "新稿🙂");
+    assert_eq!(app.state.view_mode, ViewMode::Hybrid);
+}
+
+#[test]
+fn closing_a_background_tab_preserves_other_notices() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = open(dir.path(), "正在阅读");
+    app.execute(AppCommand::New);
+    app.status = "已复制链接".into();
+    app.close_document(0);
+    assert_eq!(app.status, "已复制链接");
+}
+
+#[test]
+fn editing_tabs_remember_their_view_and_selection_without_changing_the_next_draft() {
+    for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = open(dir.path(), "甲🙂乙");
+        app.execute(AppCommand::SetView(mode));
+        app.queue_editor_selection(1..2);
+        send(&mut app, &ctx, vec![]);
+        app.execute(AppCommand::New);
+        assert_eq!(app.state.view_mode, mode);
+        app.execute(AppCommand::SetView(ViewMode::Preview));
+        send(&mut app, &ctx, vec![]);
+        app.execute(AppCommand::PreviousDocument);
+        send(&mut app, &ctx, vec![]);
+        assert_eq!(app.state.view_mode, mode);
+        assert_eq!(app.active_selection(0), 1..2);
+        send(&mut app, &ctx, vec![egui::Event::Text("中".into())]);
+        assert_eq!(app.session[0].content, "甲中乙");
+        assert!(app.session[1].content.is_empty());
+    }
+}
+
+#[test]
+fn a_blank_startup_after_reading_an_article_accepts_typing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.state.view_mode = ViewMode::Preview;
+    app.start_recovery(vec![]);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![egui::Event::Text("新".into())]);
+    assert_eq!(app.session[0].content, "新");
+    assert_eq!(app.state.view_mode, ViewMode::Hybrid);
+}

@@ -605,10 +605,10 @@ fn remembered_views_follow_identity_and_clamp_to_unicode_characters_after_shrink
     assert_eq!(first.title(), second.title());
     surface.bind_document(Some(&first), bookmark(4..8));
     frame(&mut surface, &mut first, &ctx, ViewMode::Edit, vec![]);
-    surface.remember(first.id());
+    surface.remember(first.id(), ViewMode::Edit);
     surface.bind_document(Some(&second), bookmark(1..2));
     frame(&mut surface, &mut second, &ctx, ViewMode::Edit, vec![]);
-    surface.remember(second.id());
+    surface.remember(second.id(), ViewMode::Edit);
 
     first.content = "中🙂文".to_owned();
     first.update_after_edit();
@@ -640,7 +640,7 @@ fn forgetting_a_view_restores_the_supplied_bookmark_instead_of_its_saved_selecti
     let mut document = document("中🙂tail");
     surface.bind_document(Some(&document), bookmark(2..6));
     frame(&mut surface, &mut document, &ctx, ViewMode::Edit, vec![]);
-    surface.remember(document.id());
+    surface.remember(document.id(), ViewMode::Edit);
     surface.queue_editor_selection(1..2);
     frame(&mut surface, &mut document, &ctx, ViewMode::Edit, vec![]);
     let fallback = surface.bookmark();

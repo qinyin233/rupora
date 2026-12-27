@@ -84,6 +84,7 @@ pub(crate) struct EditorOutput {
 pub(crate) struct EditorBookmark {
     pub cursor: Option<CCursorRange>,
     pub scroll_ratio: f32,
+    pub mode: Option<ViewMode>,
     pub reading: Option<(crate::document::SnapshotToken, ReadingPosition)>,
 }
 
@@ -396,11 +397,15 @@ impl EditorSurface {
         EditorBookmark {
             cursor: self.editor_cursor,
             scroll_ratio: self.split_scroll_ratio,
+            mode: None,
             reading: self.requested_or_visible_reading(),
         }
     }
-    pub(crate) fn remember(&mut self, document_id: u64) -> EditorBookmark {
-        let view = self.bookmark();
+    pub(crate) fn remember(&mut self, document_id: u64, mode: ViewMode) -> EditorBookmark {
+        let view = EditorBookmark {
+            mode: Some(mode),
+            ..self.bookmark()
+        };
         self.document_views.insert(document_id, view);
         view
     }
@@ -412,7 +417,7 @@ impl EditorSurface {
         mode: ViewMode,
     ) {
         if active.is_some() {
-            self.remember(document_id);
+            self.remember(document_id, mode);
         }
         self.render_cache.forget_document(document_id);
         if let Some(view) = self.document_views.get_mut(&document_id)
@@ -444,7 +449,11 @@ impl EditorSurface {
         self.document_views.remove(&document_id);
         self.render_cache.forget_document(document_id);
     }
-    pub(crate) fn bind_document(&mut self, document: Option<&Document>, fallback: EditorBookmark) {
+    pub(crate) fn bind_document(
+        &mut self,
+        document: Option<&Document>,
+        fallback: EditorBookmark,
+    ) -> Option<ViewMode> {
         self.invalidate_content();
         self.editor_widget_id = None;
         self.focus_on_open = document.is_some_and(|d| d.path.is_some());
@@ -455,9 +464,7 @@ impl EditorSurface {
         self.split_editor_maximum = 0.0;
         self.split_preview_maximum = 0.0;
         self.split_scroll_driver = SplitScrollDriver::Caret;
-        let Some(document) = document else {
-            return;
-        };
+        let document = document?;
         let saved = self
             .document_views
             .get(&document.id())
@@ -470,6 +477,7 @@ impl EditorSurface {
             self.select_cursor(cursor);
         }
         self.split_scroll_ratio = saved.scroll_ratio.clamp(0.0, 1.0);
+        saved.mode
     }
     pub(crate) fn apply_format(
         &mut self,
