@@ -63,20 +63,23 @@ impl RuporaApp {
         let mut jump = None;
         let palette = app_palette(self.state.dark);
         let editor_width = if self.state.view_mode == ViewMode::Split {
-            380.0
+            shell::SPLIT_WIDTH
         } else {
             340.0
         };
-        let maximum_width = (root.available_width() - editor_width).clamp(160.0, 300.0);
-        Panel::right("outline")
+        let maximum_width =
+            (root.available_width() - editor_width).clamp(shell::OUTLINE_MIN, 300.0);
+        let id = egui::Id::new("outline");
+        let default = if root.available_width() < 768.0 {
+            168.0
+        } else {
+            208.0
+        };
+        Panel::right(id)
             .show_separator_line(false)
-            .default_size(if root.available_width() < 768.0 {
-                168.0
-            } else {
-                208.0
-            })
-            .size_range(160.0..=maximum_width)
-            .resizable(true)
+            .default_size(shell::panel_width(root, id, default, maximum_width))
+            .size_range(shell::OUTLINE_MIN..=maximum_width)
+            .resizable(maximum_width > shell::OUTLINE_MIN)
             .frame(
                 egui::Frame::new()
                     .fill(palette.surface)

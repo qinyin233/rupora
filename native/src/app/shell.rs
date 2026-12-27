@@ -8,6 +8,37 @@ use names::document_names;
 
 use super::*;
 
+// Reserve 250 points per split pane when possible. The side panels keep
+// their usable minimums even at the smallest supported desktop size.
+pub(super) const SPLIT_WIDTH: f32 = 500.0;
+pub(super) const OUTLINE_MIN: f32 = 160.0;
+
+/// egui persists the clamped panel size even when only the window shrank.
+/// Remember the chosen width until a real resize overrides it, without
+/// changing panel or child widget IDs (scroll position and keyboard focus).
+pub(super) fn panel_width(ui: &Ui, id: egui::Id, default: f32, maximum: f32) -> f32 {
+    use egui::containers::PanelState;
+    let previous = PanelState::load(ui.ctx(), id).map_or(default, |state| state.size().x);
+    let key = id.with("unconstrained-width");
+    ui.data_mut(|data| {
+        let preferred = data
+            .get_persisted::<(f32, f32)>(key)
+            .filter(|(_, applied)| (previous - applied).abs() < 0.5)
+            .map_or(previous, |(width, _)| width);
+        let width = preferred.min(maximum);
+        if width < preferred {
+            data.insert_persisted(key, (preferred, width));
+        } else {
+            data.remove::<(f32, f32)>(key);
+        }
+        if width > previous {
+            // A remembered size takes precedence over Panel::default_size.
+            data.remove::<PanelState>(id);
+        }
+        width
+    })
+}
+
 impl RuporaApp {
     pub(super) fn top_bar(&mut self, root: &mut Ui) {
         self.menu_keys.begin();
@@ -355,24 +386,30 @@ impl RuporaApp {
         }
         let palette = library_palette(self.state.dark);
         let editor_width = if self.state.view_mode == ViewMode::Split {
-            400.0
+            SPLIT_WIDTH
         } else {
             380.0
         };
-        let outline_width = if self.state.show_outline { 160.0 } else { 0.0 };
+        let outline_width = if self.state.show_outline {
+            OUTLINE_MIN
+        } else {
+            0.0
+        };
         let maximum_width =
             (root.available_width() - editor_width - outline_width).clamp(192.0, 320.0);
         let mut open_path = None;
         let mut workspace_action = None;
-        Panel::left("documents")
-            .default_size(if root.available_width() < 960.0 {
-                208.0
-            } else {
-                248.0
-            })
+        let id = egui::Id::new("documents");
+        let default = if root.available_width() < 960.0 {
+            208.0
+        } else {
+            248.0
+        };
+        Panel::left(id)
+            .default_size(panel_width(root, id, default, maximum_width))
             .show_separator_line(false)
             .size_range(192.0..=maximum_width)
-            .resizable(true)
+            .resizable(maximum_width > 192.0)
             .frame(
                 egui::Frame::new()
                     .fill(palette.sidebar)

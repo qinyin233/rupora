@@ -2923,6 +2923,91 @@ fn split_document_surfaces_start_at_the_same_height() {
 }
 
 #[test]
+fn split_workspace_gives_space_back_to_text_without_forgetting_panel_widths() {
+    use egui::containers::PanelState;
+
+    for dark in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.state.dark = dark;
+        app.state.view_mode = ViewMode::Split;
+        app.state.show_sidebar = true;
+        app.state.show_outline = true;
+        let source = "# 河岸手记\n\nA**中文**🙂B\n\n## 傍晚\n\n灯光落在栏杆上。";
+        app.insert_text(source, EditKind::Other);
+        let at = source.split_once('中').unwrap().0.chars().count();
+        app.queue_editor_selection(at..at + 2);
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_fonts(&ctx);
+        apply_theme(&ctx, dark);
+        let frame = |app: &mut RuporaApp, width| {
+            let size = egui::vec2(width, 560.0);
+            editor_frame_at_size(app, &ctx, vec![], size);
+            let output = editor_frame_at_size(app, &ctx, vec![], size);
+            let tree = output.platform_output.accesskit_update.unwrap();
+            for label in [
+                "文稿架",
+                "文档大纲",
+                "分栏",
+                "写作",
+                "源码",
+                "阅读",
+                "保存",
+                "更多操作",
+            ] {
+                let rect = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
+                    })
+                    .unwrap_or_else(|| panic!("{width}: {label}"))
+                    .1
+                    .bounds()
+                    .unwrap();
+                assert!(
+                    rect.x0 >= 0. && rect.x1 <= width as f64 && rect.y0 >= 0. && rect.y1 <= 560.,
+                    "{label} {rect:?}"
+                );
+            }
+            assert_eq!(app.active_selection(0), at..at + 2);
+            let panel = |name: &str| {
+                PanelState::load(&ctx, egui::Id::new(name))
+                    .unwrap()
+                    .outer_rect
+            };
+            let left = panel("documents");
+            let right = panel("outline");
+            (left.width(), right.width(), right.left() - left.right())
+        };
+        let wide = frame(&mut app, 1320.0);
+        assert_eq!((wide.0, wide.1), (248.0, 208.0));
+        for width in [1000.0, 900.0, 820.0, 880.0, 960.0, 1320.0] {
+            let (shelf, outline, text) = frame(&mut app, width);
+            assert!(shelf >= 192. && outline >= 160.);
+            assert!(
+                text >= 500.0_f32.min(width - 352.0),
+                "{width}: {shelf}+{text}+{outline}"
+            );
+        }
+        assert_eq!(frame(&mut app, 1320.0), wide);
+        frame(&mut app, 820.0);
+        editor_frame_at_size(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("新".into())],
+            egui::vec2(820., 560.),
+        );
+        assert_eq!(app.session[0].content, source.replace("中文", "新"));
+        app.undo_active();
+        assert_eq!(app.session[0].content, source);
+        assert_eq!(frame(&mut app, 1320.0), wide);
+    }
+}
+
+#[test]
 fn dragging_workspace_panels_keeps_the_released_width() {
     use egui::{Event, PointerButton, containers::PanelState};
 
@@ -2979,6 +3064,34 @@ fn dragging_workspace_panels_keeps_the_released_width() {
                 panel.width() + 40.0,
                 "{name} batch_size={batch_size}"
             );
+            // A window resize is not a second drag of the panel separator.
+            editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820.0, 560.0));
+            assert_eq!(rect().width(), if sign > 0.0 { 192.0 } else { 160.0 });
+            shortcut_editor_frame(&mut app, &ctx, vec![]);
+            assert_eq!(
+                rect().width(),
+                panel.width() + 40.0,
+                "{name} after restoring window, batch_size={batch_size}"
+            );
+            if name == "documents" {
+                // A deliberate drag while clamped replaces the old preference.
+                let narrow = egui::vec2(900., 560.);
+                editor_frame_at_size(&mut app, &ctx, vec![], narrow);
+                let start = rect().right_center();
+                let end = start - egui::vec2(24., 0.);
+                let drag = [
+                    Event::PointerMoved(start),
+                    button(start, true),
+                    Event::PointerMoved(end),
+                    button(end, false),
+                ];
+                for batch in drag.chunks(batch_size) {
+                    editor_frame_at_size(&mut app, &ctx, batch.to_vec(), narrow);
+                }
+                drain_ordered_input(&mut app, &ctx);
+                shortcut_editor_frame(&mut app, &ctx, vec![]);
+                assert_eq!(rect().right(), end.x, "new width, batch_size={batch_size}");
+            }
             assert_eq!(app.session[0].content, source);
         }
     }
