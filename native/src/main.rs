@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("RUPORA")
-        .with_inner_size([1320.0, 860.0])
+        .with_inner_size(RuporaApp::DEFAULT_WINDOW_SIZE)
         .with_min_inner_size(RuporaApp::MIN_WINDOW_SIZE);
 
     if let Ok(icon) =

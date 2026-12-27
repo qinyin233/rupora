@@ -311,6 +311,8 @@ fn split_native_input(
 
 pub struct RuporaApp {
     editor_surface: EditorSurface,
+    #[cfg(any(windows, test))]
+    placement: window::Placement,
     // Drop the writer before the session releases its file locks.
     saves: save_queue::SaveQueue,
     session: DocumentSession,
@@ -367,6 +369,7 @@ pub struct RuporaApp {
 }
 
 impl RuporaApp {
+    pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1320.0, 860.0];
     /// Preferred minimum client size in logical points.
     pub const MIN_WINDOW_SIZE: [f32; 2] = [820.0, 560.0];
 
@@ -413,6 +416,10 @@ impl RuporaApp {
             extension_registry,
             instance_coordinator,
         );
+        #[cfg(any(windows, test))]
+        {
+            app.placement = window::Placement::load(creation_context.storage);
+        }
         if let Some(root) = app.state.workspace_root.clone() {
             app.library.loader.request(root);
             app.poll_workspace();
@@ -434,6 +441,8 @@ impl RuporaApp {
     ) -> Self {
         Self {
             editor_surface: EditorSurface::default(),
+            #[cfg(any(windows, test))]
+            placement: window::Placement::default(),
             saves: save_queue::SaveQueue::default(),
             session: DocumentSession::default(),
             state,
@@ -2160,6 +2169,8 @@ impl eframe::App for RuporaApp {
         if raw.viewport_id != egui::ViewportId::ROOT {
             return;
         }
+        #[cfg(any(windows, test))]
+        self.placement.observe(raw.viewport(), ctx);
         self.restore_ordered_input_budget(ctx);
         self.replayed_close = false;
         self.replaying_input = false;
@@ -2537,6 +2548,8 @@ impl eframe::App for RuporaApp {
     }
 
     fn save(&mut self, storage: &mut dyn Storage) {
+        #[cfg(any(windows, test))]
+        self.placement.preserve(storage);
         if self.startup.is_some() {
             return;
         }

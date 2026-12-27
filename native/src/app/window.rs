@@ -1,8 +1,75 @@
 //! Use the monitor of the actual hidden window, including its native frame.
-//! Let eframe restore a prior placement. Only fresh windows need centering.
-use eframe::egui::{Rect, Vec2, ViewportCommand};
+//! Center fresh windows and repair collapsed placements from older versions.
+use eframe::egui::{Pos2, Rect, Vec2, ViewportCommand, ViewportInfo};
 
 use super::RuporaApp;
+
+const WINDOW_KEY: &str = "window";
+
+// egui-winit clamps even a zero-sized minimized window to 64 points on
+// restore. Normal editor windows are substantially larger on both axes.
+fn collapsed(size: Vec2) -> bool {
+    !size.is_finite() || size.min_elem() <= 64.0
+}
+
+// The five fields use the same units and serde format as egui-winit's
+// WindowSettings. Only replace its record if Windows reported a collapsed
+// window. Leave normal saves and future fields entirely to eframe.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub(super) struct Placement {
+    inner_position_pixels: Option<Pos2>,
+    outer_position_pixels: Option<Pos2>,
+    fullscreen: bool,
+    maximized: bool,
+    inner_size_points: Option<Vec2>,
+}
+
+impl Placement {
+    pub(super) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        storage
+            .and_then(|s| eframe::get_value::<Self>(s, WINDOW_KEY))
+            .filter(|p| !p.inner_size_points.is_some_and(collapsed))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn observe(&mut self, view: &ViewportInfo, ctx: &eframe::egui::Context) {
+        let (Some(inner), Some(outer)) = (view.inner_rect, view.outer_rect) else {
+            return;
+        };
+        // raw_input_hook runs before egui adopts the monitor's new scale.
+        let scale = view.native_pixels_per_point.map_or_else(
+            || ctx.pixels_per_point(),
+            |native| native * ctx.zoom_factor(),
+        );
+        if view.minimized == Some(true)
+            || !inner.is_finite()
+            || !outer.is_finite()
+            || !outer.is_positive()
+            || collapsed(inner.size())
+            || !scale.is_finite()
+            || scale <= 0.
+        {
+            return;
+        }
+        *self = Self {
+            inner_position_pixels: Some((inner.min * scale).round()),
+            outer_position_pixels: Some((outer.min * scale).round()),
+            fullscreen: view.fullscreen.unwrap_or_default(),
+            maximized: view.maximized.unwrap_or_default(),
+            inner_size_points: Some(inner.size()),
+        };
+    }
+
+    pub(super) fn preserve(&self, storage: &mut dyn eframe::Storage) {
+        if eframe::get_value::<Self>(storage, WINDOW_KEY)
+            .and_then(|p| p.inner_size_points)
+            .is_some_and(collapsed)
+        {
+            eframe::set_value(storage, WINDOW_KEY, self);
+        }
+    }
+}
 
 #[cfg(windows)]
 pub(super) fn place(ctx: &eframe::egui::Context, frame: &eframe::Frame) {
@@ -23,9 +90,9 @@ pub(super) fn place(ctx: &eframe::egui::Context, frame: &eframe::Frame) {
         return;
     };
     // eframe's WindowSettings entry is independent of the editor session.
-    let restored = frame
-        .storage()
-        .is_some_and(|data| data.get_string("window").is_some());
+    let restored = Placement::load(frame.storage())
+        .outer_position_pixels
+        .is_some();
     fit(work / scale, outer, inner.size(), restored, |command| {
         ctx.send_viewport_cmd(command)
     });
@@ -79,14 +146,20 @@ fn fit(
         return;
     }
     let minimum = Vec2::from(RuporaApp::MIN_WINDOW_SIZE);
-    let size = inner.min(available);
+    let repair = collapsed(inner);
+    let size = if repair {
+        Vec2::from(RuporaApp::DEFAULT_WINDOW_SIZE)
+    } else {
+        inner
+    }
+    .min(available);
     if minimum.min(available) != minimum {
         apply(ViewportCommand::MinInnerSize(minimum.min(available)));
     }
     if size != inner {
         apply(ViewportCommand::InnerSize(size));
     }
-    if !restored {
+    if !restored || repair {
         apply(ViewportCommand::OuterPosition(
             work.min + ((available - size) * 0.5).floor(),
         ));
@@ -138,6 +211,28 @@ mod tests {
             assert!(work.contains_rect(placed));
             assert!(client.x >= minimum.x && client.y >= minimum.y);
             assert!(client.x <= 1320. && client.y <= 860.);
+            assert!((placed.center() - work.center()).abs().max_elem() < 2.);
+        }
+    }
+
+    #[test]
+    fn restores_a_collapsed_window_inside_the_current_work_area() {
+        let inner = vec2(64., 64.);
+        let outer = Rect::from_min_size(pos2(0., 0.), vec2(80., 103.));
+        for (work, expected) in [
+            (
+                Rect::from_min_size(pos2(0., 0.), vec2(1920., 1032.)),
+                vec2(1320., 860.),
+            ),
+            (
+                Rect::from_min_size(pos2(-960., 40.), vec2(960., 504.)),
+                vec2(944., 465.),
+            ),
+        ] {
+            let (placed, client, minimum) = layout(work, outer, inner, true);
+            assert_eq!(client, expected);
+            assert!(client.x >= minimum.x && client.y >= minimum.y);
+            assert!(work.contains_rect(placed));
             assert!((placed.center() - work.center()).abs().max_elem() < 2.);
         }
     }

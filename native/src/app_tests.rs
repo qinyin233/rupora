@@ -66,6 +66,103 @@ impl Storage for TestAppStorage {
 }
 
 #[test]
+fn minimized_autosave_keeps_the_last_visible_window_and_the_editor_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    let path = dir.path().join("湖岸记录.md");
+    fs::write(&path, "A🙂B").unwrap();
+    assert!(app.open_paths_now([path]));
+    let ctx = Context::default();
+    let mut raw = egui::RawInput::default();
+    let view = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    view.inner_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(300., 97.),
+        egui::vec2(1320., 860.),
+    ));
+    view.outer_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(292., 66.),
+        egui::vec2(1336., 899.),
+    ));
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+
+    // eframe writes the size of the native window before calling App::save.
+    // On Windows it measured this placement during a minimized autosave.
+    let mut storage = TestAppStorage::default();
+    let mut hidden = egui::RawInput::default();
+    let view = hidden.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    view.minimized = Some(true);
+    view.inner_rect = Some(egui::Rect::ZERO);
+    view.outer_rect = Some(egui::Rect::ZERO);
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut hidden);
+    let minimized = concat!(
+        "(inner_position_pixels:Some((x:-32000.0,y:-32000.0)),",
+        "outer_position_pixels:Some((x:-32000.0,y:-32000.0)),",
+        "fullscreen:false,maximized:false,",
+        "inner_size_points:Some((x:0.0,y:0.0)))",
+    );
+    let visible = concat!(
+        "(inner_position_pixels:Some((x:300.0,y:97.0)),",
+        "outer_position_pixels:Some((x:292.0,y:66.0)),",
+        "fullscreen:false,maximized:false,",
+        "inner_size_points:Some((x:1320.0,y:860.0)))",
+    );
+    for _ in 0..2 {
+        storage.set_string("window", minimized.to_owned());
+        eframe::App::save(&mut app, &mut storage);
+        assert_eq!(storage.get_string("window").as_deref(), Some(visible));
+        assert_eq!(
+            restore_persisted_state(Some(&storage)).active_session_file,
+            app.session[0].path
+        );
+    }
+}
+
+#[test]
+fn minimized_settings_preserve_the_last_monitor_scale_and_maximized_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    let ctx = Context::default();
+    let mut raw = egui::RawInput::default();
+    let view = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    view.native_pixels_per_point = Some(1.25);
+    view.maximized = Some(true);
+    view.inner_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(-1528., 24.),
+        egui::vec2(1520., 784.),
+    ));
+    view.outer_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(-1536., 0.),
+        egui::vec2(1536., 816.),
+    ));
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+    let mut storage = TestAppStorage::default();
+    storage.set_string(
+        "window",
+        "(inner_size_points:Some((x:0.0,y:0.0)))".to_owned(),
+    );
+    eframe::App::save(&mut app, &mut storage);
+    let saved = storage.get_string("window").unwrap();
+    assert!(
+        saved.contains("outer_position_pixels:Some((x:-1920.0,y:0.0))"),
+        "{saved}"
+    );
+    assert!(saved.contains("inner_size_points:Some((x:1520.0,y:784.0))"));
+    assert!(saved.contains("maximized:true"));
+
+    // The native window may have moved again since the last input packet.
+    // Leave its newer record, including unfamiliar fields, byte-for-byte intact.
+    for native in [
+        "(inner_size_points:Some((x:955.0,y:640.0)),extra:1)",
+        "(unknown_setting:56)",
+        "unrecognized",
+    ] {
+        storage.set_string("window", native.to_owned());
+        eframe::App::save(&mut app, &mut storage);
+        assert_eq!(storage.get_string("window").as_deref(), Some(native));
+    }
+}
+
+#[test]
 fn persisted_ui_roundtrip_preserves_all_current_view_modes() {
     for mode in [
         ViewMode::Edit,
@@ -1975,7 +2072,10 @@ fn mixed_order_click_and_save_target_the_document_at_the_time_of_the_command() {
         for by_keyboard in [false, true] {
             for save_first in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
-                let paths = ["one.md", "two.md"].map(|p| directory.path().join(p));
+                // Temp paths can be aliases (macOS /var, Windows short paths).
+                let via = directory.path().join("alias");
+                fs::create_dir(&via).unwrap();
+                let paths = ["one.md", "two.md"].map(|p| via.join("..").join(p));
                 let mut app = isolated_app(directory.path());
                 for path in &paths {
                     fs::write(path, "disk").unwrap();
@@ -2068,7 +2168,12 @@ fn mixed_order_click_and_save_target_the_document_at_the_time_of_the_command() {
                 save_tests::settle(&mut app);
                 let drafts = app.recovery_store.load().unwrap();
                 assert_eq!(drafts.len(), 1);
-                assert_eq!(drafts[0].path.as_ref(), Some(&paths[1 - target]));
+                let pending = 1 - target;
+                assert_eq!(drafts[0].path, app.session[pending].path);
+                assert_eq!(
+                    drafts[0].path.as_ref().unwrap().canonicalize().unwrap(),
+                    paths[pending].canonicalize().unwrap()
+                );
                 assert_eq!(drafts[0].content, "disk编辑");
                 for (i, path) in paths.iter().enumerate() {
                     let saved = i == target;
