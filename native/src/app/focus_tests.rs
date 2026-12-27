@@ -269,22 +269,31 @@ fn opening_a_new_local_file_or_link_uses_its_own_bookmark_or_line_start() {
     for linked in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = setup(dir.path(), ViewMode::Split);
+        fs::create_dir(dir.path().join("子目录")).unwrap();
         for at in [0, 1] {
-            let path = dir.path().join(format!("小稿{at}.md"));
+            // Temp roots may themselves be aliases. Exercise the same path
+            // resolution as a click before the loader checks the pinned target.
+            let relative = format!("子目录/../小稿{at}.md");
+            let path = dir.path().join(&relative);
             fs::write(&path, "山🙂雪").unwrap();
+            let target = crate::document::canonical_document_path(&path).unwrap();
             if at > 0 {
-                app.state
-                    .cursor_positions
-                    .insert(crate::document::canonical_document_path(&path).unwrap(), at);
+                app.state.cursor_positions.insert(target.clone(), at);
             }
             if linked {
-                app.open_linked_document(path, None);
+                app.open_local_preview_link(app.session.active_index().unwrap(), &relative);
             } else {
                 app.open_paths([path]);
             }
             send(&mut app, &ctx, vec![]);
-            select_one(&mut app, &ctx);
             let index = app.session.active_index().unwrap();
+            assert_eq!(
+                app.session[index].path.as_ref(),
+                Some(&target),
+                "{}",
+                app.status
+            );
+            select_one(&mut app, &ctx);
             assert_eq!(app.active_selection(index), at..at + 1, "link {linked}");
             assert_eq!(app.session[index].content, "山🙂雪");
             assert!(!app.session[index].dirty);
