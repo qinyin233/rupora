@@ -18,16 +18,69 @@ pub(super) struct PageMeasurements {
 pub(crate) struct ReadingPosition {
     index: usize,
     pub(crate) source_byte: usize,
+    end: usize,
     fraction: f32,
     inset: f32,
 }
 
+// A block index is only meaningful for the current parse. Keep the byte
+// offset and relative position across sessions, never the original text.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReadingBookmark {
+    pub(crate) source_byte: usize,
+    fraction: f32,
+    inset: f32,
+    sample: u64,
+}
+
+impl ReadingBookmark {
+    pub(crate) fn resolve(
+        self,
+        view: crate::document::DocumentRenderView<'_>,
+    ) -> Option<ReadingPosition> {
+        if !(0.0..=1.0).contains(&self.fraction) || !(0.0..=4096.0).contains(&self.inset) {
+            return None;
+        }
+        let at = ReadingPosition::at(view.blocks, self.source_byte, self.fraction, self.inset)?;
+        (at.sample(view.source)? == self.sample).then_some(at)
+    }
+}
+
 impl ReadingPosition {
+    // Check both ends, including the content behind common fence openers.
+    // Work is bounded even for a multi-megabyte paragraph.
+    fn sample(self, source: &str) -> Option<u64> {
+        let bytes = source.get(self.source_byte..self.end)?.as_bytes();
+        let mut hasher = DefaultHasher::new();
+        bytes.len().hash(&mut hasher);
+        bytes[..bytes.len().min(128)].hash(&mut hasher);
+        bytes[bytes.len().saturating_sub(128)..].hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
+    pub(crate) fn bookmark(self, source: &str) -> Option<ReadingBookmark> {
+        Some(ReadingBookmark {
+            source_byte: self.source_byte,
+            fraction: self.fraction,
+            inset: self.inset,
+            sample: self.sample(source)?,
+        })
+    }
+
     /// Carry the vertical position to an intact block after a file reload.
     pub(crate) fn relocated(
         self,
         blocks: &[markdown::MarkdownBlock],
         source_byte: usize,
+    ) -> Option<Self> {
+        Self::at(blocks, source_byte, self.fraction, self.inset)
+    }
+
+    fn at(
+        blocks: &[markdown::MarkdownBlock],
+        source_byte: usize,
+        fraction: f32,
+        inset: f32,
     ) -> Option<Self> {
         let index = blocks
             .binary_search_by_key(&source_byte, |block| block.range.start)
@@ -35,7 +88,9 @@ impl ReadingPosition {
         Some(Self {
             index,
             source_byte,
-            ..self
+            end: blocks[index].range.end,
+            fraction,
+            inset,
         })
     }
 }
@@ -257,6 +312,7 @@ impl<'view, 'a> BlockViewport<'view, 'a> {
                 self.page.first_visible.set(Some(ReadingPosition {
                     index,
                     source_byte: self.document.blocks[index].range.start,
+                    end: self.document.blocks[index].range.end,
                     fraction: ((clip.top() - top) / height).clamp(0.0, 1.0),
                     inset: (top - clip.top()).max(0.0),
                 }));

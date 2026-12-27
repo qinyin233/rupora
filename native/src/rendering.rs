@@ -41,7 +41,7 @@ pub(crate) use find::{EditorBackground, FindMarks, paint_selection_range};
 mod grid;
 mod prepared;
 pub(crate) use grid::CellTarget;
-pub(crate) use prepared::ReadingPosition;
+pub(crate) use prepared::{ReadingBookmark, ReadingPosition};
 
 const MAX_BLOCK_HEIGHT_CACHE: usize = 65_536;
 

@@ -84,6 +84,7 @@ pub(crate) struct EditorOutput {
 pub(crate) struct EditorBookmark {
     pub cursor: Option<CCursorRange>,
     pub scroll_ratio: f32,
+    pub reading: Option<(crate::document::SnapshotToken, ReadingPosition)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -271,14 +272,38 @@ impl EditorSurface {
         &self,
         token: crate::document::SnapshotToken,
     ) -> Option<ReadingPosition> {
-        let position = if self.pending_editor_cursor.is_some() {
-            self.pending_reading
-        } else {
-            self.reading
-        };
-        position
+        self.requested_or_visible_reading()
             .filter(|(snapshot, _)| *snapshot == token)
             .map(|(_, position)| position)
+    }
+
+    fn requested_or_visible_reading(
+        &self,
+    ) -> Option<(crate::document::SnapshotToken, ReadingPosition)> {
+        self.pending_reading.or_else(|| {
+            self.reading
+                .filter(|_| self.pending_editor_cursor.is_none())
+        })
+    }
+
+    /// The exact live snapshot also covers unnamed drafts. After a reload
+    /// or restart, resolve the persisted location against the new blocks.
+    pub(crate) fn restore_reading(
+        &mut self,
+        document: &mut Document,
+        saved: Option<&ReadingBookmark>,
+    ) {
+        let token = document.snapshot_token();
+        let live = self
+            .document_views
+            .get(&document.id())
+            .and_then(|view| view.reading)
+            .filter(|(snapshot, _)| *snapshot == token)
+            .map(|(_, at)| at);
+        if let Some(at) = live.or_else(|| saved?.resolve(document.render_view())) {
+            self.cancel_focus_request();
+            self.pending_reading = Some((token, at));
+        }
     }
 
     pub(crate) fn restore_position(
@@ -371,10 +396,13 @@ impl EditorSurface {
         EditorBookmark {
             cursor: self.editor_cursor,
             scroll_ratio: self.split_scroll_ratio,
+            reading: self.requested_or_visible_reading(),
         }
     }
-    pub(crate) fn remember(&mut self, document_id: u64) {
-        self.document_views.insert(document_id, self.bookmark());
+    pub(crate) fn remember(&mut self, document_id: u64) -> EditorBookmark {
+        let view = self.bookmark();
+        self.document_views.insert(document_id, view);
+        view
     }
     pub(crate) fn relocate_view(
         &mut self,
@@ -394,9 +422,12 @@ impl EditorSurface {
                 edit.relocate(cursor.primary.index.0, cursor.secondary.index.0);
         }
         let Some(document) = active else { return };
-        let reading = self.reading;
+        let reading = self.requested_or_visible_reading();
+        // A jump issued since the last paint already has a relocated
+        // destination. Do not cancel it along with a hidden edit caret.
+        let jumping = self.pending_editor_cursor.is_some() && reading.is_none();
         self.bind_document(Some(document), EditorBookmark::default());
-        if mode == ViewMode::Preview {
+        if mode == ViewMode::Preview && !jumping {
             // Scrolling through a preview does not move the hidden editing
             // caret. Restore the visible paragraph instead of seeking it.
             self.cancel_focus_request();

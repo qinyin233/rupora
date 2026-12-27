@@ -29,6 +29,8 @@ mod outline_tests;
 mod panel_input;
 #[path = "app/paste_tests.rs"]
 mod paste_tests;
+#[path = "app/reading_tests.rs"]
+mod reading_tests;
 #[path = "app/reload_tests.rs"]
 mod reload_tests;
 #[path = "app/review_tests.rs"]

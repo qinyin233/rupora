@@ -18,6 +18,7 @@ pub(crate) struct PersistedState {
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) cursor_positions: HashMap<PathBuf, usize>,
     pub(crate) scroll_positions: HashMap<PathBuf, f32>,
+    pub(crate) reading_positions: HashMap<PathBuf, crate::rendering::ReadingBookmark>,
     pub(crate) key_bindings: KeyBindings,
 }
 
@@ -34,6 +35,7 @@ impl Default for PersistedState {
             workspace_root: None,
             cursor_positions: HashMap::new(),
             scroll_positions: HashMap::new(),
+            reading_positions: HashMap::new(),
             key_bindings: KeyBindings::default(),
         }
     }

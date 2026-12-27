@@ -489,8 +489,7 @@ impl RuporaApp {
         let Some(document) = self.session.active() else {
             return;
         };
-        self.editor_surface.remember(document.id());
-        let view = self.editor_surface.bookmark();
+        let view = self.editor_surface.remember(document.id());
         if let Some(path) = document.path.as_ref() {
             if let Some(cursor) = view.cursor {
                 self.state
@@ -500,6 +499,16 @@ impl RuporaApp {
             self.state
                 .scroll_positions
                 .insert(path.clone(), view.scroll_ratio);
+            if self.state.view_mode == ViewMode::Preview
+                && let Some(at) = self
+                    .editor_surface
+                    .reading_position(document.snapshot_token())
+                && let Some(mark) = at.bookmark(&document.content)
+            {
+                self.state.reading_positions.insert(path.clone(), mark);
+            } else {
+                self.state.reading_positions.remove(path);
+            }
         }
     }
 
@@ -514,8 +523,18 @@ impl RuporaApp {
                 .and_then(|path| self.state.scroll_positions.get(path))
                 .copied()
                 .unwrap_or(0.0),
+            ..Default::default()
         };
         self.editor_surface.bind_document(document, fallback);
+        if self.state.view_mode == ViewMode::Preview
+            && let Some(document) = self.session.active_mut()
+        {
+            let mark = document
+                .path
+                .as_ref()
+                .and_then(|p| self.state.reading_positions.get(p));
+            self.editor_surface.restore_reading(document, mark);
+        }
     }
 
     fn activate_document(&mut self, index: usize) {
@@ -1719,6 +1738,12 @@ impl RuporaApp {
                         self.state.cursor_positions.remove(&path);
                         self.state.scroll_positions.remove(&path);
                     }
+                    if let Some(mut mark) = self.state.reading_positions.remove(&path)
+                        && let Some(byte) = edit.and_then(|edit| edit.block_start(mark.source_byte))
+                    {
+                        mark.source_byte = byte;
+                        self.state.reading_positions.insert(path.clone(), mark);
+                    }
                     self.reconcile_reloaded_document(document_id, edit);
                     last_reloaded = Some(path);
                 }
@@ -2478,6 +2503,17 @@ impl eframe::App for RuporaApp {
             .active()
             .and_then(|document| document.path.clone());
         self.opening.preserve_pending_session(&mut self.state);
+        if !self.state.reading_positions.is_empty() {
+            let saved: HashSet<_> = self
+                .state
+                .session_files
+                .iter()
+                .chain(&self.state.recent_files)
+                .collect();
+            self.state
+                .reading_positions
+                .retain(|path, _| saved.contains(path));
+        }
         eframe::set_value(storage, APP_STATE_KEY, &self.state);
         eframe::set_value(storage, UI_EXPERIENCE_KEY, &CURRENT_UI_EXPERIENCE);
         // eframe also saves settings periodically on the UI thread. Share the

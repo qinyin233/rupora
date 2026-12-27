@@ -43,7 +43,7 @@ fn bookmark(selection: Range<usize>) -> EditorBookmark {
             CCursor::new(selection.start),
             CCursor::new(selection.end),
         )),
-        scroll_ratio: 0.0,
+        ..Default::default()
     }
 }
 
