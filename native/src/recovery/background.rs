@@ -13,7 +13,7 @@ pub(super) struct Draft<'a> {
     pub path: Option<Cow<'a, Path>>,
     pub content: Cow<'a, str>,
     pub base_content: Cow<'a, str>,
-    pub encoding: &'static str,
+    pub encoding: Cow<'static, str>,
     pub line_ending: &'static str,
 }
 
@@ -27,7 +27,7 @@ impl<'a> Draft<'a> {
                 path: doc.path.as_deref().map(Cow::Borrowed),
                 content: Cow::Borrowed(&doc.content),
                 base_content: Cow::Borrowed(doc.recovery_base_content()),
-                encoding: doc.encoding.label(),
+                encoding: doc.recovery_label(),
                 line_ending: doc.line_ending.label(),
             })
             .collect()

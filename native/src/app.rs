@@ -43,6 +43,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod codecs;
 mod exporting;
 mod find;
 mod library;
@@ -322,6 +323,7 @@ pub struct RuporaApp {
     command_selected: Option<usize>,
     command_focus_requested: bool,
     shortcut_draft: Option<KeyBindings>,
+    codecs: codecs::Codecs,
     link_editor: Option<links::LinkEditor>,
     external_diff_view: Option<String>,
     table_editor: Option<TableEditorState>,
@@ -492,6 +494,7 @@ impl RuporaApp {
             command_selected: None,
             command_focus_requested: false,
             shortcut_draft: None,
+            codecs: codecs::Codecs::default(),
             link_editor: None,
             external_diff_view: None,
             table_editor: None,
@@ -798,6 +801,7 @@ impl RuporaApp {
             || self.shortcut_draft.is_some()
             || self.external_diff_view.is_some()
             || self.link_editor.is_some()
+            || self.codecs.active()
             || self.table_editor.is_some()
             || self.about_open
     }
@@ -855,8 +859,8 @@ impl RuporaApp {
         event: &egui::Event,
         document_editing: bool,
     ) -> Option<InputShortcut> {
-        // The link modal owns keyboard shortcuts, including local text undo.
-        if self.link_editor.is_some() {
+        // Modal keyboard input must not target the underlying tab.
+        if self.link_editor.is_some() || self.codecs.active() {
             return None;
         }
         if let egui::Event::PointerButton {
@@ -1201,6 +1205,7 @@ impl RuporaApp {
                 self.save_all();
             }
             AppCommand::SaveAs => self.save_active(true),
+            AppCommand::ReopenEncoding => self.reopen_encoding(),
             AppCommand::SaveAsUtf8 => {
                 self.save_active_with_encoding(true, Some(TextEncoding::Utf8))
             }
@@ -1680,6 +1685,7 @@ impl RuporaApp {
         if self.table_editor.is_some()
             || self.link_editor.is_some()
             || self.editor_surface.composing()
+            || self.codecs.active()
             || Self::interacting(ctx)
         {
             return;
@@ -2216,10 +2222,11 @@ impl eframe::App for RuporaApp {
         }
         // Some IMEs deliver both a candidate and the key used to accept it.
         // Once split into separate passes that Enter looks like a command.
-        // Only suppress the paired key in single-line command fields and table cells.
+        // Suppress the paired key in command fields, table cells and the encoding picker.
         let focused = ctx.memory(|memory| memory.focused());
         let inline_cell = focused.is_some_and(|id| self.editor_surface.editing_table_cell(id));
         if inline_cell
+            || self.codecs.active()
             || self
                 .link_editor
                 .as_ref()
@@ -2377,6 +2384,7 @@ impl eframe::App for RuporaApp {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
         }
+        self.codecs.reap_cancelled();
         self.poll_saves(ctx);
         self.poll_export(ctx);
         self.poll_open(ctx);
@@ -2434,6 +2442,8 @@ impl eframe::App for RuporaApp {
         self.table_editor_window(ui);
         self.external_change_bar(ui);
         self.status_bar(ui);
+        let codec_open = self.codecs.active();
+        self.codec_window(ui);
         self.outline(ui);
         self.editor(ui);
         self.launch_open(ui.ctx());
@@ -2447,11 +2457,15 @@ impl eframe::App for RuporaApp {
         // hold subsequent keyboard input until it can accept focus again.
         if self.shortcut_draft.is_none()
             && self.link_editor.is_none()
-            && (settings_open
+            && !self.codecs.active()
+            && (codec_open
+                || settings_open
                 || link_open
                 || ui.memory(|m| {
                     m.top_modal_layer().is_some_and(|layer| {
-                        layer == shortcuts::settings_layer() || layer == links::modal_layer()
+                        layer == shortcuts::settings_layer()
+                            || layer == links::modal_layer()
+                            || layer == codecs::modal_layer()
                     })
                 }))
         {

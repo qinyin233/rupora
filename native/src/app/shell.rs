@@ -373,6 +373,16 @@ impl RuporaApp {
                 if ui.button("另存为 UTF-8…").command_clicked() {
                     self.execute(AppCommand::SaveAsUtf8);
                 }
+                if ui
+                    .add_enabled(
+                        self.session.active().is_some_and(|doc| doc.path.is_some()),
+                        Button::new("按编码重新打开…"),
+                    )
+                    .command_clicked()
+                {
+                    self.execute(AppCommand::ReopenEncoding);
+                    ui.close();
+                }
                 let can_undo = self.session.active().is_some_and(Document::can_undo);
                 if ui
                     .add_enabled(can_undo, Button::new("撤销"))
@@ -1029,6 +1039,7 @@ impl RuporaApp {
                         {
                             return;
                         }
+                        let mut reopen = false;
                         if self.recovery_error.is_none()
                             && let Some(doc) = self.session.active()
                         {
@@ -1057,10 +1068,35 @@ impl RuporaApp {
                                     detail.push('\n');
                                     detail.push_str(hint);
                                 }
+                                let full = if doc.path.is_some() {
+                                    let name = codecs::display_name(&doc.encoding);
+                                    if width >= 670. {
+                                        ui.label(caption(doc.line_ending.label()));
+                                        ui.add_space(6.);
+                                    }
+                                    let mode = if doc.encoding_override().is_some() {
+                                        "手动指定"
+                                    } else {
+                                        "自动识别"
+                                    };
+                                    let hint = format!("按编码重新打开 · {mode}为 {name}");
+                                    let encoding = ui
+                                        .add(Button::new(caption(name)).frame(false))
+                                        .on_hover_text(&hint);
+                                    ui.ctx().accesskit_node_builder(encoding.id, |node| {
+                                        node.set_label("按编码重新打开");
+                                        node.set_description(hint);
+                                    });
+                                    reopen = encoding.command_clicked();
+                                    ui.add_space(6.);
+                                    format!("{} 字符    {} 行", a.characters, a.lines)
+                                } else {
+                                    info
+                                };
                                 let stats = ui
                                     .add(
                                         egui::Label::new(caption(if width >= 670.0 {
-                                            &info
+                                            &full
                                         } else {
                                             &compact
                                         }))
@@ -1099,6 +1135,9 @@ impl RuporaApp {
                                     self.execute(AppCommand::GoToLine);
                                 }
                             }
+                        }
+                        if reopen {
+                            self.execute(AppCommand::ReopenEncoding);
                         }
                         ui.add(egui::Label::new(caption(&self.status)).truncate())
                             .on_hover_text(&self.status);

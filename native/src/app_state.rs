@@ -126,6 +126,7 @@ pub(crate) enum AppCommand {
     SaveAll,
     SaveAs,
     SaveAsUtf8,
+    ReopenEncoding,
     Undo,
     Redo,
     ExportHtml,

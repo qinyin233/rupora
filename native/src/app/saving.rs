@@ -263,6 +263,8 @@ impl RuporaApp {
         {
             return false;
         }
+        // The preview owns no edits. Never install it after the close decision.
+        self.codecs.cancel();
         if self.defer_exit_for_writes() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.request_repaint();

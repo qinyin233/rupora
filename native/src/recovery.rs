@@ -308,7 +308,7 @@ impl RecoveryStore {
                 path_native: path_native.as_ref(),
                 content: &document.content,
                 base_content: Some(&document.base_content),
-                encoding: Some(document.encoding),
+                encoding: Some(&document.encoding),
                 line_ending: Some(document.line_ending),
             };
             if encoder.append(&entry_ref)? {

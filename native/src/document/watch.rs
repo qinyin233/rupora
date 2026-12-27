@@ -27,6 +27,7 @@ pub(super) fn change_hint(
 pub(crate) struct FileCheck {
     path: PathBuf,
     token: SnapshotToken,
+    encoding: Option<TextEncoding>,
     fingerprint: Option<Arc<FileFingerprint>>,
     dirty: bool,
 }
@@ -49,6 +50,7 @@ impl FileCheck {
         Some(Self {
             path: document.path.clone()?,
             token: document.snapshot_token(),
+            encoding: document.encoding_override().cloned(),
             fingerprint: document.file_fingerprint.clone(),
             dirty: document.dirty,
         })
@@ -64,7 +66,9 @@ impl FileCheck {
             Ok(Some(change)) if self.dirty || change == Change::Missing => {
                 Observed::Conflict(change)
             }
-            Ok(Some(_)) => Observed::Reload(Document::read_replacement(&self.path).map(Box::new)),
+            Ok(Some(_)) => Observed::Reload(
+                Document::read_replacement(&self.path, self.encoding.as_ref()).map(Box::new),
+            ),
             Err(e) => Observed::Error(e),
         };
         Review {

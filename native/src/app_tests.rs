@@ -1,4 +1,6 @@
 //! Shell integration regressions: menus, file lifecycle and editor wiring.
+#[path = "app/codec_tests.rs"]
+mod codec_tests;
 #[path = "app/export_tests.rs"]
 mod export_tests;
 #[path = "app/image_tests.rs"]

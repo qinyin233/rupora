@@ -17,6 +17,7 @@ const COMMANDS: &[(&str, AppCommand)] = &[
     ("关闭当前文稿", AppCommand::CloseDocument),
     ("另存为", AppCommand::SaveAs),
     ("另存为 UTF-8…", AppCommand::SaveAsUtf8),
+    ("按编码重新打开…", AppCommand::ReopenEncoding),
     ("撤销", AppCommand::Undo),
     ("重做", AppCommand::Redo),
     ("查找", AppCommand::Find),

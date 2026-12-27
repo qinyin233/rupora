@@ -281,7 +281,7 @@ impl RuporaApp {
         selected
     }
 
-    fn install_open(&mut self, opened: OpenResult, foreground: bool) -> bool {
+    pub(super) fn install_open(&mut self, opened: OpenResult, foreground: bool) -> bool {
         let OpenResult {
             path,
             alias,
@@ -547,6 +547,14 @@ impl RuporaApp {
         let detail = format!("{}\n{error}", path.display());
         let dismiss = control(ui, AppIcon::Close, "忽略打开错误", "忽略本条错误").command_clicked();
         let retry = control(ui, AppIcon::Refresh, "重试打开文稿", "重试打开文稿").command_clicked();
+        if crate::document::codec::decode_issue(path, error).is_some()
+            && ui
+                .button("指定编码…")
+                .on_hover_text("选择编码并预览文稿")
+                .command_clicked()
+        {
+            self.pick_encoding(path.clone(), None, 0);
+        }
         progress_label(ui, &label, "失败", &detail, palette.accent);
         if (retry || dismiss)
             && let Some((path, _)) = self.opening.failures.pop_front()

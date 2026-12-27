@@ -22,6 +22,7 @@ use crate::{
     merge,
 };
 
+pub(crate) mod codec;
 pub(crate) mod loader;
 mod marks;
 pub(crate) mod saving;
@@ -109,6 +110,8 @@ pub enum TextEncoding {
     Utf8Bom,
     Utf16Le,
     Utf16Be,
+    Utf16LeNoBom,
+    Utf16BeNoBom,
     Legacy(&'static Encoding),
 }
 
@@ -119,6 +122,8 @@ impl TextEncoding {
             Self::Utf8Bom => "UTF-8 BOM",
             Self::Utf16Le => "UTF-16 LE",
             Self::Utf16Be => "UTF-16 BE",
+            Self::Utf16LeNoBom => "UTF-16 LE (无 BOM)",
+            Self::Utf16BeNoBom => "UTF-16 BE (无 BOM)",
             Self::Legacy(encoding) => encoding.name(),
         }
     }
@@ -170,6 +175,8 @@ pub struct Document {
     pub path: Option<PathBuf>,
     pub content: String,
     pub encoding: TextEncoding,
+    // Keep a manual decoder on this tab for disk checks and merges.
+    manual_encoding: bool,
     pub line_ending: LineEnding,
     pub dirty: bool,
     /// Last computed statistics; refresh after idle or explicitly when current
@@ -202,6 +209,7 @@ impl Document {
             analysis,
             content,
             encoding: TextEncoding::Utf8,
+            manual_encoding: false,
             line_ending: LineEnding::default(),
             dirty: false,
             untitled_id: id,
@@ -225,22 +233,26 @@ impl Document {
 
     fn open_canonical(path: &Path) -> Result<Self, String> {
         let lock = DocumentLock::acquire(path)?;
-        Self::open_with_lock(path, Some(lock))
+        Self::open_with_lock(path, Some(lock), None)
     }
 
-    fn open_unlocked(path: impl AsRef<Path>) -> Result<Self, String> {
+    fn open_unlocked(&self, path: impl AsRef<Path>) -> Result<Self, String> {
         let path = canonical_document_path(path.as_ref())?;
-        Self::open_with_lock(&path, None)
+        Self::open_with_lock(&path, None, self.encoding_override())
     }
 
-    fn open_with_lock(path: &Path, lock: Option<DocumentLock>) -> Result<Self, String> {
+    fn open_with_lock(
+        path: &Path,
+        lock: Option<DocumentLock>,
+        choice: Option<&TextEncoding>,
+    ) -> Result<Self, String> {
         let mut limit = MAX_DOCUMENT_BYTES;
         let FileText {
             content,
             line_ending,
             encoding,
             fingerprint: file_fingerprint,
-        } = read_text(path, &mut limit)?;
+        } = read_text_as(path, &mut limit, choice)?;
         let (block_index, analysis) = BlockIndex::for_document(&content);
         Ok(Self {
             id: next_document_id(),
@@ -250,6 +262,7 @@ impl Document {
             saved_content: content.clone(),
             content,
             encoding,
+            manual_encoding: choice.is_some(),
             line_ending,
             dirty: false,
             untitled_id: 0,
@@ -589,7 +602,7 @@ impl Document {
             .path
             .as_ref()
             .ok_or_else(|| "未命名文档没有外部版本".to_owned())?;
-        let external = Self::open_unlocked(path)?;
+        let external = self.open_unlocked(path)?;
         Ok(diffy::create_patch(&self.content, &external.content).to_string())
     }
 
@@ -598,14 +611,14 @@ impl Document {
             .path
             .clone()
             .ok_or_else(|| "未命名文档没有外部版本".to_owned())?;
-        let external = Self::open_unlocked(path)?;
+        let external = self.open_unlocked(path)?;
         Ok(self.merge_external_document(external))
     }
 
     pub fn relink_external(&mut self, path: PathBuf) -> Result<usize, String> {
         let path = canonical_document_path(&path)?;
         let new_lock = DocumentLock::acquire(&path)?;
-        let external = Self::open_unlocked(&path)?;
+        let external = self.open_unlocked(&path)?;
         self.path = Some(path);
         self.lock = Some(new_lock);
         Ok(self.merge_external_document(external))
@@ -678,6 +691,7 @@ impl Document {
         self.dirty = false;
         self.typing_group_open = false;
         if self.encoding != encoding {
+            self.manual_encoding = false;
             self.encoding = encoding;
             self.advance_revision();
         }
@@ -724,6 +738,7 @@ impl Document {
 
         self.path = Some(path);
         self.lock = Some(new_lock);
+        self.manual_encoding &= self.encoding == encoding;
         self.encoding = encoding;
         self.file_fingerprint = Some(written);
         self.saved_content.clone_from(&self.content);
@@ -738,12 +753,12 @@ impl Document {
             .path
             .clone()
             .ok_or_else(|| "未命名文档无法从磁盘重新加载".to_owned())?;
-        let reloaded = Self::read_replacement(&path)?;
+        let reloaded = Self::read_replacement(&path, self.encoding_override())?;
         self.install_reload(reloaded);
         Ok(())
     }
 
-    fn read_replacement(path: &Path) -> Result<Self, String> {
+    fn read_replacement(path: &Path, choice: Option<&TextEncoding>) -> Result<Self, String> {
         let canonical = canonical_document_path(path)?;
         // The existing lock belongs to this path. If a directory or leaf
         // was redirected, it does not authorize editing the new target.
@@ -753,7 +768,7 @@ impl Document {
                 path.display()
             ));
         }
-        Self::open_with_lock(&canonical, None)
+        Self::open_with_lock(&canonical, None, choice)
     }
 
     pub(crate) fn install_reload(&mut self, mut reloaded: Self) {
@@ -782,7 +797,7 @@ impl Document {
         };
 
         if path.exists() {
-            return match Self::open(&path) {
+            return match Self::open_for_recovery(&path, encoding) {
                 Ok(mut document) => {
                     if let Some(base_content) = base_content {
                         let merged =
@@ -1266,6 +1281,7 @@ fn recovered_copy(
 ) -> Document {
     let mut document = Document::untitled(untitled_id);
     document.encoding = recovery_encoding(encoding).unwrap_or(TextEncoding::Utf8);
+    document.manual_encoding = encoding.is_some_and(|label| label.starts_with(codec::MANUAL));
     document.line_ending = match line_ending {
         Some("CRLF") => LineEnding::CrLf,
         Some("CR") => LineEnding::Cr,
@@ -1277,11 +1293,14 @@ fn recovered_copy(
 }
 
 fn recovery_encoding(label: Option<&str>) -> Option<TextEncoding> {
-    match label? {
+    let label = label?;
+    match label.strip_prefix(codec::MANUAL).unwrap_or(label) {
         "UTF-8" => Some(TextEncoding::Utf8),
         "UTF-8 BOM" => Some(TextEncoding::Utf8Bom),
         "UTF-16 LE" => Some(TextEncoding::Utf16Le),
         "UTF-16 BE" => Some(TextEncoding::Utf16Be),
+        "UTF-16 LE (无 BOM)" => Some(TextEncoding::Utf16LeNoBom),
+        "UTF-16 BE (无 BOM)" => Some(TextEncoding::Utf16BeNoBom),
         label => Encoding::for_label(label.as_bytes()).map(TextEncoding::Legacy),
     }
 }
@@ -1295,27 +1314,31 @@ fn encode_text(text: &str, encoding: &TextEncoding) -> Result<Vec<u8>, String> {
             bytes.extend_from_slice(text.as_bytes());
             Ok(bytes)
         }
-        TextEncoding::Utf16Le => {
+        TextEncoding::Utf16Le
+        | TextEncoding::Utf16LeNoBom
+        | TextEncoding::Utf16Be
+        | TextEncoding::Utf16BeNoBom => {
+            use TextEncoding::*;
+            let le = matches!(encoding, Utf16Le | Utf16LeNoBom);
             let mut bytes = Vec::with_capacity(text.len() * 2 + 2);
-            bytes.extend_from_slice(&[0xff, 0xfe]);
-            for unit in text.encode_utf16() {
-                bytes.extend_from_slice(&unit.to_le_bytes());
+            if matches!(encoding, Utf16Le | Utf16Be) {
+                bytes.extend_from_slice(if le { &[0xff, 0xfe] } else { &[0xfe, 0xff] });
             }
-            Ok(bytes)
-        }
-        TextEncoding::Utf16Be => {
-            let mut bytes = Vec::with_capacity(text.len() * 2 + 2);
-            bytes.extend_from_slice(&[0xfe, 0xff]);
             for unit in text.encode_utf16() {
-                bytes.extend_from_slice(&unit.to_be_bytes());
+                let pair = if le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                };
+                bytes.extend_from_slice(&pair);
             }
             Ok(bytes)
         }
         TextEncoding::Legacy(encoding) => {
             let (bytes, _, had_errors) = encoding.encode(text);
-            if had_errors {
+            if had_errors || !codec::legacy_round_trips(encoding, &bytes, text) {
                 Err(format!(
-                    "文稿包含 {} 无法表示的字符。选择“另存为 UTF-8…”可保留这些内容。",
+                    "文稿包含 {} 无法无损保存的字符。选择“另存为 UTF-8…”可保留这些内容。",
                     encoding.name()
                 ))
             } else {
@@ -1377,12 +1400,20 @@ pub(crate) struct FileText {
 /// Share the on-disk decoding, size limit and version check with read-only
 /// searches. A failed decode still counts against the worker's I/O budget.
 pub(crate) fn read_text(path: &Path, remaining: &mut u64) -> Result<FileText, String> {
+    read_text_as(path, remaining, None)
+}
+
+fn read_text_as(
+    path: &Path,
+    remaining: &mut u64,
+    choice: Option<&TextEncoding>,
+) -> Result<FileText, String> {
     let bounded = read_regular_file_bounded(path, MAX_DOCUMENT_BYTES.min(*remaining))?
         .ok_or_else(|| format!("文档不存在：{}", path.display()))?;
     *remaining -= bounded.bytes.len() as u64;
     let fingerprint = fingerprint_from_metadata(&bounded.metadata, &bounded.bytes);
-    let decoded = decode_bytes(bounded.bytes)
-        .map_err(|error| format!("无法安全解码 {}：{error}", path.display()))?;
+    let decoded = codec::decode_as(bounded.bytes, choice)
+        .map_err(|error| format!("{}{error}", codec::decode_prefix(path)))?;
     let (content, line_ending) = normalize_document(Cow::Owned(decoded.text));
     Ok(FileText {
         content,
