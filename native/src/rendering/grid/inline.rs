@@ -26,37 +26,15 @@ pub(crate) struct InlineOutput {
 impl<'a> ActiveCell<'a> {
     pub(in crate::rendering) fn at(
         grid: &'a Table,
+        source: &str,
         bytes: Range<usize>,
         omitted_column: Option<usize>,
         owner: (u64, BlockId),
         palette: AppPalette,
     ) -> Option<Self> {
-        let model = &grid.model;
-        let index = model.cells.partition_point(|c| c.source.end < bytes.start);
-        if let Some(column) = omitted_column {
-            let columns = model.columns.len();
-            let target = index / columns * columns + column;
-            if let Some(cell) = model.cells.get(target)
-                && cell.omitted
-                && cell.source == bytes
-            {
-                return Some(Self {
-                    grid,
-                    index: target,
-                    owner,
-                    palette,
-                });
-            }
-        }
-        let cell = model.cells.get(index)?;
-        if cell.omitted
-            || bytes.start < cell.source.start
-            || bytes.end > cell.source.end
-            || model.projection.visual_char_for_source_byte(bytes.start) < cell.visual.start
-            || model.projection.visual_char_for_source_byte(bytes.end) > cell.visual.end
-        {
-            return None;
-        }
+        let index = grid
+            .model
+            .active_cell_index(source, bytes, omitted_column)?;
         Some(Self {
             grid,
             index,
@@ -71,6 +49,15 @@ impl<'a> ActiveCell<'a> {
 
     pub(crate) fn omitted(&self) -> bool {
         self.cell().omitted
+    }
+
+    pub(crate) fn visual_range(&self, source: &str, selection: Range<usize>) -> Range<usize> {
+        let span = &self.cell().visual;
+        if span.is_empty() {
+            return span.clone();
+        }
+        let visual = self.projection().visual_char_range(source, selection);
+        visual.start.clamp(span.start, span.end)..visual.end.clamp(span.start, span.end)
     }
 
     pub(crate) fn apply_edit(

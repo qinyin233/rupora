@@ -920,12 +920,9 @@ impl EditorSurface {
                                                     projection.apply_edit(source, edited, selection)
                                                 }
                                             };
-                                            let to_visual = |selection| {
-                                                if active_cell.as_ref().is_some_and(|cell| cell.omitted()) {
-                                                    cell_offset..cell_offset
-                                                } else {
-                                                    projection.visual_char_range(&original_block, selection)
-                                                }
+                                            let to_visual = |selection| match &active_cell {
+                                                Some(cell) => cell.visual_range(&original_block, selection),
+                                                None => projection.visual_char_range(&original_block, selection),
                                             };
                                             let mut visual_content =
                                                 ime_visual_content.map_or_else(|| Cow::Borrowed(projection.text()), Cow::Owned);

@@ -56,7 +56,8 @@ impl ProjectedTable {
             return None;
         }
         let mut capture = TableCapture::default();
-        let projection = VisualProjection::project(source, None, references, Some(&mut capture));
+        let mut projection =
+            VisualProjection::project(source, None, references, Some(&mut capture));
         let TableCapture { columns, mut cells } = capture;
         if columns.is_empty()
             || cells.is_empty()
@@ -79,11 +80,73 @@ impl ProjectedTable {
                 cell.omitted = true;
             }
         }
+        // The ordinary projection makes trailing whitespace editable. On
+        // the grid, spaces after a closing pipe must not move the insertion
+        // point outside the final cell. Preserve the parsed row and padding.
+        let last = cells.last()?;
+        if !last.visual.is_empty() {
+            let boundary = &mut projection.source_boundaries[last.visual.end];
+            *boundary = (*boundary).min(last.source.end);
+        }
         Some(Self {
             projection,
             columns,
             cells,
         })
+    }
+
+    // A source cursor may be on padding or just outside a row delimiter,
+    // e.g. after applying the table dialog. Keep these positions in the
+    // visible cell. Never redirect a selection or skip over extra GFM data.
+    pub(crate) fn active_cell_index(
+        &self,
+        source: &str,
+        bytes: Range<usize>,
+        omitted_column: Option<usize>,
+    ) -> Option<usize> {
+        let at = bytes.start;
+        let index = self.cells.partition_point(|c| c.source.end < at);
+        let columns = self.columns.len();
+        if let Some(column) = omitted_column {
+            let target = index / columns * columns + column;
+            if let Some(cell) = self.cells.get(target)
+                && cell.omitted
+                && cell.source == bytes
+            {
+                return Some(target);
+            }
+        }
+        if let Some(cell) = self.cells.get(index)
+            && !cell.omitted
+            && at >= cell.source.start
+            && bytes.end <= cell.source.end
+        {
+            return (bytes.is_empty()
+                || self.projection.visual_char_for_source_byte(at) >= cell.visual.start
+                    && self.projection.visual_char_for_source_byte(bytes.end) <= cell.visual.end)
+                .then_some(index);
+        }
+        if !bytes.is_empty() {
+            return None;
+        }
+        if let Some(cell) = self.cells.get(index) {
+            if cell.omitted && cell.source.start == at && source.get(..at)?.ends_with('|') {
+                return Some(index);
+            }
+            if index.is_multiple_of(columns) && source.get(at..cell.source.start) == Some("|") {
+                return Some(index);
+            }
+        }
+        if !index.is_multiple_of(columns) || index == 0 {
+            return None;
+        }
+        let previous = &self.cells[index - 1];
+        let padding = source.get(previous.source.end..at)?.strip_prefix('|')?;
+        let rest = source.get(at..)?.trim_start_matches([' ', '\t']);
+        (!previous.omitted
+            && padding.bytes().all(|b| matches!(b, b' ' | b'\t'))
+            && (rest.is_empty() || rest.starts_with(['\r', '\n'])))
+        .then_some(index - 1)
     }
 
     pub(crate) fn text(&self, cell: &ProjectedCell) -> &str {
@@ -354,6 +417,27 @@ mod tests {
         let count = failures.len();
         failures.truncate(12);
         assert_eq!(count, 0, "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn grid_edges_do_not_capture_selections_dividers_or_ignored_columns() {
+        let source =
+            "| 甲 | 乙 |\r\n| --- | --- |\r\n| 中 | 字 |  \r\n| 一 |\r\n| 多 | 列 | 隐藏 |";
+        let model = ProjectedTable::parse(source, Default::default()).unwrap();
+        let at = |pos| model.active_cell_index(source, pos..pos, None);
+        assert_eq!(at(0), Some(0));
+        assert_eq!(at(source.find('\r').unwrap()), Some(1));
+        assert_eq!(at(source.find("---").unwrap()), None);
+        let row = source.find("| 中").unwrap();
+        assert_eq!(at(row), Some(2));
+        let end = source.find("  \r\n").unwrap();
+        for offset in 0..=2 {
+            assert_eq!(at(end + offset), Some(3));
+        }
+        assert_eq!(model.active_cell_index(source, row..end, None), None);
+        assert_eq!(at(source.find("\r\n| 多").unwrap()), Some(5));
+        assert_eq!(at(source.find(" 隐藏").unwrap()), None);
+        assert_eq!(at(source.len()), None);
     }
 
     #[test]

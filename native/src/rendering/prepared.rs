@@ -308,6 +308,7 @@ impl PreparedBlock<'_> {
             char_to_byte(self.source, selection.start)..char_to_byte(self.source, selection.end);
         grid::ActiveCell::at(
             grid,
+            self.source,
             bytes,
             omitted_column,
             (self.key.document_id, self.key.block_id),

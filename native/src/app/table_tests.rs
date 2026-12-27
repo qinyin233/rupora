@@ -171,6 +171,41 @@ fn inserting_a_table_at_an_existing_newline_keeps_both_adjacent_paragraphs_outsi
 }
 
 #[test]
+fn row_edges_can_navigate_and_keep_paragraphs_outside_the_grid() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    let source = "前言\n\n| 左 | 右 |\n| --- | --- |\n| 甲 | 乙 |\n| 丙 | 丁 |\n\n后文";
+    let ctx = document(&mut app, source, ViewMode::Hybrid);
+    let draw = |app: &mut RuporaApp, events| {
+        shortcut_editor_frame(app, &ctx, events);
+        drain_ordered_input(app, &ctx);
+    };
+    for (boundary, movement, original, expected) in [
+        ("| 甲", Key::ArrowRight, "甲", "甲6"),
+        ("\n| 丙", Key::Tab, "丙", "6丙"),
+        ("\n\n后文", Key::Enter, "后文", "6后文"),
+    ] {
+        let at = source[..source.find(boundary).unwrap()].chars().count();
+        app.queue_editor_selection(at..at);
+        draw(&mut app, vec![]);
+        draw(
+            &mut app,
+            vec![
+                key(movement, Modifiers::NONE),
+                egui::Event::Text("6".into()),
+            ],
+        );
+        assert_eq!(
+            app.session[0].content,
+            source.replace(original, expected),
+            "{boundary:?}"
+        );
+        app.undo_active();
+        assert_eq!(app.session[0].content, source);
+    }
+}
+
+#[test]
 fn applying_an_untouched_table_preserves_original_whitespace_revision_and_history() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = isolated_app(dir.path());
@@ -556,6 +591,87 @@ fn clicking_padding_in_a_link_cell_does_not_open_the_link() {
         app.active_selection(0).start < source[..source.find("# Jump").unwrap()].chars().count()
     );
     assert_eq!(app.state.view_mode, ViewMode::Preview);
+}
+
+#[test]
+fn structural_table_carets_keep_ime_and_literal_pipes_inside_the_visible_row() {
+    for (row, expected, suffix) in [
+        ("| 湖 | 尾 |", "| 湖 | 尾中\\| |", "\n| 旁 | 行 |"),
+        ("| 湖 | **尾🙂** |", "| 湖 | **尾🙂中\\|** |", ""),
+        ("| 湖 | 尾 |   ", "| 湖 | 尾中\\| |   ", ""),
+        ("| 湖 ||", "| 湖 |中\\||", "\n| 旁 | 行 |"),
+        ("| 湖 |  |", "| 湖 | 中\\| |", ""),
+    ] {
+        let prefix = "前文🙂\n\n| 左 | 右 |\n| --- | --- |\n";
+        let source = format!("{prefix}{row}{suffix}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(dir.path());
+        let ctx = document(&mut app, &source, ViewMode::Hybrid);
+        let draw = |app: &mut RuporaApp, events| {
+            shortcut_editor_frame(app, &ctx, events);
+            drain_ordered_input(app, &ctx);
+        };
+        let at = prefix.chars().count() + row.chars().count();
+        app.queue_editor_selection(at..at);
+        draw(&mut app, vec![]);
+        draw(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "zhong".into(),
+                active_range_chars: Some(0..5),
+            })],
+        );
+        assert_eq!(app.session[0].content, source);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("中".into())),
+                egui::Event::Text("|".into()),
+            ],
+        );
+        assert_eq!(
+            app.session[0].content,
+            format!("{prefix}{expected}{suffix}"),
+            "{row:?}"
+        );
+    }
+}
+
+#[test]
+fn newly_inserted_table_accepts_typing_in_the_last_visible_cell_after_switch_and_redo() {
+    for redo in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(dir.path());
+        let source = "湖岸🙂\n";
+        let ctx = document(&mut app, source, ViewMode::Split);
+        let draw = |app: &mut RuporaApp, events| {
+            shortcut_editor_frame(app, &ctx, events);
+            drain_ordered_input(app, &ctx);
+        };
+        let end = source.chars().count();
+        app.queue_editor_selection(end..end);
+        draw(&mut app, vec![]);
+        app.open_table_editor();
+        app.table_editor.as_mut().unwrap().table.rows[0][0] = "中".into();
+        app.apply_table_editor();
+        let inserted = app.session[0].content.clone();
+        assert_eq!(app.active_selection(0).end, inserted.chars().count());
+        app.execute(AppCommand::SetView(ViewMode::Hybrid));
+        draw(&mut app, vec![]);
+        if redo {
+            app.undo_active();
+            draw(&mut app, vec![]);
+            assert_eq!(app.session[0].content, source);
+            app.redo_active();
+            draw(&mut app, vec![]);
+        }
+        draw(&mut app, vec![egui::Event::Text("5".into())]);
+        let result = &app.session[0].content;
+        let table = table::find_table(result, result.find("列 1").unwrap()).unwrap();
+        assert_eq!(table.rows[1], ["", "5"], "{redo} {result:?}");
+        app.undo_active();
+        assert_eq!(app.session[0].content, inserted);
+    }
 }
 
 #[test]
