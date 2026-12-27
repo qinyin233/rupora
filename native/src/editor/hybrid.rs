@@ -60,8 +60,9 @@ impl EditorSurface {
         self.source_ime_session = None;
         egui::text_edit::TextEditState::default().store(ui.ctx(), editor_id);
         if let Some(cursor) = self.editor_cursor {
-            let start = cursor_range_to_char_range(cursor).start;
-            self.queue_editor_selection(start..start);
+            // Preserve both ends. The next candidate must still replace the
+            // selection, and Shift+Arrow must extend from the original anchor.
+            self.select_cursor(cursor);
         }
         ui.input_mut(|input| {
             input.events.drain(..=cancel);

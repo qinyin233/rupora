@@ -70,6 +70,87 @@ fn with_directed_selection(mut check: impl FnMut(&mut RuporaApp, &Context)) {
 }
 
 #[test]
+fn cancelling_preedit_restores_the_anchor_and_does_not_add_undo() {
+    for clear in [
+        egui::ImeEvent::Preedit {
+            text: String::new(),
+            active_range_chars: None,
+        },
+        egui::ImeEvent::Commit(String::new()),
+    ] {
+        with_directed_selection(|app, ctx| {
+            let token = app.session[0].snapshot_token();
+            send(
+                app,
+                ctx,
+                vec![Event::Ime(egui::ImeEvent::Preedit {
+                    text: "z".into(),
+                    active_range_chars: Some(0..1),
+                })],
+            );
+            assert!(app.editor_surface.composing());
+            send(app, ctx, vec![Event::Ime(clear.clone())]);
+            assert!(!app.editor_surface.composing());
+            assert_eq!(app.session[0].snapshot_token(), token);
+            assert!(!app.session[0].can_undo());
+        });
+    }
+}
+
+#[test]
+fn cancelled_chinese_preedit_leaves_a_styled_selection_for_the_next_candidate() {
+    let original = "# 湖岸记\n\nA**中文**🙂B\n\n甲🙂\n乙\n";
+    let at = original.split_once('中').unwrap().0.chars().count();
+    let preedit = |text: &str| {
+        Event::Ime(egui::ImeEvent::Preedit {
+            text: text.to_owned(),
+            active_range_chars: None,
+        })
+    };
+    for mode in [ViewMode::Hybrid, ViewMode::Edit, ViewMode::Split] {
+        for batched in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut app = isolated_app(tmp.path());
+            app.state.view_mode = mode;
+            let path = tmp.path().join("湖岸.md");
+            fs::write(&path, original).unwrap();
+            assert!(app.open_paths_now([path]));
+            let ctx = context();
+            app.queue_editor_selection(at..at + 1);
+            send(&mut app, &ctx, vec![]);
+            send(&mut app, &ctx, vec![preedit("z")]);
+            assert!(app.editor_surface.composing());
+            let events = vec![
+                preedit(""),
+                preedit("xin"),
+                preedit(""),
+                Event::Ime(egui::ImeEvent::Commit("新".into())),
+            ];
+            if batched {
+                send(&mut app, &ctx, events);
+            } else {
+                for event in events {
+                    send(&mut app, &ctx, vec![event]);
+                    send(&mut app, &ctx, vec![]);
+                }
+            }
+            assert_eq!(
+                app.session[0].content,
+                original.replace('中', "新"),
+                "{mode:?} batched={batched}"
+            );
+            assert!(!app.editor_surface.composing());
+            app.undo_active();
+            assert_eq!(app.session[0].content, original);
+            assert_eq!(app.active_selection(0), at..at + 1);
+            assert!(!app.session[0].can_undo());
+            app.redo_active();
+            assert_eq!(app.session[0].content, original.replace('中', "新"));
+        }
+    }
+}
+
+#[test]
 fn selection_direction_after_undoing_an_ime_commit() {
     with_directed_selection(|app, ctx| {
         send(

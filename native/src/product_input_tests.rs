@@ -52,7 +52,7 @@ fn selected_line_end_unicode_input_keeps_history_and_follow_up() {
 fn source_ime_preedit_preserves_document_and_cancelled_selection() {
     for selection in [1..1, 1..3] {
         let directory = tempfile::tempdir().unwrap();
-        let mut app = app_at(directory.path(), "A中文🙂B", selection);
+        let mut app = app_at(directory.path(), "A中文🙂B", selection.clone());
         let ctx = Context::default();
         frame(&mut app, &ctx, false, vec![]);
         let token = app.session[0].snapshot_token();
@@ -79,7 +79,12 @@ fn source_ime_preedit_preserves_document_and_cancelled_selection() {
                 egui::Event::Text("末".into()),
             ],
         );
-        assert_eq!(app.session[0].content, "A末中文🙂B");
+        let expected = if selection.is_empty() {
+            "A末中文🙂B"
+        } else {
+            "A末🙂B"
+        };
+        assert_eq!(app.session[0].content, expected);
         app.undo_active();
         assert_eq!(app.session[0].content, "A中文🙂B");
     }
@@ -1576,7 +1581,11 @@ fn ime_cancel_preserves_following_input_and_history() {
                         frame(&mut app, &ctx, true, vec![event]);
                     }
                 }
-                let expected = "A🙂\n\n新中文B";
+                let expected = if selection.is_empty() {
+                    "A🙂\n\n新中文B"
+                } else {
+                    "A🙂\n\n新B"
+                };
                 assert_eq!(
                     app.session[0].content, expected,
                     "batched={batched}, selection={selection:?}"
