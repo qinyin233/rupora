@@ -64,6 +64,8 @@ mod shortcuts;
 mod startup;
 mod tables;
 mod trail;
+#[cfg(any(windows, test))]
+mod window;
 use shortcuts::event_matches_shortcut;
 #[cfg(test)]
 use shortcuts::parse_shortcut;
@@ -361,6 +363,9 @@ pub struct RuporaApp {
 }
 
 impl RuporaApp {
+    /// Preferred minimum client size in logical points.
+    pub const MIN_WINDOW_SIZE: [f32; 2] = [820.0, 560.0];
+
     pub fn new(creation_context: &CreationContext<'_>) -> Self {
         let startup_files = std::env::args_os()
             .skip(1)
@@ -2300,6 +2305,10 @@ impl eframe::App for RuporaApp {
     }
 
     fn logic(&mut self, ctx: &Context, _frame: &mut Frame) {
+        #[cfg(windows)]
+        if ctx.cumulative_pass_nr() == 0 {
+            window::place(ctx, _frame);
+        }
         if self.startup.is_some() {
             self.poll_recovery(ctx);
             return;
