@@ -39,6 +39,8 @@ pub(crate) struct ExternalResolutionResult {
 pub(crate) struct ExternalChanges {
     conflicts: HashMap<u64, Change>,
     reported_errors: HashMap<u64, String>,
+    // A failed save supersedes both queued results and partial disk reads.
+    restart: HashSet<u64>,
     last_scan: Instant,
     reader: Option<reader::Reader>,
 }
@@ -48,6 +50,7 @@ impl ExternalChanges {
         Self {
             conflicts: HashMap::new(),
             reported_errors: HashMap::new(),
+            restart: HashSet::new(),
             last_scan: now,
             reader: None,
         }
@@ -82,6 +85,7 @@ impl ExternalChanges {
     }
 
     pub fn mark_save_conflict(&mut self, document_id: u64, exists: bool) {
+        self.restart.insert(document_id);
         self.conflicts.insert(
             document_id,
             if exists {
@@ -94,6 +98,7 @@ impl ExternalChanges {
 
     /// Call after a document is closed or saved, including a successful Save As.
     pub fn forget(&mut self, document_id: u64) {
+        self.restart.remove(&document_id);
         self.conflicts.remove(&document_id);
         self.reported_errors.remove(&document_id);
     }
@@ -130,12 +135,18 @@ impl ExternalChanges {
                 .collect::<HashSet<_>>();
             self.conflicts.retain(|id, _| tracked.contains(id));
             self.reported_errors.retain(|id, _| tracked.contains(id));
+            self.restart.retain(|id| tracked.contains(id));
         }
         let mut events = Vec::new();
         if let Some(mut reader) = self.reader.take_if(|reader| reader.busy) {
             for _ in 0..MAX_RESULTS_PER_FRAME {
                 match reader.poll() {
-                    Ok(Some(review)) if saving(review.check.id()) => continue,
+                    Ok(Some(review))
+                        if saving(review.check.id())
+                            || self.restart.contains(&review.check.id()) =>
+                    {
+                        continue;
+                    }
                     Ok(Some(review)) => self.apply(session, review, &mut events),
                     Ok(None) => break,
                     Err(error) => {
@@ -171,7 +182,11 @@ impl ExternalChanges {
                 // Previously reported errors and conflicts also need a
                 // notification when the file returns to its saved state.
                 let tracked = self.has_conflict(id) || self.reported_errors.contains_key(&id);
-                (check, tracked)
+                reader::Scan {
+                    check,
+                    tracked,
+                    restart: self.restart.remove(&id),
+                }
             })
             .collect();
         if batch.is_empty() {
@@ -205,6 +220,10 @@ impl ExternalChanges {
         };
         match observed {
             Observed::Unchanged => self.forget(document_id),
+            Observed::Touched(modified) => {
+                document.refresh_file_time(modified);
+                self.forget(document_id);
+            }
             Observed::Conflict(change) => {
                 if change == Change::Missing && !document.dirty {
                     self.record_error(
@@ -333,6 +352,8 @@ mod tests {
             .unwrap()
             .inspect()
     }
+
+    mod content;
 
     #[test]
     fn in_flight_reload_becomes_a_conflict_if_the_user_edited_the_tab() {
@@ -507,7 +528,8 @@ mod tests {
         let other = directory.path().join("other.md");
         let mut session = DocumentSession::default();
         let id = open(&mut session, &path, "original");
-        fs::write(&other, "different file").unwrap();
+        // A redirect is a conflict even with matching length and bytes.
+        fs::write(&other, "original").unwrap();
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&other, &path).unwrap();
         let now = Instant::now();

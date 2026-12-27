@@ -946,16 +946,8 @@ impl Document {
     }
 
     fn read_replacement(path: &Path, choice: Option<&TextEncoding>) -> Result<Self, String> {
-        let canonical = canonical_document_path(path)?;
-        // The existing lock belongs to this path. If a directory or leaf
-        // was redirected, it does not authorize editing the new target.
-        if canonical != path {
-            return Err(format!(
-                "文档路径已指向其他文件，请重新关联：{}",
-                path.display()
-            ));
-        }
-        Self::open_with_lock(&canonical, None, choice)
+        check_document_path(path)?;
+        Self::open_with_lock(path, None, choice)
     }
 
     pub(crate) fn install_reload(&mut self, mut reloaded: Self) {
@@ -1041,6 +1033,19 @@ impl Drop for DocumentLock {
 
 fn next_document_id() -> u64 {
     NEXT_DOCUMENT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn check_document_path(path: &Path) -> Result<(), String> {
+    let canonical = canonical_document_path(path)?;
+    // The existing lock belongs to this path. If a directory or leaf
+    // was redirected, it does not authorize editing the new target.
+    if canonical != path {
+        return Err(format!(
+            "文档路径已指向其他文件，请重新关联：{}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn canonical_document_path(path: &Path) -> Result<PathBuf, String> {
@@ -1229,7 +1234,7 @@ pub(crate) fn absolute_path_identity(path: &Path) -> PathBuf {
 pub(crate) struct FileFingerprint {
     modified: Option<SystemTime>,
     length: u64,
-    content_hash: u64,
+    blocks: Box<[u64]>,
 }
 
 #[derive(Clone, Debug)]
@@ -1599,27 +1604,30 @@ fn fingerprint(path: &Path) -> Result<Option<FileFingerprint>, String> {
     )))
 }
 
-fn fingerprint_from_bytes(path: &Path, bytes: &[u8]) -> FileFingerprint {
-    let metadata = fs::metadata(path).ok();
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    FileFingerprint {
-        modified: metadata
-            .as_ref()
-            .and_then(|metadata| metadata.modified().ok()),
-        length: bytes.len() as u64,
-        content_hash: hasher.finish(),
+impl FileFingerprint {
+    // Keep one hash per block so the background reader can compare a bounded
+    // range. Explicit saves still compare the complete on-disk fingerprint.
+    fn new(modified: Option<SystemTime>, bytes: &[u8]) -> Self {
+        Self {
+            modified,
+            length: bytes.len() as u64,
+            blocks: bytes.chunks(watch::BLOCK_BYTES).map(block_hash).collect(),
+        }
     }
 }
 
-fn fingerprint_from_metadata(metadata: &fs::Metadata, bytes: &[u8]) -> FileFingerprint {
+fn block_hash(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
-    FileFingerprint {
-        modified: metadata.modified().ok(),
-        length: bytes.len() as u64,
-        content_hash: hasher.finish(),
-    }
+    hasher.finish()
+}
+
+fn fingerprint_from_bytes(path: &Path, bytes: &[u8]) -> FileFingerprint {
+    FileFingerprint::new(fs::metadata(path).and_then(|m| m.modified()).ok(), bytes)
+}
+
+fn fingerprint_from_metadata(metadata: &fs::Metadata, bytes: &[u8]) -> FileFingerprint {
+    FileFingerprint::new(metadata.modified().ok(), bytes)
 }
 
 fn text_hash(text: &str) -> u64 {

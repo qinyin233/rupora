@@ -7,23 +7,53 @@ pub(crate) enum Change {
     Missing,
 }
 
+mod content;
+
+pub(super) use content::BLOCK_BYTES;
+use content::Comparison;
+pub(crate) use content::ContentChecks;
+
+fn metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("无法检查 {}：{error}", path.display())),
+    }
+}
+
 pub(super) fn change_hint(
     path: &Path,
     expected: Option<&FileFingerprint>,
     awaiting_review: bool,
 ) -> Result<Option<Change>, String> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((awaiting_review || expected.is_some()).then_some(Change::Missing));
-        }
-        Err(error) => return Err(format!("无法检查 {}：{error}", path.display())),
+    Ok(classify(
+        metadata(path)?.as_ref(),
+        expected,
+        awaiting_review,
+    ))
+}
+
+fn classify(
+    metadata: Option<&fs::Metadata>,
+    expected: Option<&FileFingerprint>,
+    awaiting_review: bool,
+) -> Option<Change> {
+    let Some(metadata) = metadata else {
+        return (awaiting_review || expected.is_some()).then_some(Change::Missing);
     };
     let changed = awaiting_review
         || expected.is_none_or(|saved| {
             metadata.len() != saved.length || metadata.modified().ok() != saved.modified
         });
-    Ok(changed.then_some(Change::Modified))
+    changed.then_some(Change::Modified)
+}
+
+impl Document {
+    pub(crate) fn refresh_file_time(&mut self, modified: Option<SystemTime>) {
+        if let Some(saved) = self.file_fingerprint.as_mut() {
+            Arc::make_mut(saved).modified = modified;
+        }
+    }
 }
 
 pub(crate) struct FileCheck {
@@ -37,6 +67,7 @@ pub(crate) struct FileCheck {
 
 pub(crate) enum Observed {
     Unchanged,
+    Touched(Option<SystemTime>),
     Conflict(Change),
     Reload(Result<Box<Document>, String>),
     Error(String),
@@ -64,25 +95,61 @@ impl FileCheck {
         self.token.document_id()
     }
 
+    #[cfg(test)]
     pub fn inspect(self) -> Review {
-        let observed = match change_hint(
-            &self.path,
-            self.fingerprint.as_deref(),
-            self.awaiting_review,
-        ) {
-            Ok(None) => Observed::Unchanged,
-            Ok(Some(change)) if self.dirty || self.awaiting_review || change == Change::Missing => {
-                Observed::Conflict(change)
+        let mut checks = ContentChecks::default();
+        checks.begin_batch();
+        self.inspect_with(&mut checks)
+            .expect("test check fits one batch")
+    }
+
+    pub fn inspect_with(self, checks: &mut ContentChecks) -> Option<Review> {
+        let observed = match self.observe(checks) {
+            Ok(result) => result?,
+            Err(error) => {
+                checks.forget(self.id());
+                Observed::Error(error)
             }
-            Ok(Some(_)) => Observed::Reload(
-                Document::read_replacement(&self.path, self.encoding.as_ref()).map(Box::new),
-            ),
-            Err(e) => Observed::Error(e),
         };
-        Review {
+        Some(Review {
             check: self,
             observed,
+        })
+    }
+
+    fn observe(&self, checks: &mut ContentChecks) -> Result<Option<Observed>, String> {
+        let metadata = metadata(&self.path)?;
+        let mut change = classify(
+            metadata.as_ref(),
+            self.fingerprint.as_deref(),
+            self.awaiting_review,
+        );
+        if !self.awaiting_review
+            && let (Some(info), Some(saved)) = (metadata.as_ref(), self.fingerprint.as_ref())
+            && info.len() == saved.length
+        {
+            let modified = info.modified().ok();
+            match checks.compare(self, saved, modified) {
+                Err(error) => return Ok(Some(Observed::Reload(Err(error)))),
+                Ok(Comparison::Pending) => return Ok(None),
+                Ok(Comparison::Different) => change = Some(Change::Modified),
+                Ok(Comparison::Same) if modified != saved.modified => {
+                    return Ok(Some(Observed::Touched(modified)));
+                }
+                Ok(Comparison::Same) => {}
+            }
+        } else {
+            checks.forget(self.id());
         }
+        Ok(Some(match change {
+            None => Observed::Unchanged,
+            Some(change) if self.dirty || self.awaiting_review || change == Change::Missing => {
+                Observed::Conflict(change)
+            }
+            Some(_) => Observed::Reload(
+                Document::read_replacement(&self.path, self.encoding.as_ref()).map(Box::new),
+            ),
+        }))
     }
 }
 

@@ -514,6 +514,14 @@ fn save_detects_a_same_length_rewrite_with_the_original_timestamp() {
         app.recovery_store.load().unwrap()[0].content,
         submitted.text()
     );
+    // A metadata-only poll must not dismiss a confirmed save conflict.
+    let now = Instant::now();
+    for round in 1..=3 {
+        app.external_changes
+            .scan(&mut app.session, now + Duration::from_secs(3 * round));
+        assert!(app.external_changes.has_conflict(app.session[0].id()));
+    }
+    assert_eq!(app.session[0].snapshot(), submitted);
 }
 
 #[test]

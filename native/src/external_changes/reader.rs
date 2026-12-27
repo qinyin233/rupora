@@ -2,12 +2,19 @@
 //! channel prevents a burst of external writes from staging an entire
 //! second copy of every open document.
 use super::{FileCheck, Observed, Review};
+use crate::document::watch::ContentChecks;
 use std::{
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
 };
 
-type Batch = Vec<(FileCheck, bool)>;
+pub(super) struct Scan {
+    pub check: FileCheck,
+    pub tracked: bool,
+    pub restart: bool,
+}
+
+type Batch = Vec<Scan>;
 
 pub(super) struct Reader {
     requests: Sender<Batch>,
@@ -22,9 +29,25 @@ impl Reader {
         thread::Builder::new()
             .name("rupora-watch".into())
             .spawn(move || {
-                while let Ok(batch) = work.recv() {
-                    for (check, tracked) in batch {
-                        let review = check.inspect();
+                let mut checks = ContentChecks::default();
+                while let Ok(mut batch) = work.recv() {
+                    if let Some(id) = checks.begin_batch()
+                        && let Some(start) = batch.iter().position(|scan| scan.check.id() == id)
+                    {
+                        batch.rotate_left(start);
+                    }
+                    for Scan {
+                        check,
+                        tracked,
+                        restart,
+                    } in batch
+                    {
+                        if restart {
+                            checks.forget(check.id());
+                        }
+                        let Some(review) = check.inspect_with(&mut checks) else {
+                            continue;
+                        };
                         if !tracked && matches!(review.observed, Observed::Unchanged) {
                             continue;
                         }
