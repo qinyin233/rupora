@@ -40,6 +40,13 @@ pub(crate) struct LinkDraft {
     original: Option<Inline>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Apply,
+    Remove,
+    InsertPlaceholder,
+}
+
 impl LinkDraft {
     pub fn open(
         document: &mut Document,
@@ -125,15 +132,49 @@ impl LinkDraft {
         document: &mut Document,
         remove: bool,
     ) -> Result<Range<usize>, &'static str> {
+        self.change(
+            document,
+            if remove {
+                Change::Remove
+            } else {
+                Change::Apply
+            },
+        )
+    }
+
+    // Reuse the parsed block and the dialog's validation of the resulting
+    // Markdown. Only a new shortcut placeholder may have an incomplete URL.
+    pub fn insert_placeholder(
+        &self,
+        document: &mut Document,
+    ) -> Result<Range<usize>, &'static str> {
+        if self.existing() {
+            return Err(UNSUPPORTED);
+        }
+        self.change(document, Change::InsertPlaceholder)
+    }
+
+    fn change(
+        &self,
+        document: &mut Document,
+        change: Change,
+    ) -> Result<Range<usize>, &'static str> {
         if document.snapshot_token() != self.token {
             return Err(STALE);
         }
         let block = document.content.get(self.block.clone()).ok_or(STALE)?;
         let raw = block.get(self.target.clone()).ok_or(STALE)?;
-        let destination = self.destination.trim();
-        if !remove {
+        let remove = change == Change::Remove;
+        let quick = change == Change::InsertPlaceholder;
+        let destination = if quick {
+            "https://"
+        } else {
+            self.destination.trim()
+        };
+        if change == Change::Apply {
             self.validate()?;
         }
+        let mut placeholder = None;
         let mut updated = block.to_owned();
         let inserted = if let Some(old) = &self.original {
             let replacement = if remove {
@@ -149,9 +190,17 @@ impl LinkDraft {
         } else if remove {
             return Err(UNSUPPORTED);
         } else {
-            let label = self.label_source(destination);
+            let label = if quick {
+                escape_selected_link_label(&self.label)
+            } else {
+                self.label_source(destination)
+            };
             let suffix = format!("{}{}", url_source(destination), self.title_source());
-            insert(&mut updated, self.target.clone(), &label, &suffix).link
+            let placed = insert(&mut updated, self.target.clone(), &label, &suffix);
+            if quick {
+                placeholder = Some(placed.label);
+            }
+            placed.link
         };
         if inserted.len() > MAX_BYTES {
             return Err(TOO_LONG);
@@ -178,15 +227,17 @@ impl LinkDraft {
         }
         let mut output = document.content.clone();
         output.replace_range(self.block.clone(), &updated);
-        let after = if remove {
-            byte_range_to_char_range(
-                &output,
-                self.block.start + inserted.start..self.block.start + inserted.end,
-            )
-        } else {
-            let end = output[..self.block.start + inserted.end].chars().count();
-            end..end
-        };
+        let selected = placeholder.unwrap_or_else(|| {
+            if remove {
+                inserted.clone()
+            } else {
+                inserted.end..inserted.end
+            }
+        });
+        let after = byte_range_to_char_range(
+            &output,
+            self.block.start + selected.start..self.block.start + selected.end,
+        );
         document.commit_edit(
             EditKind::Format,
             self.selection.clone(),
@@ -423,6 +474,62 @@ fn locate(
     Ok(None)
 }
 
+/// Only a complete label (possibly inside styled wrappers) identifies the
+/// entire link. Pasting into part of its source remains plain text editing.
+fn covers_label(source: &str, label: Range<usize>, selected: &Range<usize>) -> bool {
+    if label == *selected {
+        return true;
+    }
+    if selected.start < label.start || selected.end > label.end {
+        return false;
+    }
+    let local = selected.start - label.start..selected.end - label.start;
+    let raw = &source[label];
+    let spans: Vec<_> = crate::inline_format::style_spans(raw).collect();
+    crate::inline_format::matching_body(&spans, &local)
+        .first()
+        .is_some_and(|wrapper| wrapper.syntax == (0..raw.len()))
+}
+
+pub(super) fn paste_url(
+    source: &mut String,
+    selected: Range<usize>,
+    url: &str,
+    references: &ReferenceDefinitions,
+) -> Option<usize> {
+    let destination = super::escape_link_destination(url);
+    if source.contains(['[', '<']) {
+        let mut target = selected.clone();
+        if let Some(link) = locate(source, references, &mut target).ok()? {
+            let label = target.start + link.label.start..target.start + link.label.end;
+            if selected != target && !covers_label(source, label, &selected) {
+                return None;
+            }
+            let address =
+                target.start + link.destination.start..target.start + link.destination.end;
+            let encoded = escape_value(&destination);
+            let end = target.end - address.len() + encoded.len();
+            source.replace_range(address, &encoded);
+            return Some(end);
+        }
+    }
+    let label = super::escape_link_label(&source[selected.clone()]);
+    Some(insert(source, selected, &label, &destination).link.end)
+}
+
+// The raw formatting API has no dialog. Do not nest links or rewrite an
+// enclosing reference when a caller asks to apply the same command twice.
+pub(super) fn overlaps_link(source: &str, selected: Range<usize>) -> bool {
+    source.contains(['[', '<'])
+        && pulldown_cmark::Parser::new_ext(source, markdown::parser_options())
+            .into_offset_iter()
+            .any(|(event, range)| {
+                matches!(event, Event::Start(Tag::Link { .. }))
+                    && range.start < selected.end
+                    && selected.start < range.end
+            })
+}
+
 fn destination_range(raw: &str, label_end: usize) -> Option<Range<usize>> {
     let body = raw
         .get(label_end..)?
@@ -452,6 +559,99 @@ mod tests {
             None
         });
         d
+    }
+
+    #[test]
+    fn quick_link_never_wraps_an_existing_link_or_reference() {
+        use crate::editing::{MarkdownCommand, apply_markdown_command};
+        for (source, selection) in [
+            ("[**中文**](https://)", 3..5),
+            ("A[甲](one)B", 3..3),
+            ("A[甲](one)B", 0..4),
+            ("[甲](one)[乙](two)", 1..9),
+            ("[中文][注]\n\n[注]: https://example.org", 1..3),
+            ("<https://example.org>", 1..5),
+        ] {
+            let mut updated = source.to_owned();
+            let range =
+                apply_markdown_command(&mut updated, selection.clone(), MarkdownCommand::Link);
+            assert_eq!(updated, source);
+            assert_eq!(range, selection);
+        }
+    }
+
+    #[test]
+    fn smart_paste_leaves_partial_link_edits_and_references_to_text_input() {
+        use crate::editing::paste_url_with_references;
+        let refs = markdown::reference_definitions("[路径]: old.md");
+        for (original, selection) in [
+            ("[中文](old.md)", 1..2),
+            ("[中文](old.md)", 5..11),
+            ("[中文][路径]", 1..3),
+            ("[中](a)[文](b)", 1..8),
+            ("<https://example.org>", 1..6),
+            ("![中文](photo.jpg)", 2..4),
+        ] {
+            let mut source = original.to_owned();
+            assert!(
+                paste_url_with_references(&mut source, selection, "https://example.org/new", &refs)
+                    .is_none(),
+                "{original}"
+            );
+            assert_eq!(source, original);
+        }
+    }
+
+    #[test]
+    fn retargeting_a_url_preserves_escaped_labels_nested_styles_and_neighbours() {
+        use crate::editing::paste_url_as_markdown_link;
+        let url = "https://example.org/?a=1&copy;=2";
+        for (raw, selection) in [
+            (r#"[a\[文\]🙂](old '原题')[末](b)"#, 1..8),
+            (r#"[~~**中文**~~](old '原题')[末](b)"#, 5..7),
+            (r#"[<em>中文</em>](old '原题')[末](b)"#, 5..7),
+        ] {
+            let mut source = raw.to_owned();
+            let caret = paste_url_as_markdown_link(&mut source, selection, url).unwrap();
+            assert_eq!(
+                source,
+                raw.replace("old", "https://example.org/?a=1&amp;copy;=2")
+            );
+            let at = source.chars().count() - 6;
+            assert_eq!(caret, at..at);
+            let links: Vec<_> =
+                pulldown_cmark::Parser::new_ext(&source, markdown::parser_options())
+                    .filter_map(|e| match e {
+                        Event::Start(Tag::Link {
+                            dest_url, title, ..
+                        }) => Some((dest_url.into_string(), title.into_string())),
+                        _ => None,
+                    })
+                    .collect();
+            assert_eq!(
+                links,
+                [(url.to_owned(), "原题".into()), ("b".into(), String::new())]
+            );
+        }
+    }
+
+    #[test]
+    fn pasting_a_url_on_a_link_label_keeps_the_label_syntax_and_title() {
+        use crate::editing::paste_url_as_markdown_link;
+        let url = "https://example.org/a_(b)";
+        for (source, range) in [
+            (r#"前[**中文**](<old path> "说明")🙂"#, 4..6),
+            (r#"前[**中文**](<old path> "说明")🙂"#, 2..8),
+            (r#"前[中文](<old path> "说明")🙂"#, 2..4),
+            (r#"前[中文](<old path> "说明")🙂"#, 1..22),
+        ] {
+            let mut actual = source.to_owned();
+            let caret = paste_url_as_markdown_link(&mut actual, range, url).unwrap();
+            let expected = source.replace("<old path>", "https://example.org/a_%28b%29");
+            assert_eq!(actual, expected);
+            let at = actual.chars().count() - 1;
+            assert_eq!(caret, at..at);
+        }
     }
 
     #[test]

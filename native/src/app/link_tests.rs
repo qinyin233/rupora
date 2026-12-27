@@ -50,6 +50,152 @@ fn setup(
 }
 
 #[test]
+fn quick_link_on_a_selected_label_edits_its_address_instead_of_nesting() {
+    for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
+        for (before, selected, linked, after) in [
+            ("A**中文**🙂B", 3..5, "A[**中文**](https://)🙂B", 4..6),
+            ("A中文🙂B", 1..3, "A[中文](https://)🙂B", 2..4),
+            ("A🙂B", 1..1, "A[](https://)🙂B", 2..2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = context();
+            let mut app = setup(dir.path(), &ctx, mode, before, selected.clone());
+            send(&mut app, &ctx, vec![command_key(Key::K)]);
+            assert_eq!(app.session[0].content, linked, "{mode:?}");
+            assert_eq!(app.active_selection(0), after);
+            let token = app.session[0].snapshot_token();
+            send(&mut app, &ctx, vec![command_key(Key::K)]);
+            let tree = send(&mut app, &ctx, vec![]);
+            assert_eq!(app.session[0].content, linked, "{mode:?}");
+            assert_eq!(tree.focus, node(&tree, "链接地址"));
+            let draft = &app.link_editor.as_ref().unwrap().draft;
+            assert!(draft.existing());
+            assert_eq!(draft.destination, "https://");
+            send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+            assert!(app.link_editor.is_none());
+            assert_eq!(app.session[0].snapshot_token(), token);
+            assert_eq!(app.active_selection(0), after);
+            send(&mut app, &ctx, vec![command_key(Key::Z)]);
+            assert_eq!(app.session[0].content, before);
+            assert_eq!(app.active_selection(0), selected);
+        }
+    }
+}
+
+#[test]
+fn quick_link_keeps_batched_typing_in_the_address_until_apply() {
+    for mode in [ViewMode::Split, ViewMode::Edit, ViewMode::Hybrid] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context();
+        let mut app = setup(dir.path(), &ctx, mode, "A**中文**🙂B", 3..5);
+        send(
+            &mut app,
+            &ctx,
+            vec![
+                command_key(Key::K),
+                command_key(Key::K),
+                egui::Event::Text("桥.md".into()),
+                pressed(Key::Enter),
+                egui::Event::Text("！".into()),
+            ],
+        );
+        assert!(app.link_editor.is_none());
+        assert_eq!(
+            app.session[0].content, "A[**中文**](桥.md)！🙂B",
+            "{mode:?}"
+        );
+        app.undo_active();
+        assert_eq!(app.session[0].content, "A[**中文**](桥.md)🙂B");
+        app.undo_active();
+        assert_eq!(app.session[0].content, "A[**中文**](https://)🙂B");
+        app.undo_active();
+        assert_eq!(app.session[0].content, "A**中文**🙂B");
+        assert_eq!(app.active_selection(0), 3..5);
+    }
+}
+
+#[test]
+fn quick_link_respects_existing_titles_and_refuses_ambiguous_selections() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let text = r#"[甲](a)[乙](b "说明")🙂"#;
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, text, 6..6);
+    send(&mut app, &ctx, vec![command_key(Key::K)]);
+    let draft = &app.link_editor.as_ref().unwrap().draft;
+    assert_eq!(draft.label, "乙");
+    assert_eq!(draft.title, "说明");
+    send(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("新.md".into()), pressed(Key::Enter)],
+    );
+    assert_eq!(app.session[0].content, r#"[甲](a)[乙](新.md "说明")🙂"#);
+    app.undo_active();
+    app.queue_editor_selection(1..8);
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![command_key(Key::K)]);
+    assert!(app.link_editor.is_none());
+    assert_eq!(app.session[0].content, text);
+    assert_eq!(app.active_selection(0), 1..8);
+    assert!(app.session[0].can_redo());
+}
+
+#[test]
+fn url_paste_retargets_a_complete_formatted_label_as_one_edit() {
+    for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
+        for (source, selection) in [
+            (r#"A[**中文**](old.md "保留")🙂B"#, 4..6),
+            (r#"A[***中文***](old.md "保留")🙂B"#, 5..7),
+            (r#"A[~~中文~~](old.md "保留")🙂B"#, 4..6),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = context();
+            let mut app = setup(dir.path(), &ctx, mode, source, selection.clone());
+            let url = "https://example.org/path";
+            let after = source.replace("old.md", url);
+            send(&mut app, &ctx, vec![egui::Event::Paste(url.into())]);
+            assert_eq!(app.session[0].content, after, "{mode:?}");
+            let caret = after.chars().count() - 2;
+            assert_eq!(app.active_selection(0), caret..caret, "{mode:?}");
+            app.undo_active();
+            assert_eq!(app.session[0].content, source);
+            assert_eq!(app.active_selection(0), selection);
+            app.redo_active();
+            assert_eq!(app.session[0].content, after);
+            send(&mut app, &ctx, vec![egui::Event::Text("好".into())]);
+            assert_eq!(
+                app.session[0].content,
+                after.replace("🙂", "好🙂"),
+                "{mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn quick_link_preserves_a_backwards_selection_after_escape() {
+    for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context();
+        let text = "A[**中文**](岸.md)🙂B";
+        let mut app = setup(dir.path(), &ctx, mode, text, 6..6);
+        let mut back = pressed(Key::ArrowLeft);
+        if let egui::Event::Key { modifiers, .. } = &mut back {
+            modifiers.shift = true;
+        }
+        send(&mut app, &ctx, vec![back.clone()]);
+        assert_eq!(app.active_selection(0), 5..6, "{mode:?}");
+        let token = app.session[0].snapshot_token();
+        send(&mut app, &ctx, vec![command_key(Key::K)]);
+        assert!(app.link_editor.is_some());
+        send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+        send(&mut app, &ctx, vec![back]);
+        assert_eq!(app.active_selection(0), 4..6, "{mode:?}");
+        assert_eq!(app.session[0].snapshot_token(), token);
+    }
+}
+
+#[test]
 fn link_shortcut_opens_on_selection_and_replays_text_after_apply() {
     for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
         let dir = tempfile::tempdir().unwrap();

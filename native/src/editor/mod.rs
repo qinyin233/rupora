@@ -62,6 +62,7 @@ fn paint_inactive_selection(
 pub(crate) enum EditorCommand {
     PasteImage,
     EditTable,
+    QuickLink,
     RevealMatch,
 }
 enum ContextCommand {
@@ -446,6 +447,9 @@ impl EditorSurface {
         match command {
             ContextCommand::Undo => effects.notice = self.apply_history(document, false).to_owned(),
             ContextCommand::Redo => effects.notice = self.apply_history(document, true).to_owned(),
+            ContextCommand::Format(MarkdownCommand::Link) => {
+                effects.commands.push(EditorCommand::QuickLink)
+            }
             ContextCommand::Format(command) => {
                 effects.notice = self.apply_format(document, command).to_owned()
             }

@@ -1101,9 +1101,22 @@ impl RuporaApp {
         {
             return;
         }
-        let Some(stage) = pending.stage.take() else {
+        let Some(mut stage) = pending.stage.take() else {
             return;
         };
+        // A quick link usually leaves the caret in the document. On an
+        // existing link the editor already opened the address sheet. Treat
+        // only that case as a focus change before dispatching the suffix.
+        if self.link_editor.is_some()
+            && matches!(
+                stage.command,
+                Some(InputShortcut::App(AppCommand::Format(
+                    MarkdownCommand::Link
+                )))
+            )
+        {
+            stage.command = Some(InputShortcut::Consumed);
+        }
         pending.cursor = self.editor_surface.bookmark().cursor;
         if let Some(action) = stage.command.as_ref()
             && !matches!(
@@ -1227,6 +1240,7 @@ impl RuporaApp {
             AppCommand::RunExtension(index) => self.start_extension(index),
             AppCommand::OpenReleasePage => self.open_release_page(),
             AppCommand::About => self.about_open = true,
+            AppCommand::Format(MarkdownCommand::Link) => self.start_link(true),
             AppCommand::Format(command) => self.apply_format(command),
             AppCommand::SetView(mode) => {
                 if self.state.view_mode != mode {
@@ -1909,6 +1923,7 @@ impl RuporaApp {
             let command = match command {
                 EditorCommand::PasteImage => AppCommand::PasteImage,
                 EditorCommand::EditTable => AppCommand::EditTable,
+                EditorCommand::QuickLink => AppCommand::Format(MarkdownCommand::Link),
                 EditorCommand::RevealMatch => {
                     self.status = "已在源码中定位隐藏内容".to_owned();
                     ui.ctx().request_repaint();

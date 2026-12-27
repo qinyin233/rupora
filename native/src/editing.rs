@@ -272,16 +272,26 @@ pub fn paste_url_as_markdown_link(
     selection: Range<usize>,
     url: &str,
 ) -> Option<Range<usize>> {
+    paste_url_with_references(text, selection, url, &Default::default())
+}
+
+pub(crate) fn paste_url_with_references(
+    text: &mut String,
+    selection: Range<usize>,
+    url: &str,
+    references: &crate::markdown::ReferenceDefinitions,
+) -> Option<Range<usize>> {
     if !is_probable_url(url) || selection.is_empty() {
         return None;
     }
     let selection = clamp_char_range(text, selection);
     let start = char_to_byte(text, selection.start);
     let end = char_to_byte(text, selection.end);
-    let label = escape_link_label(&text[start..end]);
-    let destination = escape_link_destination(url);
-    let inserted = link::insert(text, start..end, &label, &destination);
-    let cursor = text[..inserted.link.end].chars().count();
+    if start == end {
+        return None;
+    }
+    let next = link::paste_url(text, start..end, url.trim(), references)?;
+    let cursor = text[..next].chars().count();
     Some(cursor..cursor)
 }
 
@@ -1425,6 +1435,9 @@ fn toggle_code_block(text: &mut String, selection: Range<usize>) -> Range<usize>
 fn insert_link(text: &mut String, selection: Range<usize>) -> Range<usize> {
     let start = char_to_byte(text, selection.start);
     let end = char_to_byte(text, selection.end);
+    if link::overlaps_link(text, start..end) {
+        return selection;
+    }
     let label = escape_selected_link_label(&text[start..end]);
     let inserted = link::insert(text, start..end, &label, "https://");
     byte_range_to_char_range(text, inserted.label)

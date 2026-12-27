@@ -276,6 +276,10 @@ impl LinkEditor {
 
 impl RuporaApp {
     pub(super) fn open_link_editor(&mut self) {
+        self.start_link(false);
+    }
+
+    pub(super) fn start_link(&mut self, quick: bool) {
         if self.dialog_open() {
             return;
         }
@@ -289,6 +293,17 @@ impl RuporaApp {
         };
         let selection = self.editor_surface.selection(document);
         match LinkDraft::open(document, self.editor_surface.history_selection(selection)) {
+            Ok(draft) if quick && !draft.existing() => match draft.insert_placeholder(document) {
+                Ok(selection) => {
+                    self.editor_surface
+                        .document_edited(document, Some(selection));
+                    self.status = "已插入链接".into();
+                }
+                Err(message) => {
+                    self.status = message.into();
+                    self.refocus_editor();
+                }
+            },
             Ok(draft) => {
                 self.editor_surface.cancel_focus_request();
                 self.find_focus_requested = None;
@@ -300,7 +315,10 @@ impl RuporaApp {
                     error: None,
                 });
             }
-            Err(message) => self.status = message.into(),
+            Err(message) => {
+                self.status = message.into();
+                self.refocus_editor();
+            }
         }
     }
 

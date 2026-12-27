@@ -225,7 +225,7 @@ impl EditorSurface {
         let projection = VisualProjection::from_markdown_with_context(
             original,
             Some(local.clone()),
-            view.references,
+            view.references.clone(),
         );
         let visual_selection = projection.visual_char_range(original, local.clone());
         let mut visual = projection.text().to_owned();
@@ -239,10 +239,11 @@ impl EditorSurface {
             && !selection_intersects_code(before, &selected)
         {
             let mut source = original.to_owned();
-            editing::paste_url_as_markdown_link(
+            editing::paste_url_with_references(
                 &mut source,
                 projection.source_char_range(original, visual_selection.clone()),
                 text.trim(),
+                &view.references,
             )
             .map(|selection| crate::wysiwyg::VisualSourceEdit { source, selection })
         } else {
@@ -1326,10 +1327,11 @@ impl EditorSurface {
                                                         );
                                                     let mut updated = original_block.to_string();
                                                     if let Some(next) =
-                                                        editing::paste_url_as_markdown_link(
+                                                        editing::paste_url_with_references(
                                                             &mut updated,
                                                             source_selection,
                                                             url,
+                                                            &references,
                                                         )
                                                     {
                                                         source_update = Some((updated, next));
