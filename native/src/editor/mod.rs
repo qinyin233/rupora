@@ -478,11 +478,10 @@ impl EditorSurface {
                 true
             });
         }
-        // egui surrenders focus when allocating TextEdit on an outside click.
-        // A shelf or toolbar action may have requested this very editor in
-        // response to that click. Finish the hand-off after widget allocation.
-        let handoff = self.pending_editor_cursor.is_some()
-            && options.mode != ViewMode::Preview
+        // An outside click makes egui surrender TextEdit focus at allocation.
+        // After toolbar/shelf actions, preserve the current editing target or
+        // honour an explicit cursor request unless a different control took it.
+        let handoff = options.mode != ViewMode::Preview
             && !options.keep_selection_visible
             && ui.is_enabled()
             && ui.input(|i| {
@@ -491,6 +490,12 @@ impl EditorSurface {
                     && i.pointer
                         .interact_pos()
                         .is_some_and(|p| !ui.max_rect().contains(p))
+            })
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| {
+                m.top_modal_layer().is_none()
+                    && (self.pending_editor_cursor.is_some()
+                        || self.editor_widget_id.is_some_and(|id| m.has_focus(id)))
             });
         let mut output = EditorOutput::default();
         match options.mode {

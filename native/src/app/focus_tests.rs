@@ -163,3 +163,62 @@ fn leaving_reading_on_a_newly_selected_document_can_take_input() {
     send(&mut app, &ctx, vec![Event::Text("春".into())]);
     assert_eq!(app.session[0].content, "春A🙂B");
 }
+
+#[test]
+fn saving_and_toggling_panels_keep_the_selection_ready_for_the_next_edit() {
+    for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = setup(tmp.path(), mode);
+        let path = tmp.path().join("草木.md");
+        send(&mut app, &ctx, vec![Event::Text("春".into())]);
+        app.queue_editor_selection(1..2);
+        for button in ["保存", "文稿架", "文档大纲", "文稿架"] {
+            click(&mut app, &ctx, button);
+            assert_eq!(app.active_selection(1), 1..2, "{mode:?} {button}");
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                app.editor_surface.widget_id(),
+                "{mode:?} {button}"
+            );
+        }
+        send(&mut app, &ctx, vec![Event::Text("夏".into())]);
+        app.finish_saves();
+        assert_eq!(app.session[1].content, "初夏稿");
+        assert_eq!(fs::read_to_string(path).unwrap(), "初春稿");
+        assert!(app.session[1].dirty);
+        app.undo_active();
+        assert_eq!(app.session[1].content, "初春稿");
+        assert_eq!(app.active_selection(1), 1..2);
+    }
+}
+
+#[test]
+fn clicking_save_during_composition_preserves_the_original_and_refocuses() {
+    for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = setup(tmp.path(), mode);
+        send(
+            &mut app,
+            &ctx,
+            vec![Event::Ime(egui::ImeEvent::Preedit {
+                text: "chun".into(),
+                active_range_chars: None,
+            })],
+        );
+        assert!(app.editor_surface.composing());
+        click(&mut app, &ctx, "保存");
+        send(
+            &mut app,
+            &ctx,
+            vec![Event::Ime(egui::ImeEvent::Commit(String::new()))],
+        );
+        assert!(!app.editor_surface.composing());
+        assert_eq!(app.session[1].content, "初稿");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("草木.md")).unwrap(),
+            "初稿"
+        );
+        select_one(&mut app, &ctx);
+        assert_eq!(app.active_selection(1), 1..2, "{mode:?}");
+    }
+}
