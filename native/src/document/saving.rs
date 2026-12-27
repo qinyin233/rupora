@@ -65,6 +65,7 @@ impl SaveJob {
             return Err("文稿或保存位置已改变，请重新保存".into());
         }
         let previous = document.file_fingerprint.clone();
+        let awaiting_review = document.awaiting_review();
         let encoding = document.encoding.clone();
         let line_ending = document.line_ending;
         let bytes = snapshot.text.len();
@@ -89,7 +90,9 @@ impl SaveJob {
                 }
                 // Reject obvious conflicts cheaply. The authoritative full
                 // fingerprint is read after syncing the replacement below.
-                if let Some(change) = watch::change_hint(path, previous.as_deref())? {
+                if let Some(change) =
+                    watch::change_hint(path, previous.as_deref(), awaiting_review)?
+                {
                     return Err(SaveError::Conflict {
                         exists: change == watch::Change::Modified,
                     });

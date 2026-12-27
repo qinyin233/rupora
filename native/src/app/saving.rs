@@ -104,6 +104,7 @@ impl RuporaApp {
             )
         };
         self.saves.forget(document.id());
+        self.recovered_copies.remove(&document.id());
         self.external_changes.forget(document.id());
         self.remember_recent(path.clone());
     }

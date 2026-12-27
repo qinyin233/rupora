@@ -25,6 +25,10 @@ use crate::{
 pub(crate) mod codec;
 pub(crate) mod loader;
 mod marks;
+mod recovering;
+pub(crate) use recovering::ConflictHandling;
+#[cfg(test)]
+mod recovery_tests;
 pub(crate) mod review;
 pub(crate) mod saving;
 pub(crate) use marks::TextMark;
@@ -185,6 +189,9 @@ pub struct Document {
     pub analysis: MarkdownAnalysis,
     untitled_id: usize,
     saved_content: String,
+    // Only present until a recovered conflict has been reviewed or saved.
+    // Dirty state still compares against the file actually read from disk.
+    recovery_ancestor: Option<String>,
     // A fresh allocation identifies each saved baseline even if a filesystem
     // with coarse timestamps reports identical metadata and content.
     file_fingerprint: Option<Arc<FileFingerprint>>,
@@ -197,6 +204,67 @@ pub struct Document {
     block_index_stale: bool,
     last_content_edit: Option<Instant>,
     lock: Option<DocumentLock>,
+}
+
+// Defer indexing until recovery has chosen the editable text. The fingerprint,
+// encoding and baseline always describe the bytes read under this lock.
+struct OpenedFile {
+    path: PathBuf,
+    lock: Option<DocumentLock>,
+    manual_encoding: bool,
+    text: FileText,
+}
+
+impl OpenedFile {
+    fn read(
+        path: &Path,
+        lock: Option<DocumentLock>,
+        choice: Option<&TextEncoding>,
+    ) -> Result<Self, String> {
+        let mut limit = MAX_DOCUMENT_BYTES;
+        Ok(Self {
+            path: path.to_path_buf(),
+            lock,
+            manual_encoding: choice.is_some(),
+            text: read_text_as(path, &mut limit, choice)?,
+        })
+    }
+
+    fn into_document(self, draft: Option<String>) -> Document {
+        let FileText {
+            content: saved_content,
+            line_ending,
+            encoding,
+            fingerprint: file_fingerprint,
+        } = self.text;
+        let dirty = draft.as_ref().is_some_and(|text| text != &saved_content);
+        let content = draft.unwrap_or_else(|| saved_content.clone());
+        let (block_index, analysis) = BlockIndex::for_document(&content);
+        Document {
+            id: next_document_id(),
+            revision: 0,
+            path: Some(self.path),
+            analysis,
+            saved_content,
+            recovery_ancestor: None,
+            content,
+            encoding,
+            manual_encoding: self.manual_encoding,
+            line_ending,
+            dirty,
+            untitled_id: 0,
+            file_fingerprint: Some(Arc::new(file_fingerprint)),
+            undo_history: Vec::new(),
+            redo_history: Vec::new(),
+            typing_group_open: false,
+            marks: marks::Marks::default(),
+            block_index,
+            analysis_stale: false,
+            block_index_stale: false,
+            last_content_edit: None,
+            lock: self.lock,
+        }
+    }
 }
 
 impl Document {
@@ -215,6 +283,7 @@ impl Document {
             dirty: false,
             untitled_id: id,
             saved_content: String::new(),
+            recovery_ancestor: None,
             file_fingerprint: None,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
@@ -247,37 +316,7 @@ impl Document {
         lock: Option<DocumentLock>,
         choice: Option<&TextEncoding>,
     ) -> Result<Self, String> {
-        let mut limit = MAX_DOCUMENT_BYTES;
-        let FileText {
-            content,
-            line_ending,
-            encoding,
-            fingerprint: file_fingerprint,
-        } = read_text_as(path, &mut limit, choice)?;
-        let (block_index, analysis) = BlockIndex::for_document(&content);
-        Ok(Self {
-            id: next_document_id(),
-            revision: 0,
-            path: Some(path.to_path_buf()),
-            analysis,
-            saved_content: content.clone(),
-            content,
-            encoding,
-            manual_encoding: choice.is_some(),
-            line_ending,
-            dirty: false,
-            untitled_id: 0,
-            file_fingerprint: Some(Arc::new(file_fingerprint)),
-            undo_history: Vec::new(),
-            redo_history: Vec::new(),
-            typing_group_open: false,
-            marks: marks::Marks::default(),
-            block_index,
-            analysis_stale: false,
-            block_index_stale: false,
-            last_content_edit: None,
-            lock,
-        })
+        Ok(OpenedFile::read(path, lock, choice)?.into_document(None))
     }
 
     pub fn title(&self) -> String {
@@ -393,7 +432,7 @@ impl Document {
 
     fn mark_after_edit(&mut self, edited_at: Instant) {
         self.advance_revision();
-        self.dirty = self.content != self.saved_content;
+        self.dirty = self.needs_recreation() || self.content != self.saved_content;
         self.analysis_stale = true;
         self.block_index_stale = true;
         self.last_content_edit = Some(edited_at);
@@ -585,16 +624,20 @@ impl Document {
             return Ok(false);
         };
         let Some(expected) = self.file_fingerprint.as_deref() else {
-            return Ok(path.exists());
+            return Ok(self.awaiting_review() || path.exists());
         };
         let current = fingerprint(path)?;
-        Ok(current.as_ref() != Some(expected))
+        Ok(self.awaiting_review() || current.as_ref() != Some(expected))
     }
 
     pub fn external_change_hint(&self) -> Result<bool, String> {
         self.path.as_deref().map_or(Ok(false), |path| {
-            watch::change_hint(path, self.file_fingerprint.as_deref())
-                .map(|change| change.is_some())
+            watch::change_hint(
+                path,
+                self.file_fingerprint.as_deref(),
+                self.awaiting_review(),
+            )
+            .map(|change| change.is_some())
         })
     }
 
@@ -627,8 +670,13 @@ impl Document {
 
     fn merge_external_document(&mut self, external: Self) -> usize {
         let before = self.content.clone();
-        let merged = merge::three_way_merge(&self.saved_content, &self.content, &external.content);
+        let merged = merge::three_way_merge(
+            self.recovery_base_content(),
+            &self.content,
+            &external.content,
+        );
         self.content = merged.content;
+        self.recovery_ancestor = None;
         self.saved_content = external.content;
         self.file_fingerprint = external.file_fingerprint;
         self.encoding = external.encoding;
@@ -673,7 +721,8 @@ impl Document {
             .as_ref()
             .ok_or_else(|| "文档尚未选择保存路径".to_owned())?;
         let target_fingerprint = fingerprint(path)?;
-        if target_fingerprint.as_ref() != self.file_fingerprint.as_deref()
+        if (self.awaiting_review()
+            || target_fingerprint.as_ref() != self.file_fingerprint.as_deref())
             && !confirm(path, target_fingerprint.is_some())?
         {
             return Ok(false);
@@ -688,6 +737,7 @@ impl Document {
             )
             .map_err(|error| error.describe(path))?,
         );
+        self.recovery_ancestor = None;
         self.saved_content.clone_from(&self.content);
         self.dirty = false;
         self.typing_group_open = false;
@@ -720,6 +770,19 @@ impl Document {
             .as_deref()
             .is_some_and(|current| absolute_path_identity(current) == absolute_path_identity(&path))
         {
+            // Choosing the original missing path explicitly permits creation
+            // there, but must never authorize overwriting a concurrent creator.
+            if self.needs_recreation() && !overwrite_existing {
+                return self
+                    .save_with_conflict_check(encoding, |path, exists| {
+                        if exists {
+                            Err(format!("目标文件已存在：{}", path.display()))
+                        } else {
+                            Ok(true)
+                        }
+                    })
+                    .map(|_| ());
+            }
             return self.save_with_encoding(overwrite_existing, encoding);
         }
 
@@ -742,6 +805,7 @@ impl Document {
         self.manual_encoding &= self.encoding == encoding;
         self.encoding = encoding;
         self.file_fingerprint = Some(written);
+        self.recovery_ancestor = None;
         self.saved_content.clone_from(&self.content);
         self.dirty = false;
         self.typing_group_open = false;
@@ -781,93 +845,18 @@ impl Document {
         *self = reloaded;
     }
 
-    pub fn recover(
-        path: Option<PathBuf>,
-        content: String,
-        base_content: Option<String>,
-        encoding: Option<&str>,
-        line_ending: Option<&str>,
-        untitled_id: usize,
-    ) -> RecoveryOutcome {
-        let Some(path) = path else {
-            return RecoveryOutcome {
-                document: recovered_copy(content, encoding, line_ending, untitled_id),
-                conflicts: 0,
-                warning: None,
-            };
-        };
-
-        if path.exists() {
-            return match Self::open_for_recovery(&path, encoding) {
-                Ok(mut document) => {
-                    if let Some(base_content) = base_content {
-                        let merged =
-                            merge::three_way_merge(&base_content, &content, &document.content);
-                        document.content = merged.content;
-                        document.update_after_edit();
-                        RecoveryOutcome {
-                            document,
-                            conflicts: merged.conflicts,
-                            warning: None,
-                        }
-                    } else if document.content == content {
-                        RecoveryOutcome {
-                            document,
-                            conflicts: 0,
-                            warning: None,
-                        }
-                    } else {
-                        RecoveryOutcome {
-                            document: recovered_copy(content, encoding, line_ending, untitled_id),
-                            conflicts: 0,
-                            warning: Some(format!(
-                                "旧版恢复快照无法验证磁盘基线，已将 {} 作为未命名副本打开",
-                                path.display()
-                            )),
-                        }
-                    }
-                }
-                Err(error) => RecoveryOutcome {
-                    document: recovered_copy(content, encoding, line_ending, untitled_id),
-                    conflicts: 0,
-                    warning: Some(format!(
-                        "无法安全重新关联 {}（{error}），已作为未命名副本打开",
-                        path.display()
-                    )),
-                },
-            };
-        }
-
-        let mut document = recovered_copy(content, encoding, line_ending, untitled_id);
-        match DocumentLock::acquire(&path) {
-            Ok(lock) => {
-                document.path = Some(path.clone());
-                document.saved_content = base_content.unwrap_or_default();
-                document.file_fingerprint = None;
-                document.lock = Some(lock);
-                document.dirty = document.content != document.saved_content;
-                RecoveryOutcome {
-                    document,
-                    conflicts: 0,
-                    warning: Some(format!(
-                        "原文件 {} 已不存在；保存将重新创建该文件",
-                        path.display()
-                    )),
-                }
-            }
-            Err(error) => RecoveryOutcome {
-                document,
-                conflicts: 0,
-                warning: Some(format!(
-                    "无法锁定恢复目标 {}（{error}），已作为未命名副本打开",
-                    path.display()
-                )),
-            },
-        }
+    pub(crate) fn recovery_base_content(&self) -> &str {
+        self.recovery_ancestor
+            .as_deref()
+            .unwrap_or(&self.saved_content)
     }
 
-    pub(crate) fn recovery_base_content(&self) -> &str {
-        &self.saved_content
+    pub(crate) fn needs_recreation(&self) -> bool {
+        self.awaiting_review() && self.file_fingerprint.is_none()
+    }
+
+    pub(crate) fn awaiting_review(&self) -> bool {
+        self.recovery_ancestor.is_some()
     }
 }
 

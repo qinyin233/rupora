@@ -29,7 +29,12 @@ pub fn three_way_merge(base: &str, local: &str, external: &str) -> MergeResult {
             } else {
                 markers()
             };
-            MergeResult { content, conflicts }
+            // A failed merge must never be classified as clean, even if
+            // the diagnostic format or final newline is unexpected.
+            MergeResult {
+                content,
+                conflicts: conflicts.max(1),
+            }
         }
     }
 }

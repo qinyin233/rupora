@@ -10,17 +10,19 @@ pub(crate) enum Change {
 pub(super) fn change_hint(
     path: &Path,
     expected: Option<&FileFingerprint>,
+    awaiting_review: bool,
 ) -> Result<Option<Change>, String> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(expected.map(|_| Change::Missing));
+            return Ok((awaiting_review || expected.is_some()).then_some(Change::Missing));
         }
         Err(error) => return Err(format!("无法检查 {}：{error}", path.display())),
     };
-    let changed = expected.is_none_or(|saved| {
-        metadata.len() != saved.length || metadata.modified().ok() != saved.modified
-    });
+    let changed = awaiting_review
+        || expected.is_none_or(|saved| {
+            metadata.len() != saved.length || metadata.modified().ok() != saved.modified
+        });
     Ok(changed.then_some(Change::Modified))
 }
 
@@ -30,6 +32,7 @@ pub(crate) struct FileCheck {
     encoding: Option<TextEncoding>,
     fingerprint: Option<Arc<FileFingerprint>>,
     dirty: bool,
+    awaiting_review: bool,
 }
 
 pub(crate) enum Observed {
@@ -53,6 +56,7 @@ impl FileCheck {
             encoding: document.encoding_override().cloned(),
             fingerprint: document.file_fingerprint.clone(),
             dirty: document.dirty,
+            awaiting_review: document.awaiting_review(),
         })
     }
 
@@ -61,9 +65,13 @@ impl FileCheck {
     }
 
     pub fn inspect(self) -> Review {
-        let observed = match change_hint(&self.path, self.fingerprint.as_deref()) {
+        let observed = match change_hint(
+            &self.path,
+            self.fingerprint.as_deref(),
+            self.awaiting_review,
+        ) {
             Ok(None) => Observed::Unchanged,
-            Ok(Some(change)) if self.dirty || change == Change::Missing => {
+            Ok(Some(change)) if self.dirty || self.awaiting_review || change == Change::Missing => {
                 Observed::Conflict(change)
             }
             Ok(Some(_)) => Observed::Reload(

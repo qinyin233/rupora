@@ -999,7 +999,13 @@ impl RuporaApp {
                             // Keep the warning visible across ordinary status
                             // updates, even if there is no room for statistics.
                             let pending = self.recovery_store.writing() || self.saves.busy();
-                            let (label, hint) = if self.saves.busy() {
+                            let protected = self.recovery_store.protected();
+                            let (label, hint) = if protected {
+                                (
+                                    "未能恢复 · 原备份已保护 · 请手动保存",
+                                    "自动备份已暂停。请手动保存本次修改后再重启。",
+                                )
+                            } else if self.saves.busy() {
                                 ("草稿备份待重试", "当前保存结束后，会用最新的文稿重试备份。")
                             } else if pending {
                                 ("正在重试草稿备份…", "正在重试。请手动保存重要修改。")
@@ -1013,7 +1019,7 @@ impl RuporaApp {
                             let message = RichText::new(label)
                                 .size(12.0)
                                 .color(ui.visuals().warn_fg_color);
-                            let response = if pending {
+                            let response = if pending || protected {
                                 ui.add(egui::Label::new(message).selectable(false).truncate())
                             } else {
                                 ui.add(Button::new(message).truncate())
@@ -1023,7 +1029,7 @@ impl RuporaApp {
                                 node.set_label(label);
                                 node.set_description(detail);
                             });
-                            if !pending && response.command_clicked() {
+                            if !pending && !protected && response.command_clicked() {
                                 self.schedule_recovery_snapshot();
                             }
                             ui.add_space(12.0);
@@ -1039,6 +1045,50 @@ impl RuporaApp {
                         {
                             return;
                         }
+                        let before = ui.available_width();
+                        if self.recovery_error.is_none()
+                            && before >= 84.
+                            && let Some((next, count)) =
+                                self.external_changes.next_conflict(&self.session)
+                        {
+                            let doc = &self.session[next];
+                            let label = format!("待核对 {count}");
+                            let detail = format!(
+                                "转到下一篇有外部修改的文稿\n{}",
+                                doc.path
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| doc.title())
+                            );
+                            let response = ui
+                                .push_id(("next-file-change", doc.id()), |ui| {
+                                    ui.add(
+                                        Button::new(
+                                            RichText::new(&label)
+                                                .size(13.)
+                                                .strong()
+                                                .color(palette.accent),
+                                        )
+                                        .fill(palette.accent_soft)
+                                        .truncate(),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(&detail);
+                            ui.ctx().accesskit_node_builder(response.id, |node| {
+                                node.set_label(label);
+                                node.set_description(detail);
+                            });
+                            if response.command_clicked() && !self.dialog_open() {
+                                if self.editor_surface.composing() {
+                                    self.status = "请先完成输入法选字，再切换文稿".into();
+                                } else {
+                                    self.visit_document(next);
+                                }
+                            }
+                            ui.add_space(8.);
+                        }
+                        let width = width - (before - ui.available_width());
                         let mut reopen = false;
                         if self.recovery_error.is_none()
                             && let Some(doc) = self.session.active()

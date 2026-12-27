@@ -204,17 +204,6 @@ impl Document {
         }
     }
 
-    pub(super) fn open_for_recovery(path: &Path, label: Option<&str>) -> Result<Self, String> {
-        if label.is_some_and(|value| value.starts_with(MANUAL)) {
-            let choice = recovery_encoding(label).ok_or("草稿指定的编码不可用")?;
-            let canonical = canonical_document_path(path)?;
-            let lock = DocumentLock::acquire(&canonical)?;
-            Self::open_with_lock(&canonical, Some(lock), Some(&choice))
-        } else {
-            Self::open(path)
-        }
-    }
-
     pub(crate) fn encoding_choice(&self) -> usize {
         let hint = self.encoding_override().map(family);
         CHOICES

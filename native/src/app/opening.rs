@@ -65,6 +65,13 @@ impl Opening {
         cancel
     }
 
+    pub(super) fn keep_current_tab(&mut self) {
+        self.follow = false;
+        if let Some(plan) = &mut self.restore {
+            plan.select = false;
+        }
+    }
+
     /// eframe may persist the session before the worker has reopened all
     /// the tabs. Preserve only the unprocessed portion, never closed tabs.
     pub(super) fn preserve_pending_session(&self, state: &mut PersistedState) {
@@ -100,17 +107,30 @@ fn should_queue(paths: &[PathBuf]) -> bool {
         })
 }
 
+pub(super) fn remaining_session_paths(
+    session: &DocumentSession,
+    candidates: &[PathBuf],
+) -> Vec<PathBuf> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    session.restorable_files(
+        candidates
+            .iter()
+            .filter(|path| is_markdown_path(path))
+            .cloned(),
+    )
+}
+
 impl RuporaApp {
     /// Restoring a large session should not delay the first paint. Keep
     /// recovered drafts available and restore the saved selection once.
     pub(super) fn restore_session(&mut self, recovered_count: usize) {
-        let paths = self.session.restorable_files(
-            self.state
-                .session_files
-                .iter()
-                .filter(|path| is_markdown_path(path))
-                .cloned(),
-        );
+        let paths = remaining_session_paths(&self.session, &self.state.session_files);
+        self.restore_session_paths(recovered_count, paths);
+    }
+
+    pub(super) fn restore_session_paths(&mut self, recovered_count: usize, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }

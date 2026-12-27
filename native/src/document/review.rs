@@ -51,7 +51,7 @@ impl Target {
             base: if matches!(operation, Operation::Reload) {
                 String::new()
             } else {
-                doc.saved_content.clone()
+                doc.recovery_base_content().to_owned()
             },
             operation: operation.clone(),
         })
@@ -194,6 +194,12 @@ impl Request {
             merge,
         })
     }
+}
+
+pub(super) fn can_merge(base: &str, local: &str, disk: &str) -> bool {
+    changes::within_budget(local, disk)
+        && changes::within_budget(base, local)
+        && changes::within_budget(base, disk)
 }
 
 impl Review {
@@ -400,6 +406,7 @@ impl Prepared {
             doc.lock = Some(lock);
             doc.path = Some(self.destination.path);
         }
+        doc.recovery_ancestor = None;
         doc.saved_content = self.disk.content;
         doc.file_fingerprint = Some(Arc::new(self.disk.fingerprint));
         doc.encoding = self.disk.encoding;

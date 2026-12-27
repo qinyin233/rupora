@@ -25,6 +25,8 @@ mod review_tests;
 mod save_tests;
 #[path = "app/search_tests.rs"]
 mod search_tests;
+#[path = "app/startup_tests.rs"]
+mod startup_tests;
 #[path = "app/table_tests.rs"]
 mod table_tests;
 #[path = "app/trail_tests.rs"]

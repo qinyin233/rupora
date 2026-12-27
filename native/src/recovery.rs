@@ -138,6 +138,13 @@ struct RecoveryEntryRef<'a> {
     line_ending: Option<&'a str>,
 }
 
+#[derive(Default)]
+struct LoadedSnapshot {
+    entries: Vec<RecoveryEntry>,
+    // Only the current schema has both verified bytes and native path semantics.
+    checksum: Option<String>,
+}
+
 enum RecoveryLoadError {
     Corrupt(String),
     Preserve(String),
@@ -191,14 +198,60 @@ impl RecoveryStore {
         Self::new(Some(path))
     }
 
+    /// A protected checkpoint requires a new load before any further write.
+    pub(crate) fn protected(&self) -> bool {
+        self.preserve_blocked.get()
+    }
+
+    // The worker returns the reader including its preservation decision.
+    // While it owns the only load, teardown or a failed worker must never
+    // acknowledge an empty session in place of the old checkpoint.
+    pub(crate) fn startup_reader(&self) -> Option<Self> {
+        let path = self.path.as_deref()?;
+        if matches!(fs::symlink_metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            return None;
+        }
+        self.preserve_blocked.set(true);
+        Some(Self::new(self.path.clone()))
+    }
+
     pub fn load(&self) -> Result<Vec<RecoveryEntry>, String> {
+        self.load_checked().map(|snapshot| snapshot.entries)
+    }
+
+    /// Bind each entry to the document created from that exact entry. This
+    /// is the only safe way to identify untitled drafts across a restart.
+    /// Content may have been merged, so no revision is acknowledged as saved.
+    pub(crate) fn restore_entries(
+        &self,
+        mut restore: impl FnMut(RecoveryEntry, usize) -> u64,
+    ) -> Result<(), String> {
+        let snapshot = self.load_checked()?;
+        let count = snapshot.entries.len();
+        let document_ids = snapshot
+            .entries
+            .into_iter()
+            .map(|entry| restore(entry, count))
+            .collect();
+        self.written_snapshot
+            .replace(snapshot.checksum.map(|checksum| WrittenSnapshot {
+                checksum,
+                document_ids,
+                complete: None,
+            }));
+        Ok(())
+    }
+
+    fn load_checked(&self) -> Result<LoadedSnapshot, String> {
         let _ = self.finish_write();
         let Some(path) = self.path.as_deref() else {
-            return Ok(Vec::new());
+            return Ok(LoadedSnapshot::default());
         };
         match fs::symlink_metadata(path) {
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LoadedSnapshot::default());
+            }
             Err(error) => {
                 self.preserve_blocked.set(true);
                 return Err(format!("无法检查恢复数据 {}：{error}", path.display()));
@@ -429,28 +482,29 @@ impl RecoveryStore {
             }
             Ok(_) => {}
         }
-        // Persisted snapshots do not contain session document IDs. Only a
-        // snapshot written by this store can be safely matched to untitled
-        // documents; path, content, and tab order are not substitutes for ID.
+        // IDs are established only by a write or by directly restoring each
+        // entry. Paths, content and tab order are not substitutes for IDs.
         let Some(written) = self.written_snapshot.borrow().clone() else {
             return Err(
                 "恢复资源预算不足，无法确认旧快照的文档身份；本次未写入，已完整保留旧快照"
                     .to_owned(),
             );
         };
-        let mut entries = self.load_snapshot(path).map_err(|error| {
+        let LoadedSnapshot {
+            mut entries,
+            checksum,
+        } = self.load_snapshot(path).map_err(|error| {
             let (RecoveryLoadError::Corrupt(error) | RecoveryLoadError::Preserve(error)) = error;
             format!("无法验证旧恢复快照：{error}；本次未写入")
         })?;
-        // load_snapshot exposes decoded native paths to callers. Restore their
-        // serialized shape before comparing the exact payload we last wrote.
+        // Return native paths to their serialized shape for retained entries.
         for entry in &mut entries {
             if entry.path_native.is_some() {
                 entry.path = None;
             }
         }
         if entries.len() != written.document_ids.len()
-            || entries_sha256(&entries)? != written.checksum
+            || checksum.as_ref() != Some(&written.checksum)
         {
             return Err(
                 "恢复资源预算不足，旧快照已变化，无法确认文档身份；本次未写入，已保留旧快照"
@@ -479,7 +533,7 @@ impl RecoveryStore {
         Ok(Some(retained))
     }
 
-    fn load_snapshot(&self, path: &Path) -> Result<Vec<RecoveryEntry>, RecoveryLoadError> {
+    fn load_snapshot(&self, path: &Path) -> Result<LoadedSnapshot, RecoveryLoadError> {
         let mut file = open_readonly_bounded(path).map_err(|error| {
             RecoveryLoadError::Preserve(format!("无法打开恢复数据 {}：{error}", path.display()))
         })?;
@@ -565,7 +619,12 @@ impl RecoveryStore {
                 }
             }
         }
-        Ok(documents)
+        Ok(LoadedSnapshot {
+            entries: documents,
+            checksum: snapshot
+                .checksum_sha256
+                .filter(|_| snapshot.version == RECOVERY_VERSION),
+        })
     }
 }
 

@@ -53,9 +53,9 @@ pub(crate) struct Changes {
     pub added: usize,
 }
 
-// Only trim equal, complete lines from a display patch. Keep extra context
-// around the first and last edits so duplicate lines can still be aligned.
-// The merge and its resource limits always use the original documents.
+// Trim equal, complete lines from the display patch and edit estimate.
+// Retain extra context for duplicate lines and the estimator's lookahead.
+// The actual merge and its byte and line limits always use the full texts.
 fn shared_ends(left: &str, right: &str) -> (usize, usize) {
     if left.len() + right.len() < 256 * 1024 {
         return (0, 0);
@@ -145,8 +145,9 @@ pub(super) fn within_budget(a: &str, b: &str) -> bool {
     }
     // Find a concrete sequence of line edits, not a lower bound. The
     // lookahead handles insertions and deletions in an otherwise long draft.
-    let mut left = a.split_inclusive('\n').peekable();
-    let mut right = b.split_inclusive('\n').peekable();
+    let (start, trim) = shared_ends(a, b);
+    let mut left = a[start..a.len() - trim].split_inclusive('\n').peekable();
+    let mut right = b[start..b.len() - trim].split_inclusive('\n').peekable();
     let mut edits = 0;
     while edits <= limit {
         match (left.peek().copied(), right.peek().copied()) {
@@ -259,5 +260,12 @@ mod tests {
         assert!(within_budget(&text, &edited));
         assert!(!within_budget(&text, &"新版\n".repeat(100_000)));
         assert!(!within_budget(&"\n".repeat(650_000), ""));
+        let a = format!("{text}甲\n{text}");
+        let b = format!("{text}乙\n{text}");
+        assert!(within_budget(&a, &b));
+        let replacement = format!("{text}{}{text}", "乙\n".repeat(1_000));
+        assert!(!within_budget(&a, &replacement));
+        // Identical boundaries still consume the full line budget.
+        assert!(!within_budget(&format!("{text}{a}"), &format!("{text}{b}")));
     }
 }

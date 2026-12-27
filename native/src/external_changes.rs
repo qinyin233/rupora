@@ -64,6 +64,19 @@ impl ExternalChanges {
             .or_insert(Change::Modified);
     }
 
+    /// Return the next *other* tab with an unresolved file change in shelf order.
+    /// The active tab already has the full set of review actions.
+    pub fn next_conflict(&self, session: &DocumentSession) -> Option<(usize, usize)> {
+        if self.conflicts.is_empty() {
+            return None;
+        }
+        let current = session.active_index()?;
+        let next = (current + 1..session.documents().len())
+            .chain(0..current)
+            .find(|&i| self.has_conflict(session[i].id()))?;
+        Some((next, self.conflicts.len()))
+    }
+
     pub fn missing(&self, document_id: u64) -> bool {
         self.conflicts.get(&document_id) == Some(&Change::Missing)
     }

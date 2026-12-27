@@ -15,7 +15,7 @@ use crate::{
     instance::InstanceCoordinator,
     markdown,
     presentation::*,
-    recovery::{RecoveryEntry, RecoveryStore},
+    recovery::RecoveryStore,
     resource_path::{decode_uri_component as decode_uri_fragment, local_path},
     session::{DocumentSession, SnapshotApplyError},
     table::{self, MarkdownTable},
@@ -36,7 +36,7 @@ use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, Messag
 #[cfg(test)]
 use std::sync::Arc;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -59,6 +59,7 @@ mod saving;
 mod search;
 mod shell;
 mod shortcuts;
+mod startup;
 mod tables;
 mod trail;
 use shortcuts::event_matches_shortcut;
@@ -304,6 +305,8 @@ pub struct RuporaApp {
     waiting_to_exit: bool,
     discard_recovery_on_exit: bool,
     recovery_store: RecoveryStore,
+    startup: Option<startup::Startup>,
+    recovered_copies: HashMap<u64, startup::RecoveredCopy>,
     last_recovery_write: Instant,
     recovery_error: Option<String>,
     find_open: bool,
@@ -373,7 +376,6 @@ impl RuporaApp {
         let state = restore_persisted_state(creation_context.storage);
         apply_theme(&creation_context.egui_ctx, state.dark);
         let recovery_store = RecoveryStore::for_app("RUPORA");
-        let recovered_entries = recovery_store.load();
         let extension_path = eframe::storage_dir("RUPORA")
             .unwrap_or_else(std::env::temp_dir)
             .join("extensions.json");
@@ -398,64 +400,7 @@ impl RuporaApp {
             app.status = error;
         }
 
-        let mut recovered_count = 0usize;
-        match recovered_entries {
-            Ok(entries) if !entries.is_empty() => {
-                recovered_count = entries.len();
-                let mut warning_count = 0usize;
-                let mut conflict_count = 0usize;
-                for entry in entries {
-                    let RecoveryEntry {
-                        path,
-                        content,
-                        base_content,
-                        encoding,
-                        line_ending,
-                        ..
-                    } = entry;
-                    let outcome = Document::recover(
-                        path,
-                        content,
-                        base_content,
-                        encoding.as_deref(),
-                        line_ending.as_deref(),
-                        app.session.next_untitled_number(),
-                    );
-                    conflict_count += outcome.conflicts;
-                    if let Some(warning) = outcome.warning {
-                        warning_count += 1;
-                        diagnostics::append_event("WARN", &warning).ok();
-                    }
-                    app.session.insert(outcome.document);
-                }
-                app.session.activate(app.session[0].id());
-                app.status = format!(
-                    "已恢复 {recovered_count} 个未保存文档；{warning_count} 项需要注意；{conflict_count} 处合并冲突"
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                app.status.clone_from(&error);
-                app.recovery_error = Some(error);
-            }
-        }
-
-        if !startup_files.is_empty() {
-            app.open_paths(startup_files);
-        } else {
-            app.restore_session(recovered_count);
-        }
-        if app.session.documents().is_empty() {
-            app.new_document();
-        }
-        app.restore_active_view_state();
-        if app
-            .session
-            .active()
-            .is_some_and(|document| document.path.is_none() && document.content.is_empty())
-        {
-            app.refocus_editor();
-        }
+        app.start_recovery(startup_files);
         app
     }
 
@@ -476,6 +421,8 @@ impl RuporaApp {
             waiting_to_exit: false,
             discard_recovery_on_exit: false,
             recovery_store,
+            startup: None,
+            recovered_copies: HashMap::new(),
             last_recovery_write: Instant::now(),
             recovery_error: None,
             find_open: false,
@@ -716,6 +663,7 @@ impl RuporaApp {
         self.trail.forget(id);
         self.saves.forget(id);
         self.external_changes.forget(id);
+        self.recovered_copies.remove(&id);
         let was_active = self.session.active_index() == Some(index);
         self.store_active_view_state();
         self.editor_surface.forget(id);
@@ -1634,6 +1582,9 @@ impl RuporaApp {
     }
 
     fn save_recovery_snapshot_if_due(&mut self) {
+        if self.recovery_store.protected() {
+            return;
+        }
         if let Some(result) = self.recovery_store.poll_write() {
             self.note_recovery_result(result);
         }
@@ -1653,6 +1604,9 @@ impl RuporaApp {
     }
 
     fn save_recovery_snapshot(&mut self) {
+        if self.recovery_store.protected() {
+            return;
+        }
         self.last_recovery_write = Instant::now();
         let result = self
             .recovery_store
@@ -1661,6 +1615,9 @@ impl RuporaApp {
     }
 
     fn finish_recovery_on_exit(&self) -> Result<(), String> {
+        if self.startup.is_some() {
+            return Ok(());
+        }
         if self.discard_recovery_on_exit
             || self
                 .session
@@ -1819,8 +1776,12 @@ impl RuporaApp {
             .show(root, |ui| {
                 ui.colored_label(
                     palette.accent,
-                    if missing {
+                    if missing && self.session[index].needs_recreation() {
+                        "草稿已恢复。原文件已移动或删除，保存前将确认是否重新创建。"
+                    } else if missing {
                         "磁盘文件已移动或删除。可重新定位，或将当前内容另存为新文件。"
+                    } else if self.session[index].awaiting_review() {
+                        "已恢复上次的草稿。磁盘版本也有修改，请核对后再保存。"
                     } else {
                         "磁盘文件已发生变化，当前编辑内容尚未覆盖。"
                     },
@@ -2125,6 +2086,10 @@ impl eframe::App for RuporaApp {
         self.restore_ordered_input_budget(ctx);
         self.replayed_close = false;
         self.replaying_input = false;
+        if self.startup.is_some() {
+            self.hold_startup_input(ctx, raw);
+            return;
+        }
         let cancel_open = self.opening.take_cancel(raw);
         // eframe skips App::ui while minimized or occluded. A hidden pass
         // also drops egui's widget hit-test map. Paint once on return before
@@ -2349,6 +2314,10 @@ impl eframe::App for RuporaApp {
     }
 
     fn logic(&mut self, ctx: &Context, _frame: &mut Frame) {
+        if self.startup.is_some() {
+            self.poll_recovery(ctx);
+            return;
+        }
         if self.ordered_shell_pending {
             return;
         }
@@ -2404,6 +2373,10 @@ impl eframe::App for RuporaApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
+        if let Some(startup) = &self.startup {
+            startup.show(ui, app_palette(self.state.dark));
+            return;
+        }
         let completing_shell_barrier = self.ordered_shell_pending;
         if let Some(id) = self.resume_focus.take() {
             ui.ctx().memory_mut(|memory| memory.request_focus(id));
@@ -2418,6 +2391,7 @@ impl eframe::App for RuporaApp {
         let link_open = self.link_editor.is_some();
         self.link_window(ui);
         self.table_editor_window(ui);
+        self.recovery_copy_bar(ui);
         self.external_change_bar(ui);
         self.status_bar(ui);
         let review_open = self.reviews.active();
@@ -2461,6 +2435,9 @@ impl eframe::App for RuporaApp {
     }
 
     fn save(&mut self, storage: &mut dyn Storage) {
+        if self.startup.is_some() {
+            return;
+        }
         self.store_active_view_state();
         self.state.session_files = self
             .session
