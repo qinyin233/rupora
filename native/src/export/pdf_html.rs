@@ -14,6 +14,7 @@ p,div,span,li,ol,ul,table,tr,td,blockquote,em,i,a,s,del,ins,u,sub,sup,small,mark
 h1,h2,h3,h4,h5,h6,b,strong,th { font-family: sans-serif; font-weight: bold; }
 code,kbd,samp { font-family: monospace; }
 th,td { padding: 4px 12px 12px; }
+.rupora-end { display: inline-block; white-space: nowrap; vertical-align: top; }
 .rupora-code {
   color: #202124; background-color: #f4f5f6; border-radius: 5px; margin: 14px 0; padding: 6px 12px;
   white-space: pre-wrap; font-family: monospace; font-size: 15px;
@@ -46,7 +47,89 @@ pub(super) fn prepare(html: &mut String) -> Result<(), String> {
     } else if let Some(start) = html.find("<body") {
         html.insert_str(start, &format!("<head><style>{STYLES}</style></head>"));
     }
-    ensure_pdf_html_size(html.len())
+    ensure_pdf_html_size(html.len())?;
+    keep_end_marks(html);
+    Ok(())
+}
+
+/// printpdf can strand the last full stop on its own line. Inline boxes
+/// are drawn after their siblings, so only group the final characters of a
+/// plain paragraph. Boxing mid-sentence text would reorder copied content.
+fn keep_end_marks(html: &mut String) {
+    use quick_xml::events::Event;
+    const OPEN: &str = r#"<span class="rupora-end">"#;
+    const CLOSE: &str = "</span>";
+    // Skip short paragraphs that cannot approach the A4 line width.
+    const MIN_BYTES: usize = 24 * '字'.len_utf8();
+    if !html.contains(['。', '！', '？']) {
+        return;
+    }
+    let (body, mut reader) = super::html_body_reader(html);
+    let mut depth = 0usize;
+    let mut paragraph = None;
+    let mut copied = 0;
+    let mut output = String::new();
+    loop {
+        let from = body + reader.buffer_position() as usize;
+        let Ok(event) = reader.read_event() else {
+            return;
+        };
+        let to = body + reader.buffer_position() as usize;
+        match event {
+            Event::Start(tag) => {
+                match tag.name().as_ref() {
+                    b"img" | b"br" | b"hr" | b"input" | b"wbr" => continue,
+                    b"p" if depth == 1 => paragraph = Some(to),
+                    _ => {}
+                }
+                depth += 1;
+            }
+            Event::End(tag) => {
+                depth = depth.saturating_sub(1);
+                if tag.name().as_ref() == b"p" {
+                    paragraph = None;
+                }
+            }
+            Event::Text(_)
+                if depth == 2
+                    && paragraph.is_some_and(|start| to - start >= MIN_BYTES)
+                    && html[to..].starts_with("</p>") =>
+            {
+                let mut tail = html[from..to].char_indices().rev();
+                let (Some((_, '。' | '！' | '？')), Some((offset, '\u{3400}'..='\u{9fff}'))) =
+                    (tail.next(), tail.next())
+                else {
+                    continue;
+                };
+                // This is optional typography. Fall back to the original
+                // content if extra markup would exceed the PDF input budget.
+                if output.len() + html.len() - copied + OPEN.len() + CLOSE.len()
+                    > super::MAX_PDF_HTML_BYTES
+                {
+                    return;
+                }
+                // Prefer two Han characters before the stop so the last
+                // line is not a single isolated ideograph. Do not cross a
+                // word separator, an inline element or a line break.
+                let at = from
+                    + match tail.next() {
+                        Some((prev, '\u{3400}'..='\u{9fff}')) => prev,
+                        _ => offset,
+                    };
+                output.push_str(&html[copied..at]);
+                output.push_str(OPEN);
+                output.push_str(&html[at..to]);
+                output.push_str(CLOSE);
+                copied = to;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if copied > 0 {
+        output.push_str(&html[copied..]);
+        *html = output;
+    }
 }
 
 /// printpdf omits images nested in inline formatting. Split the formatting
@@ -164,6 +247,70 @@ mod tests {
     use super::*;
     use crate::{export, markdown};
     use printpdf::{Op, PdfDocument, PdfParseOptions};
+
+    #[test]
+    fn pdf_keeps_only_plain_paragraph_end_marks_without_reordering_text() {
+        let run = "甲".repeat(42);
+        let mut html = format!(
+            r#"<body>
+<p>{run}。不要移动中间的标点。后面还有文字</p>
+<p>{run}<strong>十五</strong>只白鹭。</p>
+<p>{run} 好！</p><p>{run}吗？</p>
+<p>{run}。</p>
+<p>{run}<br>。</p>
+<p>{run}
+。</p>
+<p><code>{run}。</code></p>
+<p><a href="https://example.org">{run}。</a></p>
+<blockquote><p>{run}。</p></blockquote>
+<table><tr><td>{run}。</td></tr></table>
+<pre><code>{run}。</code></pre>
+<p>结束。</p></body>"#
+        );
+        let original = html.clone();
+        keep_end_marks(&mut html);
+        let open = r#"<span class="rupora-end">"#;
+        assert_eq!(html.matches(open).count(), 4);
+        for pair in ["白鹭。", "好！", "甲吗？", "甲甲。"] {
+            assert!(html.contains(&format!("{open}{pair}</span></p>")));
+        }
+        assert_eq!(html.replace(open, "").replace("</span>", ""), original);
+    }
+
+    #[test]
+    fn pdf_end_marks_preserve_text_order_across_line_widths() {
+        if !export::cjk_font_candidates()
+            .iter()
+            .any(|font| font.is_file())
+        {
+            return;
+        }
+        let mut source = String::new();
+        let mut expected = String::new();
+        for i in 32..=43 {
+            let suffix = ['。', '！', '？'][i % 3];
+            let line = format!("{}宽了一倍{suffix}", "春".repeat(i));
+            source.push_str(&line);
+            source.push_str("\n\n");
+            expected.push_str(&line);
+        }
+        let html = markdown::render_html_document(&source, "段尾", false);
+        let bytes = export::render_pdf(&html).unwrap();
+        let doc = PdfDocument::parse(
+            &bytes,
+            &PdfParseOptions {
+                fail_on_error: true,
+            },
+            &mut vec![],
+        )
+        .unwrap();
+        let actual = doc
+            .extract_text()
+            .concat()
+            .join("")
+            .replace(char::is_whitespace, "");
+        assert!(actual.contains(&expected), "{actual}");
+    }
 
     #[cfg(target_os = "windows")]
     #[test]
