@@ -1032,7 +1032,7 @@ impl VisualProjection {
             for wrapper in &self.inline_wrappers {
                 if !matches!(
                     source.get(wrapper.source.start..wrapper.content.start),
-                    Some("<strong>" | "<em>")
+                    Some("<strong>" | "<em>" | "<del>")
                 ) {
                     continue;
                 }
@@ -2369,6 +2369,15 @@ fn shift_or_split_runs(
     output
 }
 
+fn inline_delimiters<'a>(syntax: &'a str, event: &Event<'_>) -> Option<(&'a str, &'a str)> {
+    if let Event::Code(_) = event {
+        let ticks = &syntax[..syntax.bytes().take_while(|b| *b == b'`').count()];
+        Some((ticks, ticks))
+    } else {
+        crate::inline_format::InlineFormat::from_start(event).map(|kind| kind.delimiters(syntax))
+    }
+}
+
 /// Coalesce matching inline spans when removing a paragraph boundary.
 pub(crate) fn join_inline_paragraphs_range(source: &str, gap: Range<usize>) -> Range<usize> {
     fn edge_marker(source: &str, at_end: bool) -> String {
@@ -2377,19 +2386,9 @@ pub(crate) fn join_inline_paragraphs_range(source: &str, gap: Range<usize>) -> R
             if (at_end && range.end != source.len()) || (!at_end && range.start != 0) {
                 continue;
             }
-            let length = match event {
-                Event::Start(Tag::Strong | Tag::Strikethrough) => 2,
-                Event::Start(Tag::Emphasis) => 1,
-                Event::Code(_) => source[range.start..]
-                    .bytes()
-                    .take_while(|byte| *byte == b'`')
-                    .count(),
-                _ => continue,
-            };
-            markers.push((
-                range.start,
-                source[range.start..range.start + length].to_owned(),
-            ));
+            if let Some((open, close)) = inline_delimiters(&source[range.clone()], &event) {
+                markers.push((range.start, if at_end { close } else { open }));
+            }
         }
         markers.sort_by_key(|(at, _)| *at);
         if at_end {
@@ -2442,30 +2441,7 @@ pub fn complete_visual_enter(
             if !(range.start < newline && byte < range.end) {
                 continue;
             }
-            let delimiter = match event {
-                Event::Start(Tag::Strong) => {
-                    Some(source[range.start..].chars().take(2).collect::<String>())
-                }
-                Event::Start(Tag::Emphasis) => {
-                    Some(source[range.start..].chars().take(1).collect())
-                }
-                Event::Start(Tag::Strikethrough) => Some("~~".to_owned()),
-                Event::Code(_) => Some(
-                    source[range.start..]
-                        .chars()
-                        .take_while(|c| *c == '`')
-                        .collect(),
-                ),
-                _ => None,
-            };
-            if let Some(delimiter) = delimiter {
-                let (opening, closing) = if source[range.clone()].starts_with("<strong>") {
-                    ("<strong>".to_owned(), "</strong>".to_owned())
-                } else if source[range.clone()].starts_with("<em>") {
-                    ("<em>".to_owned(), "</em>".to_owned())
-                } else {
-                    (delimiter.clone(), delimiter)
-                };
+            if let Some((opening, closing)) = inline_delimiters(&source[range.clone()], &event) {
                 let inner = range.start + opening.len()..range.end - closing.len();
                 if inner.start < newline && byte < inner.end {
                     spans.push((range, opening, closing));
@@ -2475,12 +2451,12 @@ pub fn complete_visual_enter(
         spans.sort_by_key(|(range, _, _)| (range.start, std::cmp::Reverse(range.end)));
         let opening = spans
             .iter()
-            .map(|(_, opening, _)| opening.as_str())
+            .map(|(_, opening, _)| *opening)
             .collect::<String>();
         let closing = spans
             .iter()
             .rev()
-            .map(|(_, _, closing)| closing.as_str())
+            .map(|(_, _, closing)| *closing)
             .collect::<String>();
         source.insert_str(byte, &format!("\n{opening}"));
         source.insert_str(newline, &closing);
@@ -4158,6 +4134,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn join_single_tilde_spans_at_multibyte_paragraph_edges() {
+        for (first, last) in [("中", "🙂"), ("🙂", "甲"), ("é", "文")] {
+            let source = format!("~{first}~\n\n~{last}~");
+            let gap = source.find("\n\n").unwrap();
+            let range = join_inline_paragraphs_range(&source, gap..gap + 2);
+            assert_eq!(&source[range.clone()], "~\n\n~");
+            let mut merged = source;
+            merged.replace_range(range, "");
+            assert_eq!(merged, format!("~{first}{last}~"));
+        }
+    }
+
+    #[test]
+    fn strikethrough_split_and_join_respect_actual_delimiters_and_utf8() {
+        for (open, close) in [("~", "~"), ("~~", "~~"), ("<del>", "</del>")] {
+            let original = format!("{open}中🙂{close}");
+            let old = VisualProjection::from_markdown(&original);
+            assert_eq!(old.text(), "中🙂", "{original}");
+            let mut insert = old.apply_edit(&original, "中\n🙂", 2..2).unwrap();
+            insert.selection = complete_visual_enter(&mut insert.source, insert.selection, false);
+            let split = format!("{open}中{close}\n\n{open}🙂{close}");
+            assert_eq!(insert.source, split);
+            let after = VisualProjection::from_markdown(&split);
+            assert_eq!(after.text(), "中\n\n🙂");
+            assert_eq!(after.visual_char_range(&split, insert.selection), 3..3);
+            assert!(after.style_at(0).strikethrough && after.style_at(3).strikethrough);
+            let gap = split.find("\n\n").unwrap();
+            let mut joined = split.clone();
+            joined.replace_range(join_inline_paragraphs_range(&split, gap..gap + 2), "");
+            let merged = VisualProjection::from_markdown(&joined);
+            assert_eq!(merged.text(), "中🙂");
+            assert!(merged.style_at(0).strikethrough && merged.style_at(1).strikethrough);
+            if open != "<del>" {
+                assert_eq!(joined, original);
+            }
+        }
+    }
+
+    #[test]
     fn cross_paragraph_multiline_edits_preserve_text_styles_and_caret_at_both_edges() {
         let left = [
             "**中文**",
@@ -4170,6 +4185,7 @@ mod tests {
             "[**中文**](b.md)",
             "<strong>中文</strong>",
             "<em>中文</em>",
+            "<del>中文</del>",
             "`中文`",
             "**中 文**",
             "中文",
@@ -4186,6 +4202,7 @@ mod tests {
             "[甲乙](c.md)",
             "[**甲乙**](d.md)",
             "<strong>甲乙</strong>",
+            "<del>甲乙</del>",
             "`甲乙`",
             "甲乙",
             "**甲 乙**",

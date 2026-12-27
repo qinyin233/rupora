@@ -6393,3 +6393,43 @@ fn editor_ime_candidate_area_tracks_the_caret_in_a_tall_editor() {
         );
     }
 }
+
+#[test]
+fn styled_quick_link_retains_bold_italic_selection_and_history_in_every_editor() {
+    for mode in [ViewMode::Hybrid, ViewMode::Edit, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        let before = "A中文🙂B\n\n甲🙂\n乙\n";
+        app.session[0].content = before.into();
+        app.session[0].update_after_edit();
+        app.queue_editor_selection(1..3);
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        for key in [Key::B, Key::I, Key::K] {
+            shortcut_editor_frame(&mut app, &ctx, vec![command_key(key)]);
+            drain_ordered_input(&mut app, &ctx);
+        }
+        let linked = "A[***中文***](https://)🙂B\n\n甲🙂\n乙\n";
+        assert_eq!(app.session[0].content, linked, "{mode:?}");
+        assert_eq!(app.active_selection(0), 5..7, "{mode:?}");
+        let html = markdown::render_html_fragment(linked);
+        for tag in ["<strong>", "<em>", "<a "] {
+            assert!(html.contains(tag), "{html}");
+        }
+        for expected in ["A***中文***🙂B", "A**中文**🙂B", "A中文🙂B"] {
+            app.undo_active();
+            shortcut_editor_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.session[0].content, format!("{expected}\n\n甲🙂\n乙\n"));
+        }
+        assert_eq!(app.active_selection(0), 1..3);
+        for _ in 0..3 {
+            app.redo_active();
+            shortcut_editor_frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.session[0].content, linked);
+        assert_eq!(app.active_selection(0), 5..7);
+    }
+}

@@ -280,12 +280,8 @@ pub fn paste_url_as_markdown_link(
     let end = char_to_byte(text, selection.end);
     let label = escape_link_label(&text[start..end]);
     let destination = escape_link_destination(url);
-    let replacement = format!("[{label}]({destination})");
-    let selection = protect_link_prefix(text, selection, false);
-    let start = char_to_byte(text, selection.start);
-    let end = char_to_byte(text, selection.end);
-    text.replace_range(start..end, &replacement);
-    let cursor = selection.start + replacement.chars().count();
+    let inserted = link::insert(text, start..end, &label, &destination);
+    let cursor = text[..inserted.link.end].chars().count();
     Some(cursor..cursor)
 }
 
@@ -299,17 +295,24 @@ pub fn insert_resource_link(
     let selection = clamp_char_range(text, selection);
     let label = escape_link_label(label);
     let destination = escape_link_destination(destination);
-    let replacement = if image {
-        format!("![{label}]({destination})")
-    } else {
-        format!("[{label}]({destination})")
-    };
-    let selection = protect_link_prefix(text, selection, image);
-    replace_range(text, selection, &replacement)
+    if image {
+        let extra = protect_link_prefix(text, char_to_byte(text, selection.start), true);
+        return replace_range(
+            text,
+            selection.start + extra..selection.end + extra,
+            &format!("![{label}]({destination})"),
+        );
+    }
+    let start = char_to_byte(text, selection.start);
+    let end = char_to_byte(text, selection.end);
+    let inserted = link::insert(text, start..end, &label, &destination);
+    let cursor = text[..inserted.link.end].chars().count();
+    cursor..cursor
 }
 
-fn protect_link_prefix(text: &mut String, selection: Range<usize>, image: bool) -> Range<usize> {
-    let start = char_to_byte(text, selection.start);
+/// Escape an ambiguous prefix before a link or image at byte `start`.
+/// The added character, if any, is always one ASCII byte.
+fn protect_link_prefix(text: &mut String, start: usize, image: bool) -> usize {
     let prefix = &text[..start];
     let escape_at = if !image
         && prefix.ends_with('!')
@@ -344,12 +347,12 @@ fn protect_link_prefix(text: &mut String, selection: Range<usize>, image: bool) 
                         )
                 });
         if literal_context {
-            return selection;
+            return 0;
         }
         text.insert(at, '\\');
-        selection.start + 1..selection.end + 1
+        1
     } else {
-        selection
+        0
     }
 }
 
@@ -1420,18 +1423,11 @@ fn toggle_code_block(text: &mut String, selection: Range<usize>) -> Range<usize>
 }
 
 fn insert_link(text: &mut String, selection: Range<usize>) -> Range<usize> {
-    let selection = protect_link_prefix(text, selection, false);
-    let start_byte = char_to_byte(text, selection.start);
-    let end_byte = char_to_byte(text, selection.end);
-    if selection.is_empty() {
-        text.insert_str(start_byte, "[](https://)");
-        let cursor = selection.start + 1;
-        return cursor..cursor;
-    }
-    let label = escape_selected_link_label(&text[start_byte..end_byte]);
-    let end = selection.start + 1 + label.chars().count();
-    text.replace_range(start_byte..end_byte, &format!("[{label}](https://)"));
-    selection.start + 1..end
+    let start = char_to_byte(text, selection.start);
+    let end = char_to_byte(text, selection.end);
+    let label = escape_selected_link_label(&text[start..end]);
+    let inserted = link::insert(text, start..end, &label, "https://");
+    byte_range_to_char_range(text, inserted.label)
 }
 
 fn escape_selected_link_label(label: &str) -> String {

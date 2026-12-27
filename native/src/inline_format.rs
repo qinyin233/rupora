@@ -10,6 +10,7 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 pub(crate) enum InlineFormat {
     Strong,
     Emphasis,
+    Strikethrough,
 }
 
 impl InlineFormat {
@@ -25,13 +26,41 @@ impl InlineFormat {
         match self {
             Self::Strong => ("<strong>", "</strong>"),
             Self::Emphasis => ("<em>", "</em>"),
+            Self::Strikethrough => ("<del>", "</del>"),
         }
+    }
+
+    pub(crate) fn from_start(event: &Event<'_>) -> Option<Self> {
+        match event {
+            Event::Start(Tag::Strong) => Some(Self::Strong),
+            Event::Start(Tag::Emphasis) => Some(Self::Emphasis),
+            Event::Start(Tag::Strikethrough) => Some(Self::Strikethrough),
+            _ => None,
+        }
+    }
+
+    /// The parser accepts both single and double tildes. A fixed width
+    /// could cut through the first UTF-8 character of a single-tilde span.
+    pub(crate) fn delimiters(self, syntax: &str) -> (&str, &str) {
+        let html = self.html();
+        if syntax.starts_with(html.0) {
+            return html;
+        }
+        let width = match self {
+            Self::Strong => 2,
+            Self::Emphasis => 1,
+            Self::Strikethrough if syntax.starts_with("~~") => 2,
+            Self::Strikethrough => 1,
+        };
+        let marker = &syntax[..width];
+        (marker, marker)
     }
 
     fn tag(self) -> Tag<'static> {
         match self {
             Self::Strong => Tag::Strong,
             Self::Emphasis => Tag::Emphasis,
+            Self::Strikethrough => Tag::Strikethrough,
         }
     }
 }
@@ -63,24 +92,23 @@ pub(crate) fn matching_body<'a>(
 }
 
 pub(crate) fn spans(source: &str) -> Vec<FormatSpan> {
+    // The bold/italic toggle handles only these two styles. Never unwrap
+    // a strike when resolving a mixed emphasis selection.
+    style_spans(source)
+        .filter(|span| span.kind != InlineFormat::Strikethrough)
+        .collect()
+}
+
+pub(crate) fn style_spans(source: &str) -> impl Iterator<Item = FormatSpan> + '_ {
     events(
         source,
         Parser::new_ext(source, crate::markdown::parser_options()).into_offset_iter(),
     )
     .filter_map(|(event, syntax)| {
-        let kind = match event {
-            Event::Start(Tag::Strong) => InlineFormat::Strong,
-            Event::Start(Tag::Emphasis) => InlineFormat::Emphasis,
-            _ => return None,
-        };
-        let (open, close) = kind.html();
-        let html = source[syntax.clone()].starts_with(open);
-        let body = if html {
-            syntax.start + open.len()..syntax.end - close.len()
-        } else {
-            let width = if kind == InlineFormat::Strong { 2 } else { 1 };
-            syntax.start + width..syntax.end - width
-        };
+        let kind = InlineFormat::from_start(&event)?;
+        let (open, close) = kind.delimiters(&source[syntax.clone()]);
+        let html = open.starts_with('<');
+        let body = syntax.start + open.len()..syntax.end - close.len();
         Some(FormatSpan {
             kind,
             syntax,
@@ -88,7 +116,6 @@ pub(crate) fn spans(source: &str) -> Vec<FormatSpan> {
             html,
         })
     })
-    .collect()
 }
 
 pub(crate) fn events<'a>(
@@ -97,7 +124,7 @@ pub(crate) fn events<'a>(
 ) -> impl Iterator<Item = (Event<'a>, Range<usize>)> {
     // Keep the common Markdown-only path streaming and allocation-free.
     let mut raw = Some(input);
-    let promoted = ["<strong>", "<em>"]
+    let promoted = ["<strong>", "<em>", "<del>"]
         .iter()
         .any(|tag| source.contains(tag))
         .then(|| promote(raw.take().unwrap().collect()));
@@ -136,6 +163,8 @@ fn promote(mut input: Vec<(Event<'_>, Range<usize>)>) -> Vec<(Event<'_>, Range<u
                     "</strong>" => Some((InlineFormat::Strong, false)),
                     "<em>" => Some((InlineFormat::Emphasis, true)),
                     "</em>" => Some((InlineFormat::Emphasis, false)),
+                    "<del>" => Some((InlineFormat::Strikethrough, true)),
+                    "</del>" => Some((InlineFormat::Strikethrough, false)),
                     _ => None,
                 };
                 match tag {
@@ -163,6 +192,7 @@ fn promote(mut input: Vec<(Event<'_>, Range<usize>)>) -> Vec<(Event<'_>, Range<u
         let end_tag = match kind {
             InlineFormat::Strong => TagEnd::Strong,
             InlineFormat::Emphasis => TagEnd::Emphasis,
+            InlineFormat::Strikethrough => TagEnd::Strikethrough,
         };
         input[end] = (Event::End(end_tag), syntax);
     }

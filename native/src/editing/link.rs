@@ -1,12 +1,14 @@
 //! Edit one inline Markdown link in the same source block and revision that
 //! opened the dialog. Keep the user's spelling of untouched fields.
+mod insertion;
+
+pub(super) use insertion::insert;
+
 use std::ops::Range;
 
 use pulldown_cmark::{Event, LinkType, Tag, TagEnd};
 
-use super::{
-    byte_range_to_char_range, char_to_byte, escape_selected_link_label, protect_link_prefix,
-};
+use super::{byte_range_to_char_range, char_to_byte, escape_selected_link_label};
 use crate::{
     document::{Document, EditKind, EditSelection, SnapshotToken},
     markdown::{self, ReferenceDefinitions},
@@ -129,29 +131,31 @@ impl LinkDraft {
         let block = document.content.get(self.block.clone()).ok_or(STALE)?;
         let raw = block.get(self.target.clone()).ok_or(STALE)?;
         let destination = self.destination.trim();
-        let replacement = if remove {
-            let old = self.original.as_ref().ok_or(UNSUPPORTED)?;
-            raw[old.label.clone()].to_owned()
-        } else {
+        if !remove {
             self.validate()?;
-            self.markdown(raw, destination)
-        };
-        if replacement.len() > MAX_BYTES {
-            return Err(TOO_LONG);
-        }
-        if raw == replacement {
-            return self.selection.range.clone().ok_or(STALE);
         }
         let mut updated = block.to_owned();
-        let mut range = self.target.clone();
-        if !self.existing() {
-            let selection = byte_range_to_char_range(block, range.clone());
-            protect_link_prefix(&mut updated, selection, false);
-            let extra = updated.len() - block.len();
-            range = range.start + extra..range.end + extra;
+        let inserted = if let Some(old) = &self.original {
+            let replacement = if remove {
+                raw[old.label.clone()].to_owned()
+            } else {
+                self.updated_markdown(old, raw, destination)
+            };
+            if raw == replacement {
+                return self.selection.range.clone().ok_or(STALE);
+            }
+            updated.replace_range(self.target.clone(), &replacement);
+            self.target.start..self.target.start + replacement.len()
+        } else if remove {
+            return Err(UNSUPPORTED);
+        } else {
+            let label = self.label_source(destination);
+            let suffix = format!("{}{}", url_source(destination), self.title_source());
+            insert(&mut updated, self.target.clone(), &label, &suffix).link
+        };
+        if inserted.len() > MAX_BYTES {
+            return Err(TOO_LONG);
         }
-        updated.replace_range(range.clone(), &replacement);
-        let inserted = range.start..range.start + replacement.len();
         if !remove {
             let refs = document.cached_references();
             let exact = markdown::events_with_references(&updated, &refs).any(|(event, bounds)| {
@@ -192,38 +196,36 @@ impl LinkDraft {
         Ok(after)
     }
 
-    fn markdown(&self, raw: &str, destination: &str) -> String {
-        let title = || {
-            if self.title.is_empty() {
-                String::new()
-            } else {
-                format!(" \"{}\"", escape_value(&self.title).replace('"', "\\\""))
-            }
-        };
-        let label = || {
-            if self.label.trim().is_empty() {
-                super::escape_link_label(destination)
-            } else {
-                escape_selected_link_label(&self.label)
-            }
-        };
-        if let Some(old) = &self.original {
-            // Work right to left. The offsets are for the untouched source.
-            let mut result = raw.to_owned();
-            if old.title != self.title {
-                result.replace_range(old.destination.end..raw.len() - 1, &title());
-            }
-            if old.url != destination {
-                result.replace_range(old.destination.clone(), &url_source(destination));
-            }
-            if raw[old.label.clone()] != self.label
-                || (old.label.is_empty() && old.url != destination)
-            {
-                result.replace_range(old.label.clone(), &label());
-            }
-            return result;
+    fn title_source(&self) -> String {
+        if self.title.is_empty() {
+            String::new()
+        } else {
+            format!(" \"{}\"", escape_value(&self.title).replace('"', "\\\""))
         }
-        format!("[{}]({}{})", label(), url_source(destination), title())
+    }
+
+    fn label_source(&self, destination: &str) -> String {
+        if self.label.trim().is_empty() {
+            super::escape_link_label(destination)
+        } else {
+            escape_selected_link_label(&self.label)
+        }
+    }
+
+    fn updated_markdown(&self, old: &Inline, raw: &str, destination: &str) -> String {
+        // Work right to left. The offsets are for the untouched source.
+        let mut result = raw.to_owned();
+        if old.title != self.title {
+            result.replace_range(old.destination.end..raw.len() - 1, &self.title_source());
+        }
+        if old.url != destination {
+            result.replace_range(old.destination.clone(), &url_source(destination));
+        }
+        if raw[old.label.clone()] != self.label || (old.label.is_empty() && old.url != destination)
+        {
+            result.replace_range(old.label.clone(), &self.label_source(destination));
+        }
+        result
     }
 }
 
@@ -450,6 +452,233 @@ mod tests {
             None
         });
         d
+    }
+
+    #[test]
+    fn link_placement_only_adds_link_style_to_selected_characters() {
+        use crate::editing::{MarkdownCommand, apply_markdown_command};
+        use crate::wysiwyg::VisualProjection;
+        let styles = |p: &VisualProjection| {
+            p.runs_for(p.text())
+                .into_iter()
+                .flat_map(|r| std::iter::repeat_n(r.style, r.range.len()))
+                .collect::<Vec<_>>()
+        };
+        let mut count = 0;
+        for (open, close) in [
+            ("*", "*"),
+            ("**", "**"),
+            ("***", "***"),
+            ("_", "_"),
+            ("__", "__"),
+            ("~", "~"),
+            ("~~", "~~"),
+            ("*~~", "~~*"),
+            ("~~**", "**~~"),
+            ("**_", "_**"),
+            ("<em>", "</em>"),
+            ("<strong>", "</strong>"),
+            ("<del>", "</del>"),
+        ] {
+            for (prefix, suffix) in [
+                ("A", "B"),
+                ("前", "🙂"),
+                ("!", "B"),
+                ("", ""),
+                ("。", "。"),
+                ("A", ""),
+                ("", "B"),
+                (" ", " "),
+            ] {
+                let before = format!("{prefix}{open}中甲文{close}{suffix}");
+                let old = VisualProjection::from_markdown(&before);
+                // A delimiter can be literal in this context, e.g. a_b_c.
+                if old.text() != format!("{prefix}中甲文{suffix}") {
+                    continue;
+                }
+                for selected in ["中", "中甲", "中甲文", "甲", "甲文", "文"] {
+                    let start = before.find(selected).unwrap();
+                    let original = byte_range_to_char_range(&before, start..start + selected.len());
+                    let range = old.visual_char_range(&before, original.clone());
+                    let mut wanted = styles(&old);
+                    for style in &mut wanted[range.clone()] {
+                        style.link = true;
+                    }
+                    let mut actual = before.clone();
+                    let next = apply_markdown_command(&mut actual, original, MarkdownCommand::Link);
+                    let new = VisualProjection::from_markdown(&actual);
+                    assert_eq!(
+                        new.text(),
+                        old.text(),
+                        "{before:?} with {selected} → {actual:?}"
+                    );
+                    assert_eq!(new.visual_char_range(&actual, next), range, "{actual:?}");
+                    assert_eq!(
+                        styles(&new),
+                        wanted,
+                        "{before:?} with {selected} → {actual:?}"
+                    );
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 456);
+    }
+
+    #[test]
+    fn links_over_styled_words_retain_emphasis_and_the_exact_selection() {
+        use crate::editing::{MarkdownCommand, apply_markdown_command, paste_url_as_markdown_link};
+        use crate::wysiwyg::VisualProjection;
+        let url = "https://example.org/a";
+        for (before, selected, tag) in [
+            ("A**中文**🙂B", "中文", "strong"),
+            ("A***中文***🙂B", "中文", "em"),
+            ("A*中文*B", "中文", "em"),
+            ("A**中文**B", "中", "strong"),
+            ("A**中文**B", "文", "strong"),
+            ("前**中文**后", "中文", "strong"),
+            ("!**中文**B", "中文", "strong"),
+            ("A~~中文~~B", "中文", "del"),
+            ("A~~中文~~B", "中", "del"),
+            ("A~~中文~~B", "文", "del"),
+            ("A***中文**行*B", "中文", "strong"),
+            ("A***中文***B", "中", "strong"),
+            ("A**中文**B", "中文", "strong"),
+            ("A<strong>中文</strong>B", "中文", "strong"),
+            ("**中文**", "中文", "strong"),
+        ] {
+            let at = before.find(selected).unwrap();
+            let original = byte_range_to_char_range(before, at..at + selected.len());
+            let old = VisualProjection::from_markdown(before);
+            for quick in [true, false] {
+                let mut actual = before.to_owned();
+                let next = if quick {
+                    apply_markdown_command(&mut actual, original.clone(), MarkdownCommand::Link)
+                } else {
+                    paste_url_as_markdown_link(&mut actual, original.clone(), url).unwrap()
+                };
+                let projection = VisualProjection::from_markdown(&actual);
+                assert_eq!(
+                    projection.text(),
+                    old.text(),
+                    "{before:?} selecting {selected:?} → {actual:?}"
+                );
+                let html = markdown::render_html_fragment(&actual);
+                assert!(html.contains(&format!("<{tag}>")), "{actual} → {html}");
+                assert_eq!(html.matches("<a ").count(), 1, "{actual} → {html}");
+                if !quick {
+                    assert!(
+                        html.contains(&format!("href=\"{url}\"")),
+                        "{actual} → {html}"
+                    );
+                }
+                if before.contains("***") {
+                    assert!(html.contains("<strong>"), "{html}");
+                }
+                if quick {
+                    assert_eq!(
+                        &actual[char_to_byte(&actual, next.start)..char_to_byte(&actual, next.end)],
+                        selected,
+                        "{actual:?}"
+                    );
+                } else {
+                    assert!(next.is_empty());
+                    assert_eq!(actual.chars().nth(next.start - 1), Some(')'), "{actual}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_styled_text_with_resource_links_keeps_the_original_context() {
+        use crate::editing::insert_resource_link;
+        use crate::wysiwyg::VisualProjection;
+        for (before, selected, expected) in [
+            ("A**中文**🙂", "中文", "A[**附件**](notes%20a.md)🙂"),
+            ("前***中文***后", "中文", "前[***附件***](notes%20a.md)后"),
+            ("!**中文**B", "中文", r"\![**附件**](notes%20a.md)B"),
+            ("**中文**", "中文", "**[附件](notes%20a.md)**"),
+            ("A~~中文~~B", "文", "A<del>中[附件](notes%20a.md)</del>B"),
+        ] {
+            let mut actual = before.to_owned();
+            let at = before.find(selected).unwrap();
+            let range = byte_range_to_char_range(before, at..at + selected.len());
+            let result = insert_resource_link(&mut actual, range, "附件", "notes a.md", false);
+            assert_eq!(actual, expected);
+            assert!(result.is_empty());
+            assert_eq!(actual.chars().nth(result.start - 1), Some(')'));
+            let projected = VisualProjection::from_markdown(&actual);
+            let old = VisualProjection::from_markdown(before);
+            assert_eq!(projected.text(), old.text().replace(selected, "附件"));
+        }
+    }
+
+    #[test]
+    fn linking_a_partial_span_does_not_rewrite_unrelated_outer_markers() {
+        let mut source = "**外侧 A*中文*B 末尾**".to_owned();
+        let at = source.chars().position(|ch| ch == '中').unwrap();
+        let selected = crate::editing::apply_markdown_command(
+            &mut source,
+            at..at + 1,
+            crate::editing::MarkdownCommand::Link,
+        );
+        assert_eq!(source, "**外侧 A<em>[中](https://)文</em>B 末尾**");
+        assert_eq!(selected, 11..12);
+    }
+
+    #[test]
+    fn editing_the_label_of_a_partial_link_keeps_unselected_text_styled() {
+        let mut d = doc("A**中文**B");
+        let mut draft = LinkDraft::open(&mut d, 3..4).unwrap();
+        draft.label = "标签".into();
+        draft.destination = "notes.md".into();
+        draft.apply(&mut d, false).unwrap();
+        assert_eq!(d.content, "A<strong>[标签](notes.md)文</strong>B");
+        let mut again = LinkDraft::open(&mut d, 10..11).unwrap();
+        assert!(again.existing());
+        assert_eq!(again.label, "标签");
+        again.label = "章".into();
+        again.apply(&mut d, false).unwrap();
+        assert_eq!(d.content, "A<strong>[章](notes.md)文</strong>B");
+        let draft = LinkDraft::open(&mut d, 10..11).unwrap();
+        let selection = draft.apply(&mut d, true).unwrap();
+        assert_eq!(d.content, "A<strong>章文</strong>B");
+        assert_eq!(selection, 9..10);
+        for _ in 0..3 {
+            d.undo().unwrap();
+        }
+        assert_eq!(d.content, "A**中文**B");
+    }
+
+    #[test]
+    fn styled_link_dialog_preserves_undo_and_link_fields() {
+        let before = "# 湖岸记\n\nA**中文**🙂B\n\n甲🙂\n乙\n";
+        let position = before[..before.find('中').unwrap()].chars().count();
+        let selected = position..position + 2;
+        let mut d = doc(before);
+        let mut draft = LinkDraft::open(&mut d, selected.clone()).unwrap();
+        assert_eq!(draft.label, "中文");
+        draft.destination = "#湖岸记".to_owned();
+        draft.title = "读者提示".to_owned();
+        let after = draft.apply(&mut d, false).unwrap();
+        assert_eq!(
+            d.content,
+            before.replace("**中文**", "[**中文**](#湖岸记 \"读者提示\")")
+        );
+        assert_eq!(d.content.chars().nth(after.start), Some('🙂'));
+        assert_eq!(d.undo().unwrap().selection, Some(selected));
+        assert_eq!(d.content, before);
+        assert_eq!(d.redo().unwrap().selection, Some(after));
+        let mut again = LinkDraft::open(&mut d, position..position).unwrap();
+        assert!(again.existing());
+        assert_eq!(again.destination, "#湖岸记");
+        assert_eq!(again.title, "读者提示");
+        again.destination = "notes.md".into();
+        again.apply(&mut d, false).unwrap();
+        assert!(d.content.contains("[**中文**](notes.md \"读者提示\")"));
+        let remove = LinkDraft::open(&mut d, position..position).unwrap();
+        remove.apply(&mut d, true).unwrap();
+        assert_eq!(d.content, before);
     }
 
     #[test]
