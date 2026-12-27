@@ -95,6 +95,7 @@ impl Drop for IsolatedLocks {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 enum Scenario {
     ExistingDocument,
+    BackgroundDocument,
     NewDocument,
     RecoveryRewrite,
     TimedRecoveryRewrite,
@@ -103,7 +104,7 @@ enum Scenario {
 impl Scenario {
     fn writer(self) -> &'static str {
         match self {
-            Self::ExistingDocument | Self::NewDocument => "document",
+            Self::ExistingDocument | Self::BackgroundDocument | Self::NewDocument => "document",
             Self::RecoveryRewrite | Self::TimedRecoveryRewrite => "recovery",
         }
     }
@@ -151,6 +152,14 @@ fn interrupted_save_child() {
     });
     match spec.scenario {
         Scenario::ExistingDocument => document.save(false).unwrap(),
+        Scenario::BackgroundDocument => {
+            let snapshot = document.snapshot();
+            edit_to(&mut document, "typing after save");
+            crate::document::saving::SaveJob::start(&document, snapshot)
+                .unwrap()
+                .finish(&mut document)
+                .unwrap();
+        }
         Scenario::NewDocument => document.save_as(target, false).unwrap(),
         Scenario::RecoveryRewrite | Scenario::TimedRecoveryRewrite => {
             let mut untitled = Document::untitled(2);
@@ -383,7 +392,11 @@ fn read_document(path: &Path) -> Option<String> {
 
 #[test]
 fn process_termination_during_document_save_preserves_disk_and_checkpoint() {
-    for scenario in [Scenario::ExistingDocument, Scenario::NewDocument] {
+    for scenario in [
+        Scenario::ExistingDocument,
+        Scenario::BackgroundDocument,
+        Scenario::NewDocument,
+    ] {
         for stage in STAGES {
             let directory = fixture(scenario);
             let root = directory.path();
@@ -405,7 +418,7 @@ fn process_termination_during_document_save_preserves_disk_and_checkpoint() {
             let disk = read_document(&target);
             let expected_disk = if is_committed(stage) {
                 Some(LATEST)
-            } else if matches!(scenario, Scenario::ExistingDocument) {
+            } else if !matches!(scenario, Scenario::NewDocument) {
                 Some(BASE)
             } else {
                 None
@@ -418,7 +431,7 @@ fn process_termination_during_document_save_preserves_disk_and_checkpoint() {
             let recovered = recover(entries.remove(0));
             assert_eq!(recovered.warning, None, "{scenario:?}/{stage}");
             assert!(recovered.document.dirty);
-            if matches!(scenario, Scenario::ExistingDocument) && is_committed(stage) {
+            if !matches!(scenario, Scenario::NewDocument) && is_committed(stage) {
                 // The previous checkpoint and the newer committed document
                 // changed the same line. Never silently substitute the old draft.
                 assert!(recovered.conflicts > 0);

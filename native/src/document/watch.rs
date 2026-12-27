@@ -80,14 +80,9 @@ impl Review {
     /// must turn a pending clean reload into a conflict.
     pub fn reconcile(self, document: &Document) -> Option<Observed> {
         let check = &self.check;
-        let same_baseline = match (&check.fingerprint, &document.file_fingerprint) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
         if check.id() != document.id()
             || document.path.as_ref() != Some(&check.path)
-            || !same_baseline
+            || !document.has_baseline(&check.fingerprint)
         {
             return None;
         }

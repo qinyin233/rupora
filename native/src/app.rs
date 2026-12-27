@@ -52,6 +52,7 @@ mod opening;
 mod outline;
 mod palette;
 mod quick_open;
+mod save_queue;
 mod saving;
 mod search;
 mod shell;
@@ -289,10 +290,13 @@ fn split_native_input(
 
 pub struct RuporaApp {
     editor_surface: EditorSurface,
+    // Drop the writer before the session releases its file locks.
+    saves: save_queue::SaveQueue,
     session: DocumentSession,
     state: PersistedState,
     status: String,
     allow_close: bool,
+    waiting_to_exit: bool,
     discard_recovery_on_exit: bool,
     recovery_store: RecoveryStore,
     last_recovery_write: Instant,
@@ -457,10 +461,12 @@ impl RuporaApp {
     ) -> Self {
         Self {
             editor_surface: EditorSurface::default(),
+            saves: save_queue::SaveQueue::default(),
             session: DocumentSession::default(),
             state,
             status: String::new(),
             allow_close: false,
+            waiting_to_exit: false,
             discard_recovery_on_exit: false,
             recovery_store,
             last_recovery_write: Instant::now(),
@@ -677,6 +683,7 @@ impl RuporaApp {
         {
             return;
         }
+        self.finish_saves();
         if self.session[index].dirty {
             let document = &self.session[index];
             let name = document
@@ -698,6 +705,7 @@ impl RuporaApp {
 
         let id = self.session[index].id();
         self.trail.forget(id);
+        self.saves.forget(id);
         self.external_changes.forget(id);
         let was_active = self.session.active_index() == Some(index);
         self.store_active_view_state();
@@ -1188,7 +1196,7 @@ impl RuporaApp {
                 self.editor_surface.cancel_focus_request();
                 self.shortcut_draft = Some(self.state.key_bindings.clone());
             }
-            AppCommand::Save => self.save_active(false),
+            AppCommand::Save => self.request_save(),
             AppCommand::SaveAll => {
                 self.save_all();
             }
@@ -1598,7 +1606,7 @@ impl RuporaApp {
     }
 
     fn schedule_recovery_snapshot(&mut self) {
-        if self.recovery_store.writing() {
+        if self.saves.busy() || self.recovery_store.writing() {
             return;
         }
         self.last_recovery_write = Instant::now();
@@ -1677,11 +1685,12 @@ impl RuporaApp {
             return;
         }
         let repaint = ctx.clone();
-        let events = self
-            .external_changes
-            .poll(&mut self.session, Instant::now(), move || {
-                repaint.request_repaint()
-            });
+        let events = self.external_changes.poll_excluding_saves(
+            &mut self.session,
+            Instant::now(),
+            |id| self.saves.pending(id),
+            move || repaint.request_repaint(),
+        );
         self.apply_external_events(events);
         if self.external_changes.pending() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1726,6 +1735,7 @@ impl RuporaApp {
     }
 
     fn reconcile_reloaded_document(&mut self, id: u64) {
+        self.saves.forget(id);
         self.trail.forget(id);
         self.editor_surface.forget(id);
         if self.session.active_id() == Some(id) {
@@ -1741,7 +1751,9 @@ impl RuporaApp {
         let Some(path) = self.session[index].path.clone() else {
             return;
         };
-        if !self.external_changes.has_conflict(self.session[index].id()) {
+        if self.saves.pending(self.session[index].id())
+            || !self.external_changes.has_conflict(self.session[index].id())
+        {
             return;
         }
 
@@ -2365,6 +2377,7 @@ impl eframe::App for RuporaApp {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
         }
+        self.poll_saves(ctx);
         self.poll_export(ctx);
         self.poll_open(ctx);
         // A later open request must not change which document receives a
@@ -2473,6 +2486,7 @@ impl eframe::App for RuporaApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.finish_saves();
         if self.finish_recovery_on_exit().is_err() {
             diagnostics::append_event("WARN", "Could not finalize draft recovery on exit").ok();
         }

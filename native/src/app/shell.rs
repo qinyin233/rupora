@@ -988,8 +988,10 @@ impl RuporaApp {
                         if let Some(error) = &self.recovery_error {
                             // Keep the warning visible across ordinary status
                             // updates, even if there is no room for statistics.
-                            let pending = self.recovery_store.writing();
-                            let (label, hint) = if pending {
+                            let pending = self.recovery_store.writing() || self.saves.busy();
+                            let (label, hint) = if self.saves.busy() {
+                                ("草稿备份待重试", "当前保存结束后，会用最新的文稿重试备份。")
+                            } else if pending {
                                 ("正在重试草稿备份…", "正在重试。请手动保存重要修改。")
                             } else {
                                 (
@@ -1016,7 +1018,13 @@ impl RuporaApp {
                             }
                             ui.add_space(12.0);
                         }
-                        if self.exporting.show(ui, palette, &mut self.status)
+                        if self.save_status(ui, palette)
+                            || self.exporting.show(
+                                ui,
+                                palette,
+                                &mut self.status,
+                                &mut self.waiting_to_exit,
+                            )
                             || self.opening_status(ui, palette)
                         {
                             return;

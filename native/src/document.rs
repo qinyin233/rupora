@@ -24,6 +24,7 @@ use crate::{
 
 pub(crate) mod loader;
 mod marks;
+pub(crate) mod saving;
 pub(crate) use marks::TextMark;
 pub(crate) mod watch;
 
@@ -288,6 +289,14 @@ impl Document {
         SnapshotToken {
             document_id: self.id,
             revision: self.revision,
+        }
+    }
+
+    fn has_baseline(&self, previous: &Option<Arc<FileFingerprint>>) -> bool {
+        match (previous, &self.file_fingerprint) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
         }
     }
 
@@ -655,11 +664,16 @@ impl Document {
         {
             return Ok(false);
         }
-        let content = self.line_ending.apply(&self.content);
-        let bytes = encode_text(&content, &encoding)?;
-        ensure_document_size(bytes.len())?;
-        write_atomically(path, &bytes, &target_fingerprint)?;
-        self.file_fingerprint = Some(Arc::new(fingerprint_from_bytes(path, &bytes)));
+        self.file_fingerprint = Some(
+            saving::save_text(
+                path,
+                &self.content,
+                self.line_ending,
+                &encoding,
+                target_fingerprint.as_ref(),
+            )
+            .map_err(|error| error.describe(path))?,
+        );
         self.saved_content.clone_from(&self.content);
         self.dirty = false;
         self.typing_group_open = false;
@@ -699,15 +713,19 @@ impl Document {
         if target_fingerprint.is_some() && !overwrite_existing {
             return Err(format!("目标文件已存在：{}", path.display()));
         }
-        let content = self.line_ending.apply(&self.content);
-        let bytes = encode_text(&content, &encoding)?;
-        ensure_document_size(bytes.len())?;
-        write_atomically(&path, &bytes, &target_fingerprint)?;
+        let written = saving::save_text(
+            &path,
+            &self.content,
+            self.line_ending,
+            &encoding,
+            target_fingerprint.as_ref(),
+        )
+        .map_err(|error| error.describe(&path))?;
 
-        self.path = Some(path.clone());
+        self.path = Some(path);
         self.lock = Some(new_lock);
         self.encoding = encoding;
-        self.file_fingerprint = Some(Arc::new(fingerprint_from_bytes(&path, &bytes)));
+        self.file_fingerprint = Some(written);
         self.saved_content.clone_from(&self.content);
         self.dirty = false;
         self.typing_group_open = false;
@@ -1159,12 +1177,45 @@ fn decode_bytes(bytes: Vec<u8>) -> Result<DecodedText, String> {
     };
     let (text, _, had_errors) = encoding.decode(bytes);
     if had_errors {
+        drop(text);
+        if let Some(decoded) = retry_chinese_prefix(bytes, encoding) {
+            return Ok(decoded);
+        }
         return Err(format!(
             "检测为 {}，但输入包含无法无损解码的字节",
             encoding.name()
         ));
     }
     Ok(DecodedText {
+        text: text.into_owned(),
+        encoding: TextEncoding::Legacy(encoding),
+    })
+}
+
+/// A long repetitive tail can dominate the charset detector's guess.
+/// Only reconsider a failed decoding, require independent evidence for
+/// Chinese text and verify a byte-for-byte round trip of the entire file.
+fn retry_chinese_prefix(bytes: &[u8], failed: &'static Encoding) -> Option<DecodedText> {
+    const PREFIX: usize = 8 * 1024;
+    if bytes.len() <= PREFIX || failed == GBK || failed == GB18030 {
+        return None;
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(&bytes[..PREFIX], false);
+    if detector.guess(None, true) != GBK {
+        return None;
+    }
+    let encoding = if contains_gb18030_four_byte_sequence(bytes) {
+        GB18030
+    } else {
+        GBK
+    };
+    let text = encoding.decode_without_bom_handling_and_without_replacement(bytes)?;
+    let (encoded, _, errors) = encoding.encode(&text);
+    if errors || encoded.as_ref() != bytes {
+        return None;
+    }
+    Some(DecodedText {
         text: text.into_owned(),
         encoding: TextEncoding::Legacy(encoding),
     })
@@ -1264,7 +1315,7 @@ fn encode_text(text: &str, encoding: &TextEncoding) -> Result<Vec<u8>, String> {
             let (bytes, _, had_errors) = encoding.encode(text);
             if had_errors {
                 Err(format!(
-                    "内容包含无法用 {} 表示的字符；请在更多菜单中选择“另存为 UTF-8…”",
+                    "文稿包含 {} 无法表示的字符。选择“另存为 UTF-8…”可保留这些内容。",
                     encoding.name()
                 ))
             } else {
@@ -1434,30 +1485,14 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
-fn write_atomically(
-    path: &Path,
-    bytes: &[u8],
-    expected: &Option<FileFingerprint>,
-) -> Result<(), String> {
-    write_verified(path, bytes, expected.is_some(), || {
-        if &fingerprint(path)? != expected {
-            return Err(format!(
-                "文件在保存期间发生变化：{}。已保留磁盘版本，请重新检查后再保存。",
-                path.display()
-            ));
-        }
-        Ok(())
-    })
-}
-
 /// Write and sync before checking that the original target is still current.
 /// A missing destination must stay missing all the way through the rename.
-pub(crate) fn write_verified(
+pub(crate) fn write_verified<E: From<String>>(
     path: &Path,
     bytes: &[u8],
     overwrite: bool,
-    verify: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    verify: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -1487,7 +1522,7 @@ pub(crate) fn write_verified(
     crate::interrupted_save_tests::checkpoint("document", "file-synced");
     #[cfg(test)]
     if FAIL_BEFORE_ATOMIC_PERSIST.with(|failure| failure.replace(false)) {
-        return Err("测试注入：临时文件同步后、原子替换前失败".to_owned());
+        return Err("测试注入：临时文件同步后、原子替换前失败".to_owned().into());
     }
     #[cfg(test)]
     if CREATE_TARGET_BEFORE_ATOMIC_PERSIST.with(|create| create.replace(false)) {
@@ -2248,6 +2283,22 @@ mod tests {
         let decoded = decode_bytes(bytes.into_owned()).unwrap();
         assert_eq!(decoded.text, original);
         assert_eq!(decoded.encoding, TextEncoding::Legacy(GBK));
+    }
+
+    #[test]
+    fn invalid_whole_file_guess_can_recover_an_exact_gbk_round_trip() {
+        let original = format!(
+            "# 初冬的水鸟\n\n雾散后最先看到的是白鹭。详细记录见[巡护手记](巡护记录.md)。\n\n{}",
+            "观察记录。".repeat(3_000)
+        );
+        let mut raw = GBK.encode(&original).0.into_owned();
+        let decoded = decode_bytes(raw.clone()).unwrap();
+        assert_eq!(decoded.encoding, TextEncoding::Legacy(GBK));
+        assert_eq!(decoded.text, original);
+        assert_eq!(encode_text(&decoded.text, &decoded.encoding).unwrap(), raw);
+        raw.push(0x81);
+        assert!(retry_chinese_prefix(&raw, encoding_rs::EUC_JP).is_none());
+        assert!(retry_chinese_prefix(&raw[..128], encoding_rs::EUC_JP).is_none());
     }
 
     #[test]

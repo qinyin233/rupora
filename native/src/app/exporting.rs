@@ -6,7 +6,6 @@ use export::background::{Destination, Job, Outcome};
 #[derive(Default)]
 pub(super) struct Exports {
     pub(super) job: Option<Job>,
-    exit_after: bool,
     notice: Option<Notice>,
 }
 
@@ -22,15 +21,6 @@ impl Exports {
         self.job.is_some()
     }
 
-    pub(super) fn defer_exit(&mut self) -> bool {
-        self.exit_after = self.busy();
-        self.exit_after
-    }
-
-    pub(super) fn take_exit(&mut self) -> bool {
-        !self.busy() && std::mem::take(&mut self.exit_after)
-    }
-
     pub(super) fn check_save_path(&self, path: &Path) -> Result<(), String> {
         use crate::document::absolute_path_identity;
         if let Some(pending) = self.job.as_ref().and_then(|job| job.destination.path())
@@ -44,7 +34,13 @@ impl Exports {
         Ok(())
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, palette: AppPalette, status: &mut String) -> bool {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        palette: AppPalette,
+        status: &mut String,
+        waiting_to_exit: &mut bool,
+    ) -> bool {
         if let Some(job) = &self.job {
             let phase = job.phase();
             let name = job.destination.name();
@@ -53,13 +49,13 @@ impl Exports {
                 "{name} · {}\n{stage}。使用开始时的文稿，后续编辑不会写入本次输出。",
                 job.title
             );
-            let label = if self.exit_after {
+            let label = if *waiting_to_exit {
                 if ui
                     .add(Button::new("继续编辑").truncate())
                     .on_hover_text("取消退出，保留当前任务")
                     .command_clicked()
                 {
-                    self.exit_after = false;
+                    *waiting_to_exit = false;
                 }
                 "完成后退出".to_owned()
             } else {
@@ -279,7 +275,7 @@ impl RuporaApp {
 
     fn export_notice(&mut self, label: String, detail: String, failed: bool) {
         if failed {
-            self.exporting.exit_after = false;
+            self.waiting_to_exit = false;
             diagnostics::append_event("ERROR", &format!("{label} {detail}")).ok();
         }
         self.status = detail.clone();

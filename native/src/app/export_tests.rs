@@ -260,7 +260,7 @@ fn export_continue_editing_revokes_only_the_pending_exit() {
         Destination::Pdf(dest.clone()),
     );
     app.exporting.job = Some(job);
-    assert!(app.exporting.defer_exit());
+    assert!(app.defer_exit_for_writes());
     let ctx = Context::default();
     ctx.enable_accesskit();
     install_fonts(&ctx);

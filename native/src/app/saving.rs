@@ -41,6 +41,7 @@ impl RuporaApp {
         let Some(index) = self.session.active_index() else {
             return;
         };
+        self.finish_saves();
         match self.try_save_document(
             index,
             force_dialog,
@@ -77,20 +78,34 @@ impl RuporaApp {
         } else if !self.save_current_path(index, confirm)? {
             return Ok(false);
         }
+        self.note_saved(index);
+        Ok(true)
+    }
+
+    pub(super) fn note_saved(&mut self, index: usize) {
         let document = &self.session[index];
         let path = document
             .path
             .as_ref()
             .expect("successful save has a target");
-        self.status = format!(
-            "已保存：{} · {} · {}",
-            path.display(),
-            document.encoding.label(),
-            document.line_ending.label()
-        );
+        self.status = if document.dirty {
+            format!(
+                "仍有新修改未保存 · 已保存 {} 的此前版本 · {}",
+                document.title(),
+                path.display()
+            )
+        } else {
+            format!(
+                "已保存 {} · {} · {} · {}",
+                document.title(),
+                document.encoding.label(),
+                document.line_ending.label(),
+                path.display()
+            )
+        };
+        self.saves.forget(document.id());
         self.external_changes.forget(document.id());
         self.remember_recent(path.clone());
-        Ok(true)
     }
 
     pub(super) fn save_current_path(
@@ -155,6 +170,7 @@ impl RuporaApp {
         mut choose: impl FnMut(&str, bool) -> Option<PathBuf>,
         mut confirm: impl FnMut(&Path, bool) -> bool,
     ) -> Result<bool, String> {
+        self.finish_saves();
         let pending = self.session.dirty_ids();
         if pending.is_empty() {
             self.status = "所有文稿均已保存".to_owned();
@@ -219,14 +235,35 @@ impl RuporaApp {
             .join("\n")
     }
 
+    // One exit intent for all output jobs. A failure in either writer or
+    // "continue editing" must cancel it even while another job is running.
+    pub(super) fn defer_exit_for_writes(&mut self) -> bool {
+        self.waiting_to_exit = self.saves.busy() || self.exporting.busy();
+        self.waiting_to_exit
+    }
+
     /// Returns whether this call already sent an explicit Close command.
     pub(super) fn confirm_application_close(&mut self, ctx: &Context) -> bool {
-        let deferred = self.exporting.take_exit();
+        let deferred = !self.saves.busy()
+            && !self.exporting.busy()
+            && std::mem::take(&mut self.waiting_to_exit);
+        // A completed writer can coincide with incoming text or an IME
+        // commit in this frame. The editor has not consumed it yet.
+        if deferred
+            && (Self::interacting(ctx)
+                || self.editor_surface.composing()
+                || self.replaying_input
+                || !self.ordered_raw_input.is_empty())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.status = "已取消退出，继续编辑".into();
+            return false;
+        }
         if self.allow_close || !(deferred || ctx.input(|input| input.viewport().close_requested()))
         {
             return false;
         }
-        if self.exporting.defer_exit() {
+        if self.defer_exit_for_writes() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.request_repaint();
             return false;
@@ -260,6 +297,10 @@ impl RuporaApp {
     }
 
     pub(super) fn resume_application_close(&mut self, ctx: &Context) -> bool {
+        if self.defer_exit_for_writes() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            return false;
+        }
         let pending = self.session.dirty_ids();
         if pending.is_empty() {
             self.allow_close = true;

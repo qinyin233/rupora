@@ -15,6 +15,8 @@ mod opening_tests;
 mod outline_tests;
 #[path = "app/panel_input.rs"]
 mod panel_input;
+#[path = "app/save_tests.rs"]
+mod save_tests;
 #[path = "app/search_tests.rs"]
 mod search_tests;
 #[path = "app/table_tests.rs"]

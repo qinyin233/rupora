@@ -90,12 +90,23 @@ impl ExternalChanges {
         self.reader.as_ref().is_some_and(|reader| reader.busy)
     }
 
-    /// Read only on the worker. Recheck each result against the live tab before
-    /// committing it. Bound work per frame even if many tabs changed at once.
+    #[cfg(test)]
     pub fn poll(
         &mut self,
         session: &mut DocumentSession,
         now: Instant,
+        wake: impl Fn() + Send + 'static,
+    ) -> Vec<ExternalEvent> {
+        self.poll_excluding_saves(session, now, |_| false, wake)
+    }
+
+    /// Never install a read under a pending write. Other documents continue
+    /// to reconcile even while a slow save is waiting on another filesystem.
+    pub fn poll_excluding_saves(
+        &mut self,
+        session: &mut DocumentSession,
+        now: Instant,
+        saving: impl Fn(u64) -> bool,
         wake: impl Fn() + Send + 'static,
     ) -> Vec<ExternalEvent> {
         if !self.conflicts.is_empty() || !self.reported_errors.is_empty() {
@@ -112,6 +123,7 @@ impl ExternalChanges {
         if let Some(mut reader) = self.reader.take_if(|reader| reader.busy) {
             for _ in 0..MAX_RESULTS_PER_FRAME {
                 match reader.poll() {
+                    Ok(Some(review)) if saving(review.check.id()) => continue,
                     Ok(Some(review)) => self.apply(session, review, &mut events),
                     Ok(None) => break,
                     Err(error) => {
@@ -124,7 +136,7 @@ impl ExternalChanges {
             self.reader = Some(reader);
         } else if now.saturating_duration_since(self.last_scan) >= SCAN_INTERVAL {
             self.last_scan = now;
-            if let Err(error) = self.submit(session, wake) {
+            if let Err(error) = self.submit(session, saving, wake) {
                 events.push(ExternalEvent::Unavailable(error));
             }
         }
@@ -134,11 +146,13 @@ impl ExternalChanges {
     fn submit(
         &mut self,
         session: &DocumentSession,
+        saving: impl Fn(u64) -> bool,
         wake: impl Fn() + Send + 'static,
     ) -> Result<(), String> {
         let batch: Vec<_> = session
             .documents()
             .iter()
+            .filter(|doc| !saving(doc.id()))
             .filter_map(FileCheck::capture)
             .map(|check| {
                 let id = check.id();
