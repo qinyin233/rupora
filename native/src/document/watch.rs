@@ -62,11 +62,68 @@ impl Document {
     }
 }
 
+/// One conservative replacement for text cursors and block offsets. Keep the
+/// extent of the edit, never a second copy of the old or new document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReloadEdit {
+    start: usize,
+    old_end: usize,
+    new_end: usize,
+    prefix_bytes: usize,
+    old_suffix: usize,
+    new_suffix: usize,
+}
+
+impl ReloadEdit {
+    pub(crate) fn between(before: &str, after: &str) -> Option<Self> {
+        let prefix = crate::editing::shared_prefix_bytes(before, after);
+        let suffix = crate::editing::shared_suffix_bytes(&before[prefix..], &after[prefix..]);
+        // A whole-document rewrite has no safe anchor. A shared final
+        // newline or indentation does not identify the previous text.
+        if before[..prefix].trim().is_empty() && before[before.len() - suffix..].trim().is_empty() {
+            return None;
+        }
+        let start = before[..prefix].chars().count();
+        Some(Self {
+            start,
+            old_end: start + before[prefix..before.len() - suffix].chars().count(),
+            new_end: start + after[prefix..after.len() - suffix].chars().count(),
+            prefix_bytes: prefix,
+            old_suffix: before.len() - suffix,
+            new_suffix: after.len() - suffix,
+        })
+    }
+
+    /// Only a block start in the unchanged prefix or suffix is reliable.
+    pub(crate) fn block_start(self, byte: usize) -> Option<usize> {
+        if byte >= self.old_suffix {
+            self.new_suffix.checked_add(byte - self.old_suffix)
+        } else {
+            (byte < self.prefix_bytes).then_some(byte)
+        }
+    }
+
+    /// Follow intact text at either side of the edit. When the selection
+    /// touches a replacement, typing must not overwrite the new content.
+    pub(crate) fn relocate(self, head: usize, anchor: usize) -> (usize, usize) {
+        if self.old_end <= head.min(anchor) {
+            let shift = |at: usize| (at - self.old_end).saturating_add(self.new_end);
+            (shift(head), shift(anchor))
+        } else if head.max(anchor) <= self.start {
+            (head, anchor)
+        } else {
+            let caret = head.clamp(self.start, self.new_end);
+            (caret, caret)
+        }
+    }
+}
+
 pub(crate) struct FileCheck {
     path: PathBuf,
     token: SnapshotToken,
     encoding: Option<TextEncoding>,
     fingerprint: Option<Arc<FileFingerprint>>,
+    baseline: std::sync::Weak<String>,
     preserve_edits: bool,
     awaiting_review: bool,
 }
@@ -75,7 +132,7 @@ pub(crate) enum Observed {
     Unchanged,
     Touched(Option<SystemTime>),
     Conflict(Change),
-    Reload(Result<Box<Document>, String>),
+    Reload(Result<(Box<Document>, Option<ReloadEdit>), String>),
     Error(String),
 }
 
@@ -92,6 +149,7 @@ impl FileCheck {
             token: document.snapshot_token(),
             encoding: document.encoding_override().cloned(),
             fingerprint: document.file_fingerprint.clone(),
+            baseline: Arc::downgrade(&document.saved_content),
             preserve_edits: document.preserve_local_edits(),
             awaiting_review: document.awaiting_review(),
         })
@@ -110,6 +168,10 @@ impl FileCheck {
     }
 
     pub fn inspect_with(self, checks: &mut ContentChecks) -> Option<Review> {
+        if self.baseline.strong_count() == 0 {
+            checks.forget(self.id());
+            return None;
+        }
         let observed = match self.observe(checks) {
             Ok(result) => result?,
             Err(error) => {
@@ -154,9 +216,18 @@ impl FileCheck {
             {
                 Observed::Conflict(change)
             }
-            Some(_) => Observed::Reload(
-                Document::read_replacement(&self.path, self.encoding.as_ref()).map(Box::new),
-            ),
+            Some(_) => {
+                // Avoid holding the old document through file I/O. It may
+                // have been closed or saved again while the read was pending.
+                let replacement = Document::read_replacement(&self.path, self.encoding.as_ref());
+                let Some(baseline) = self.baseline.upgrade() else {
+                    return Ok(None);
+                };
+                Observed::Reload(replacement.map(|doc| {
+                    let edit = ReloadEdit::between(&baseline, &doc.content);
+                    (Box::new(doc), edit)
+                }))
+            }
         }))
     }
 }
@@ -182,5 +253,58 @@ impl Review {
             };
         }
         Some(self.observed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_file_check_does_not_retain_a_closed_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("短文.md");
+        fs::write(&path, "初稿").unwrap();
+        let doc = Document::open(&path).unwrap();
+        let check = FileCheck::capture(&doc).unwrap();
+        assert!(check.baseline.ptr_eq(&Arc::downgrade(&doc.saved_content)));
+        drop(doc);
+        assert!(check.baseline.upgrade().is_none());
+        fs::write(&path, "外部改动").unwrap();
+        let mut checks = ContentChecks::default();
+        checks.begin_batch();
+        assert!(check.inspect_with(&mut checks).is_none());
+    }
+
+    #[test]
+    fn reloading_moves_each_end_in_characters_and_preserves_direction() {
+        let old = "甲🙂\n乙";
+        let edit = ReloadEdit::between(old, "甲🙂\n新🌳乙").unwrap();
+        assert_eq!(edit.relocate(1, 3), (1, 3));
+        assert_eq!(edit.relocate(3, 4), (5, 6));
+        assert_eq!(edit.relocate(4, 3), (6, 5));
+        assert_eq!(edit.relocate(3, 3), (5, 5));
+        assert_eq!(edit.relocate(2, 4), (3, 3));
+        let shortened = ReloadEdit::between(old, "甲乙").unwrap();
+        assert_eq!(shortened.relocate(4, 3), (2, 1));
+        assert_eq!(shortened.relocate(1, 4), (1, 1));
+        assert_eq!(
+            ReloadEdit::between(old, old).unwrap().relocate(3, 1),
+            (3, 1)
+        );
+        assert_eq!(edit.block_start("甲🙂\n".len()), Some("甲🙂\n新🌳".len()));
+        assert_eq!(shortened.block_start("甲".len()), None);
+    }
+
+    #[test]
+    fn whole_rewrites_and_shared_whitespace_cannot_anchor_a_cursor() {
+        for (before, after) in [
+            ("原文", ""),
+            ("", "新稿"),
+            ("旧版本", "完全替换"),
+            ("  初稿\n", "  重写\n"),
+        ] {
+            assert_eq!(ReloadEdit::between(before, after), None);
+        }
     }
 }

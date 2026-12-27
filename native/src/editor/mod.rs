@@ -1,7 +1,7 @@
 //! Stateful editor surface. Owns input, selection, IME and per-document view state.
 //! External effects are returned to the shell after document edits have committed.
 use crate::{
-    document::{Document, EditKind, EditSelection},
+    document::{Document, EditKind, EditSelection, watch::ReloadEdit},
     editing::{self, MarkdownCommand, char_to_byte, line_break_before},
     editor_buffer::{TrackingTextBuffer, set_accessible_label},
     markdown::{self, BlockId},
@@ -116,12 +116,6 @@ fn reveal_caret(ui: &Ui, caret: egui::Rect) {
     ui.scroll_to_rect(caret, (!nearby.intersects(caret)).then_some(Align::Center));
 }
 
-#[derive(Clone, Copy)]
-struct DocumentViewState {
-    cursor: Option<CCursorRange>,
-    scroll_ratio: f32,
-}
-
 #[derive(Clone, Debug)]
 struct HybridImeSession {
     document_id: u64,
@@ -179,7 +173,7 @@ pub(crate) struct EditorSurface {
     // Several implicit GFM cells can share a single source caret at line end.
     omitted_cell: Option<(crate::document::SnapshotToken, usize, usize)>,
     deferred_command: Option<ContextCommand>,
-    document_views: HashMap<u64, DocumentViewState>,
+    document_views: HashMap<u64, EditorBookmark>,
     hybrid_active: Option<(u64, BlockId)>,
     hybrid_ime_session: Option<HybridImeSession>,
     source_ime_session: Option<SourceImeSession>,
@@ -380,13 +374,40 @@ impl EditorSurface {
         }
     }
     pub(crate) fn remember(&mut self, document_id: u64) {
-        self.document_views.insert(
-            document_id,
-            DocumentViewState {
-                cursor: self.editor_cursor,
-                scroll_ratio: self.split_scroll_ratio,
-            },
-        );
+        self.document_views.insert(document_id, self.bookmark());
+    }
+    pub(crate) fn relocate_view(
+        &mut self,
+        document_id: u64,
+        edit: ReloadEdit,
+        active: Option<&mut Document>,
+        mode: ViewMode,
+    ) {
+        if active.is_some() {
+            self.remember(document_id);
+        }
+        self.render_cache.forget_document(document_id);
+        if let Some(view) = self.document_views.get_mut(&document_id)
+            && let Some(cursor) = &mut view.cursor
+        {
+            (cursor.primary.index.0, cursor.secondary.index.0) =
+                edit.relocate(cursor.primary.index.0, cursor.secondary.index.0);
+        }
+        let Some(document) = active else { return };
+        let reading = self.reading;
+        self.bind_document(Some(document), EditorBookmark::default());
+        if mode == ViewMode::Preview {
+            // Scrolling through a preview does not move the hidden editing
+            // caret. Restore the visible paragraph instead of seeking it.
+            self.cancel_focus_request();
+            if let Some((snapshot, at)) = reading
+                && snapshot.document_id() == document_id
+                && let Some(byte) = edit.block_start(at.source_byte)
+                && let Some(position) = at.relocated(document.blocks(), byte)
+            {
+                self.pending_reading = Some((document.snapshot_token(), position));
+            }
+        }
     }
     pub(crate) fn forget(&mut self, document_id: u64) {
         self.document_views.remove(&document_id);
@@ -409,10 +430,7 @@ impl EditorSurface {
         let saved = self
             .document_views
             .get(&document.id())
-            .map(|v| EditorBookmark {
-                cursor: v.cursor,
-                scroll_ratio: v.scroll_ratio,
-            })
+            .copied()
             .unwrap_or(fallback);
         if let Some(mut cursor) = saved.cursor {
             let len = document.content.chars().count();

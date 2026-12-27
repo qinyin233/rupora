@@ -408,7 +408,7 @@ impl Prepared {
             doc.path = Some(self.destination.path);
         }
         doc.recovery_ancestor = None;
-        doc.saved_content = self.disk.content;
+        doc.saved_content = Arc::new(self.disk.content);
         doc.file_fingerprint = Some(Arc::new(self.disk.fingerprint));
         doc.encoding = self.disk.encoding;
         doc.line_ending = self.disk.line_ending;

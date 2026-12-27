@@ -17,8 +17,27 @@ pub(super) struct PageMeasurements {
 #[derive(Clone, Copy)]
 pub(crate) struct ReadingPosition {
     index: usize,
+    pub(crate) source_byte: usize,
     fraction: f32,
     inset: f32,
+}
+
+impl ReadingPosition {
+    /// Carry the vertical position to an intact block after a file reload.
+    pub(crate) fn relocated(
+        self,
+        blocks: &[markdown::MarkdownBlock],
+        source_byte: usize,
+    ) -> Option<Self> {
+        let index = blocks
+            .binary_search_by_key(&source_byte, |block| block.range.start)
+            .ok()?;
+        Some(Self {
+            index,
+            source_byte,
+            ..self
+        })
+    }
 }
 
 pub(crate) struct BlockViewport<'view, 'a> {
@@ -237,6 +256,7 @@ impl<'view, 'a> BlockViewport<'view, 'a> {
             if self.page.first_visible.get().is_none() {
                 self.page.first_visible.set(Some(ReadingPosition {
                     index,
+                    source_byte: self.document.blocks[index].range.start,
                     fraction: ((clip.top() - top) / height).clamp(0.0, 1.0),
                     inset: (top - clip.top()).max(0.0),
                 }));

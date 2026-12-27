@@ -200,7 +200,7 @@ impl RuporaApp {
             let label = display_name(&doc.encoding);
             let current = self.session.active_mut().ok_or("文稿已关闭")?;
             if current.accept_encoding(token, doc)? {
-                self.reconcile_reloaded_document(token.document_id());
+                self.reconcile_reloaded_document(token.document_id(), None);
             }
             let mode = if picker.choice == 0 {
                 "自动识别"

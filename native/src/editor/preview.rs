@@ -27,7 +27,7 @@ impl EditorSurface {
         let restore = self
             .pending_reading
             .take()
-            .filter(|(snapshot, _)| !split && *snapshot == token && requested.is_some())
+            .filter(|(snapshot, _)| !split && *snapshot == token)
             .map(|(_, at)| at);
         let target_index =
             requested.map(|cursor| block_index_for_char(source, blocks, cursor.primary.index.0));

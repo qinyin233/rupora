@@ -223,7 +223,9 @@ pub struct Document {
     /// statistics are required. Rendering reads do not force this computation.
     pub analysis: MarkdownAnalysis,
     untitled_id: usize,
-    saved_content: String,
+    // File checks hold weak references to this immutable baseline. A queued
+    // scan cannot retain the text of a closed tab or copy it on each poll.
+    saved_content: Arc<String>,
     // Only present until a recovered conflict has been reviewed or saved.
     // Dirty state still compares against the file actually read from disk.
     recovery_ancestor: Option<String>,
@@ -283,7 +285,7 @@ impl OpenedFile {
             revision: 0,
             path: Some(self.path),
             analysis,
-            saved_content,
+            saved_content: Arc::new(saved_content),
             recovery_ancestor: None,
             content,
             encoding,
@@ -321,7 +323,7 @@ impl Document {
             line_ending: LineEnding::default(),
             dirty: false,
             untitled_id: id,
-            saved_content: String::new(),
+            saved_content: Arc::default(),
             recovery_ancestor: None,
             file_fingerprint: None,
             undo_history: Vec::new(),
@@ -515,7 +517,7 @@ impl Document {
     fn mark_after_edit(&mut self, edited_at: Instant, counts: Option<(u64, TextCounts)>) {
         self.live_counts = counts;
         self.advance_revision();
-        self.dirty = self.needs_recreation() || self.content != self.saved_content;
+        self.dirty = self.needs_recreation() || self.content != *self.saved_content;
         self.analysis_stale = true;
         self.block_index_stale = true;
         self.last_content_edit = Some(edited_at);
@@ -799,7 +801,7 @@ impl Document {
         );
         self.content = merged.content;
         self.recovery_ancestor = None;
-        self.saved_content = external.content;
+        self.saved_content = Arc::new(external.content);
         self.file_fingerprint = external.file_fingerprint;
         self.encoding = external.encoding;
         self.line_ending = external.line_ending;
@@ -860,7 +862,7 @@ impl Document {
             .map_err(|error| error.describe(path))?,
         );
         self.recovery_ancestor = None;
-        self.saved_content.clone_from(&self.content);
+        Arc::make_mut(&mut self.saved_content).clone_from(&self.content);
         self.dirty = false;
         self.typing_group_open = false;
         if self.encoding != encoding {
@@ -928,7 +930,7 @@ impl Document {
         self.encoding = encoding;
         self.file_fingerprint = Some(written);
         self.recovery_ancestor = None;
-        self.saved_content.clone_from(&self.content);
+        Arc::make_mut(&mut self.saved_content).clone_from(&self.content);
         self.dirty = false;
         self.typing_group_open = false;
         self.advance_revision();

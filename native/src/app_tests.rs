@@ -29,6 +29,8 @@ mod outline_tests;
 mod panel_input;
 #[path = "app/paste_tests.rs"]
 mod paste_tests;
+#[path = "app/reload_tests.rs"]
+mod reload_tests;
 #[path = "app/review_tests.rs"]
 mod review_tests;
 #[path = "app/save_tests.rs"]
@@ -4354,6 +4356,7 @@ fn successful_background_reload_does_not_hide_another_documents_scan_error() {
             ExternalEvent::Reloaded {
                 document_id: id,
                 path: directory.path().join("healthy.md"),
+                edit: None,
             },
         ];
         if reverse {

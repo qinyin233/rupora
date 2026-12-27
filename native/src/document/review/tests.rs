@@ -203,7 +203,7 @@ fn a_missing_recovery_target_can_be_reviewed_when_it_returns() {
         .unwrap();
     assert!(doc.dirty && !doc.has_external_changes().unwrap());
     assert_eq!(doc.content, "旧稿补充");
-    assert_eq!(doc.saved_content, "找回的版本");
+    assert_eq!(doc.saved_content.as_str(), "找回的版本");
     assert_eq!(fs::read_to_string(path).unwrap(), "找回的版本");
 }
 

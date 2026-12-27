@@ -316,7 +316,7 @@ impl RuporaApp {
                         if result.previous_path.as_ref() != Some(&result.path) {
                             self.remember_recent(result.path);
                         }
-                        self.reconcile_reloaded_document(result.document_id);
+                        self.reconcile_reloaded_document(result.document_id, None);
                         if result.selection.range.is_some() {
                             self.editor_surface.restore_selection(result.selection);
                         }

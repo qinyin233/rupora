@@ -4,7 +4,7 @@ use crate::wysiwyg::*;
 use crate::{
     app_state::{AppCommand, KeyBindings, PersistedState, ViewMode},
     diagnostics,
-    document::{Document, DocumentSnapshot, EditKind, TextEncoding},
+    document::{Document, DocumentSnapshot, EditKind, TextEncoding, watch::ReloadEdit},
     editing::{self, MarkdownCommand, char_to_byte},
     editor::{
         EditorBookmark, EditorCommand, EditorOptions, EditorSurface, cursor_range_to_char_range,
@@ -1669,6 +1669,11 @@ impl RuporaApp {
             || self.editor_surface.composing()
             || self.codecs.active()
             || self.reviews.active()
+            || self.shortcut_draft.is_some()
+            || fields::busy(ctx)
+            || egui::Popup::is_any_open(ctx)
+            // A drag spans multiple passes without any new button presses.
+            || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.any_touches())
             || Self::interacting(ctx)
         {
             return;
@@ -1699,8 +1704,22 @@ impl RuporaApp {
         let mut last_reloaded = None;
         for event in events {
             match event {
-                ExternalEvent::Reloaded { document_id, path } => {
-                    self.reconcile_reloaded_document(document_id);
+                ExternalEvent::Reloaded {
+                    document_id,
+                    path,
+                    edit,
+                } => {
+                    // Inactive tabs can be restored on the next launch
+                    // without another activation in this session.
+                    if let Some(edit) = edit {
+                        if let Some(at) = self.state.cursor_positions.get_mut(&path) {
+                            *at = edit.relocate(*at, *at).0;
+                        }
+                    } else {
+                        self.state.cursor_positions.remove(&path);
+                        self.state.scroll_positions.remove(&path);
+                    }
+                    self.reconcile_reloaded_document(document_id, edit);
                     last_reloaded = Some(path);
                 }
                 ExternalEvent::Error { error, .. } | ExternalEvent::Unavailable(error) => {
@@ -1723,13 +1742,21 @@ impl RuporaApp {
         }
     }
 
-    fn reconcile_reloaded_document(&mut self, id: u64) {
+    fn reconcile_reloaded_document(&mut self, id: u64, edit: Option<ReloadEdit>) {
         self.saves.forget(id);
         self.trail.forget(id);
-        self.editor_surface.forget(id);
-        if self.session.active_id() == Some(id) {
+        let active = self.session.active_mut().filter(|doc| doc.id() == id);
+        if let Some(edit) = edit {
             self.editor_surface
-                .bind_document(self.session.active(), EditorBookmark::default());
+                .relocate_view(id, edit, active, self.state.view_mode);
+        } else {
+            // Full rewrites lack anchors. Explicit review and decoding also
+            // apply their own selection policies.
+            self.editor_surface.forget(id);
+            if let Some(document) = active {
+                self.editor_surface
+                    .bind_document(Some(document), EditorBookmark::default());
+            }
         }
     }
 
@@ -1914,11 +1941,14 @@ impl RuporaApp {
                 mode,
                 dark: self.state.dark,
                 base_path: &base_path,
-                keep_selection_visible: self.find_open
-                    && ui.memory(|memory| {
-                        memory.has_focus(FindField::Query.id())
-                            || memory.has_focus(FindField::Replacement.id())
-                    }),
+                // Reloading a selection must not direct the next keystroke
+                // away from an open command, navigation or search field.
+                keep_selection_visible: self.command_palette_open
+                    || self.find_open
+                        && ui.memory(|memory| {
+                            memory.has_focus(FindField::Query.id())
+                                || memory.has_focus(FindField::Replacement.id())
+                        }),
             },
         );
         // The footer and outline are painted before the central editor.

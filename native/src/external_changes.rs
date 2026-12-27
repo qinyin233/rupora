@@ -10,7 +10,7 @@ use crate::{
     document::{
         EditSelection,
         review::Prepared,
-        watch::{Change, FileCheck, Observed, Review},
+        watch::{Change, FileCheck, Observed, ReloadEdit, Review},
     },
     session::DocumentSession,
 };
@@ -22,9 +22,19 @@ const MAX_RESULTS_PER_FRAME: usize = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ExternalEvent {
-    Reloaded { document_id: u64, path: PathBuf },
-    Conflict { document_id: u64, path: PathBuf },
-    Error { document_id: u64, error: String },
+    Reloaded {
+        document_id: u64,
+        path: PathBuf,
+        edit: Option<ReloadEdit>,
+    },
+    Conflict {
+        document_id: u64,
+        path: PathBuf,
+    },
+    Error {
+        document_id: u64,
+        error: String,
+    },
     Unavailable(String),
 }
 
@@ -236,10 +246,14 @@ impl ExternalChanges {
                 }
                 self.record_conflict(document_id, path, change, events);
             }
-            Observed::Reload(Ok(replacement)) => {
+            Observed::Reload(Ok((replacement, edit))) => {
                 document.install_reload(*replacement);
                 self.forget(document_id);
-                events.push(ExternalEvent::Reloaded { document_id, path });
+                events.push(ExternalEvent::Reloaded {
+                    document_id,
+                    path,
+                    edit,
+                });
             }
             Observed::Reload(Err(error)) => {
                 self.record_conflict(document_id, path, Change::Modified, events);
@@ -663,7 +677,8 @@ mod tests {
             changes.scan(&mut session, now + SCAN_INTERVAL),
             vec![ExternalEvent::Reloaded {
                 document_id: id,
-                path: document_path
+                path: document_path,
+                edit: ReloadEdit::between("before", "after 中文🙂"),
             }]
         );
         assert_eq!(session.get(id).unwrap().content, "after 中文🙂");

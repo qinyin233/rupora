@@ -92,8 +92,8 @@ impl Document {
                         document.dirty = true;
                     }
                     ConflictHandling::Markers => {
-                        document.saved_content = base;
-                        document.dirty = document.content != document.saved_content;
+                        document.saved_content = Arc::new(base);
+                        document.dirty = document.content != *document.saved_content;
                     }
                 }
                 RecoveryOutcome {

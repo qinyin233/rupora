@@ -91,7 +91,7 @@ fn navigation_skips_closed_or_reloaded_tabs_and_clears_forward_only_after_a_real
     let second = app.session[1].id();
     app.close_document(2);
     app.session[1].reload().unwrap();
-    app.reconcile_reloaded_document(second);
+    app.reconcile_reloaded_document(second, None);
     app.follow_history(false);
     assert_eq!(app.session.active_index(), Some(0));
     assert!(app.trail.destination(false).is_none());

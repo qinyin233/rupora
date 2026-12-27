@@ -142,8 +142,8 @@ impl SaveJob {
         // Intervening edits and undo/redo may leave the same bytes at a
         // different revision. Never replace the live buffer or its history.
         document.file_fingerprint = Some(written);
-        document.saved_content = snapshot.text;
-        document.dirty = document.content != document.saved_content;
+        document.saved_content = Arc::new(snapshot.text);
+        document.dirty = document.content != *document.saved_content;
         Ok(())
     }
 

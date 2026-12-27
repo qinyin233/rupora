@@ -404,9 +404,14 @@ mod tests {
         assert_eq!(doc.id(), id);
         let check = watch::FileCheck::capture(&doc).unwrap();
         fs::write(&path, raw("First\nTwo\nThree")).unwrap();
-        let Some(watch::Observed::Reload(Ok(loaded))) = check.inspect().reconcile(&doc) else {
+        let Some(watch::Observed::Reload(Ok((loaded, edit)))) = check.inspect().reconcile(&doc)
+        else {
             panic!()
         };
+        assert_eq!(
+            edit,
+            watch::ReloadEdit::between(&doc.content, &loaded.content)
+        );
         doc.install_reload(*loaded);
         assert_eq!(doc.content, "First\nTwo\nThree");
         doc.edit(EditKind::Typing, None, |t| {
