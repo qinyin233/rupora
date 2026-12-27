@@ -424,6 +424,7 @@ impl Prepared {
             doc.analysis = edit.analysis;
             doc.block_index_stale = false;
             doc.analysis_stale = false;
+            doc.live_counts = None;
             doc.last_content_edit = None;
             at
         } else {

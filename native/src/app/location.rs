@@ -104,11 +104,9 @@ impl RuporaApp {
         self.line_jump = Some(LineJump {
             token: doc.snapshot_token(),
             mode: self.state.view_mode,
-            lines: if doc.derived_state_is_stale() {
-                line_count(&doc.content)
-            } else {
-                doc.analysis.lines.max(1)
-            },
+            lines: doc
+                .display_counts()
+                .map_or_else(|| line_count(&doc.content), |counts| counts.lines.max(1)),
             current,
             destination: None,
         });

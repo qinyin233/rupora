@@ -1,4 +1,6 @@
+mod counts;
 pub(crate) mod image_size;
+pub(crate) use counts::TextCounts;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -118,19 +120,29 @@ impl BlockIndex {
     pub(crate) fn for_document(source: &str) -> (Self, MarkdownAnalysis) {
         let mut index = Self::new(source);
         let mut analysis = MarkdownAnalysis::default();
-        index.refresh_analysis(&mut analysis);
+        index.refresh_analysis(&mut analysis, None);
         (index, analysis)
     }
 
-    /// Publish the headings captured during layout only when the document
-    /// is ready to refresh its counters. Reuse the document's last headings
-    /// if every edit since the last refresh was isolated to a paragraph.
-    pub(crate) fn refresh_analysis(&mut self, current: &mut MarkdownAnalysis) {
+    pub(crate) fn matches_source(&self, text: &str) -> bool {
+        self.source == text
+    }
+
+    /// Publish the headings from layout and the latest edit counts together.
+    /// A direct text replacement or a large edit needs a full recount here.
+    pub(crate) fn refresh_analysis(
+        &mut self,
+        current: &mut MarkdownAnalysis,
+        counts: Option<TextCounts>,
+    ) {
         let headings = self
             .pending_headings
             .take()
             .unwrap_or_else(|| std::mem::take(&mut current.headings));
-        *current = MarkdownAnalysis::from_headings(&self.source, headings);
+        *current = MarkdownAnalysis::from_counts(
+            counts.unwrap_or_else(|| TextCounts::measure(&self.source)),
+            headings,
+        );
     }
 
     /// Use the current block pass even while publishing statistics is deferred.
@@ -462,20 +474,16 @@ pub fn analyze(source: &str) -> MarkdownAnalysis {
 
 impl MarkdownAnalysis {
     fn from_headings(source: &str, headings: Vec<Heading>) -> Self {
-        let mut analysis = Self {
+        Self::from_counts(TextCounts::measure(source), headings)
+    }
+
+    fn from_counts(counts: TextCounts, headings: Vec<Heading>) -> Self {
+        Self {
             headings,
-            lines: 1,
-            ..Default::default()
-        };
-        let mut in_word = false;
-        for ch in source.chars() {
-            let member = !ch.is_whitespace();
-            analysis.characters += usize::from(member);
-            analysis.words += usize::from(member && !in_word);
-            analysis.lines += usize::from(ch == '\n');
-            in_word = member;
+            characters: counts.characters,
+            words: counts.words,
+            lines: counts.lines,
         }
-        analysis
     }
 }
 

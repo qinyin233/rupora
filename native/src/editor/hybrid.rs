@@ -1922,7 +1922,7 @@ impl EditorSurface {
                 effects.notice = if kind == EditKind::TaskList {
                     "已更新任务列表"
                 } else {
-                    "已更新当前 Markdown 块"
+                    "已修改"
                 }
                 .to_owned();
             }

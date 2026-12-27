@@ -3578,15 +3578,29 @@ fn footer_describes_the_last_completed_draft_without_claiming_a_file_save() {
             .unwrap()
             .to_owned()
     };
-    assert!(detail(&mut app, 820.).contains("等待草稿备份"));
+    let first = detail(&mut app, 820.);
+    assert!(first.contains("等待草稿备份"));
+    assert!(first.contains("1 词    5 字符    1 行"), "{first}");
+    assert!(app.session[0].derived_state_is_stale());
     start_timed_recovery(&mut app);
     assert!(detail(&mut app, 510.).contains("正在备份草稿"));
     poll_timed_recovery(&mut app);
     let backed_up = detail(&mut app, 820.);
     assert!(backed_up.contains("已包含当前版本"));
     assert!(backed_up.contains("文稿尚未保存"));
-    app.insert_text("，秋雨", EditKind::Other);
-    assert!(detail(&mut app, 510.).contains("等待草稿备份"));
+    app.insert_text("，秋雨\n山 风🙂", EditKind::Other);
+    let current = detail(&mut app, 510.);
+    assert!(current.contains("等待草稿备份"));
+    assert!(current.contains("3 词    11 字符    2 行"), "{current}");
+    app.insert_text(&"山水\n".repeat(10000), EditKind::Other);
+    let waiting = detail(&mut app, 820.);
+    assert!(
+        waiting.contains("正在统计") && !waiting.contains("11 字符"),
+        "{waiting}"
+    );
+    app.session[0].refresh_derived_state();
+    let updated = detail(&mut app, 820.);
+    assert!(updated.contains("20011 字符    10002 行"), "{updated}");
     assert!(app.session[0].dirty);
 }
 

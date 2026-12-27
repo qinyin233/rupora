@@ -1093,17 +1093,28 @@ impl RuporaApp {
                         if self.recovery_error.is_none()
                             && let Some(doc) = self.session.active()
                         {
-                            let a = &doc.analysis;
-                            let info = format!(
-                                "{} 字符    {} 行    {}    {}",
-                                a.characters,
-                                a.lines,
-                                doc.encoding.label(),
-                                doc.line_ending.label()
-                            );
-                            let compact = format!("{} 字符", a.characters);
                             if width >= 390.0 {
-                                let mut detail = format!("{} 词    {info}", a.words);
+                                let counts = doc.display_counts();
+                                let (compact, full) = if let Some(a) = counts {
+                                    let compact = format!("{} 字符", a.characters);
+                                    let full = format!("{compact}    {} 行", a.lines);
+                                    (compact, full)
+                                } else {
+                                    ("统计中…".into(), "正在统计…".into())
+                                };
+                                let info = format!(
+                                    "{full}    {}    {}",
+                                    doc.encoding.label(),
+                                    doc.line_ending.label()
+                                );
+                                let mut detail = if let Some(a) = counts {
+                                    format!(
+                                        "{} 词    {info}\n字符数不含空白，词数按空白分隔。",
+                                        a.words
+                                    )
+                                } else {
+                                    format!("{info}\n停止输入后会更新字符、词和行数。")
+                                };
                                 if doc.dirty {
                                     let hint = if self
                                         .recovery_store
@@ -1139,7 +1150,7 @@ impl RuporaApp {
                                     });
                                     reopen = encoding.command_clicked();
                                     ui.add_space(6.);
-                                    format!("{} 字符    {} 行", a.characters, a.lines)
+                                    full
                                 } else {
                                     info
                                 };

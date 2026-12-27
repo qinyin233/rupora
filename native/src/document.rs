@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::{
-    markdown::{BlockIndex, MarkdownAnalysis, MarkdownBlock},
+    markdown::{BlockIndex, MarkdownAnalysis, MarkdownBlock, TextCounts},
     merge,
 };
 
@@ -201,6 +201,9 @@ pub struct Document {
     marks: marks::Marks,
     block_index: BlockIndex,
     analysis_stale: bool,
+    // Key by the same post-edit text hash as undo, so a legacy direct edit
+    // cannot silently carry older counts across a mismatched snapshot.
+    live_counts: Option<(u64, TextCounts)>,
     block_index_stale: bool,
     last_content_edit: Option<Instant>,
     lock: Option<DocumentLock>,
@@ -260,6 +263,7 @@ impl OpenedFile {
             marks: marks::Marks::default(),
             block_index,
             analysis_stale: false,
+            live_counts: None,
             block_index_stale: false,
             last_content_edit: None,
             lock: self.lock,
@@ -291,6 +295,7 @@ impl Document {
             marks: marks::Marks::default(),
             block_index,
             analysis_stale: false,
+            live_counts: None,
             block_index_stale: false,
             last_content_edit: None,
             lock: None,
@@ -426,11 +431,32 @@ impl Document {
     /// `edit` for actions so a missing notification cannot lose an edit.
     pub fn update_after_edit(&mut self) {
         self.marks = marks::Marks::default();
-        self.mark_after_edit(Instant::now());
+        self.mark_after_edit(Instant::now(), None);
         self.refresh_derived_state();
     }
 
-    fn mark_after_edit(&mut self, edited_at: Instant) {
+    /// The footer can follow a typing burst while the public analysis stays
+    /// at the last complete Markdown revision. None means a recount is due.
+    pub(crate) fn display_counts(&self) -> Option<TextCounts> {
+        if self.analysis_stale {
+            self.live_counts.map(|(_, counts)| counts)
+        } else {
+            Some(TextCounts::from(&self.analysis))
+        }
+    }
+
+    fn counts_before(&self, before: &str, hash: u64) -> Option<TextCounts> {
+        // Reuse the last transaction even after an idle refresh. Only an
+        // initial load or a full recount lacks a known text hash.
+        if let Some((expected, counts)) = self.live_counts {
+            return (expected == hash).then_some(counts);
+        }
+        (!self.analysis_stale && self.block_index.matches_source(before))
+            .then(|| TextCounts::from(&self.analysis))
+    }
+
+    fn mark_after_edit(&mut self, edited_at: Instant, counts: Option<(u64, TextCounts)>) {
+        self.live_counts = counts;
         self.advance_revision();
         self.dirty = self.needs_recreation() || self.content != self.saved_content;
         self.analysis_stale = true;
@@ -451,7 +477,9 @@ impl Document {
         }
         self.refresh_block_index();
         if self.analysis_stale {
-            self.block_index.refresh_analysis(&mut self.analysis);
+            let counts = self.live_counts.map(|(_, counts)| counts);
+            self.block_index
+                .refresh_analysis(&mut self.analysis, counts);
             self.analysis_stale = false;
         }
         self.last_content_edit = None;
@@ -531,6 +559,7 @@ impl Document {
         let now = Instant::now();
         let before_hash = text_hash(&before);
         let after_hash = text_hash(&self.content);
+        let mut counts = self.counts_before(&before, before_hash);
         // Reverse the previous change in the already owned buffer. A
         // failed reversal leaves it intact for the separate undo step.
         if self.typing_group_open
@@ -542,6 +571,9 @@ impl Document {
             && now.duration_since(previous.created_at) <= TYPING_COALESCE_WINDOW
             && previous.patch.apply_reverse(&mut before)
         {
+            // The combined patch starts at the beginning of the group.
+            // Remove the previous contribution before applying its replacement.
+            counts = counts.and_then(|c| previous.patch.reverse_counts(&before, c));
             previous.patch = TextPatch::between(&before, &self.content);
             self.marks.forward(&previous.patch, true);
             previous.selection_after = selection_after;
@@ -562,8 +594,14 @@ impl Document {
         }
         self.redo_history.clear();
         self.typing_group_open = kind == EditKind::Typing;
+        let counts = counts.and_then(|c| {
+            self.undo_history
+                .last()?
+                .patch
+                .forward_counts(&self.content, c)
+        });
         trim_history(&mut self.undo_history);
-        self.mark_after_edit(now);
+        self.mark_after_edit(now, counts.map(|c| (after_hash, c)));
         true
     }
 
@@ -583,6 +621,7 @@ impl Document {
 
     pub fn undo(&mut self) -> Option<HistoryOutcome> {
         let transaction = self.undo_history.pop()?;
+        let counts = self.counts_before(&self.content, transaction.after_hash);
         if text_hash(&self.content) != transaction.after_hash
             || !transaction.patch.apply_reverse(&mut self.content)
         {
@@ -593,15 +632,19 @@ impl Document {
             selection: transaction.selection_before.clone(),
         };
         self.marks.reverse(&transaction.patch);
+        let counts = counts
+            .and_then(|c| transaction.patch.reverse_counts(&self.content, c))
+            .map(|c| (transaction.before_hash, c));
         self.redo_history.push(transaction);
         self.typing_group_open = false;
         trim_history(&mut self.redo_history);
-        self.mark_after_edit(Instant::now());
+        self.mark_after_edit(Instant::now(), counts);
         Some(outcome)
     }
 
     pub fn redo(&mut self) -> Option<HistoryOutcome> {
         let transaction = self.redo_history.pop()?;
+        let counts = self.counts_before(&self.content, transaction.before_hash);
         if text_hash(&self.content) != transaction.before_hash
             || !transaction.patch.apply_forward(&mut self.content)
         {
@@ -612,10 +655,13 @@ impl Document {
             selection: transaction.selection_after.clone(),
         };
         self.marks.forward(&transaction.patch, false);
+        let counts = counts
+            .and_then(|c| transaction.patch.forward_counts(&self.content, c))
+            .map(|c| (transaction.after_hash, c));
         self.undo_history.push(transaction);
         self.typing_group_open = false;
         trim_history(&mut self.undo_history);
-        self.mark_after_edit(Instant::now());
+        self.mark_after_edit(Instant::now(), counts);
         Some(outcome)
     }
 
@@ -1630,6 +1676,14 @@ impl TextPatch {
             removed: before[prefix..before.len() - suffix].to_owned(),
             inserted: after[prefix..after.len() - suffix].to_owned(),
         }
+    }
+
+    fn forward_counts(&self, text: &str, counts: TextCounts) -> Option<TextCounts> {
+        counts.replaced(text, self.start, &self.removed, &self.inserted)
+    }
+
+    fn reverse_counts(&self, text: &str, counts: TextCounts) -> Option<TextCounts> {
+        counts.replaced(text, self.start, &self.inserted, &self.removed)
     }
 
     fn apply_forward(&self, text: &mut String) -> bool {
@@ -2794,6 +2848,82 @@ mod tests {
             doc.refresh_derived_state();
             assert_eq!(doc.analysis, crate::markdown::analyze(&doc.content));
         }
+    }
+
+    #[test]
+    fn live_counts_follow_typing_groups_undo_redo_and_idle_heading_updates() {
+        fn check(doc: &Document) {
+            let parsed = crate::markdown::analyze(&doc.content);
+            assert_eq!(
+                doc.display_counts(),
+                Some(TextCounts::from(&parsed)),
+                "{:?}",
+                doc.content
+            );
+        }
+        let mut doc = Document::untitled(1);
+        for (i, text) in ["# 一", "二", " \n", "\nA", " B", "\u{3000}三", "🙂", "\n"]
+            .iter()
+            .enumerate()
+        {
+            doc.edit(EditKind::Typing, None, |s| {
+                s.push_str(text);
+                None
+            });
+            check(&doc);
+            doc.render_view();
+            check(&doc);
+            assert!(doc.derived_state_is_stale());
+            if i == 3 {
+                doc.refresh_derived_state();
+                check(&doc);
+            }
+        }
+        doc.edit(EditKind::Replace, None, |s| {
+            *s = s.replace("A B", "AB");
+            None
+        });
+        check(&doc);
+        let final_text = doc.content.clone();
+        while doc.undo().is_some() {
+            check(&doc);
+        }
+        assert!(doc.content.is_empty());
+        while doc.redo().is_some() {
+            check(&doc);
+        }
+        assert_eq!(doc.content, final_text);
+        doc.refresh_derived_state();
+        assert_eq!(doc.analysis, crate::markdown::analyze(&final_text));
+    }
+
+    #[test]
+    fn large_edits_and_inconsistent_snapshots_wait_for_a_full_recount() {
+        let mut doc = Document::untitled(1);
+        doc.edit(EditKind::Replace, None, |s| {
+            s.push_str(&"秋月\n".repeat(12_000));
+            None
+        });
+        assert_eq!(doc.display_counts(), None);
+        doc.refresh_derived_state();
+        assert_eq!(doc.display_counts().unwrap().lines, 12_001);
+        doc.edit(EditKind::Typing, None, |s| {
+            s.push('字');
+            None
+        });
+        assert_eq!(doc.display_counts().unwrap().characters, 24_001);
+        doc.undo().unwrap();
+        assert_eq!(doc.display_counts().unwrap().characters, 24_000);
+        doc.undo().unwrap();
+        assert_eq!(doc.display_counts(), None);
+        doc.content = "又一篇\n".to_owned();
+        doc.update_after_edit();
+        assert_eq!(doc.display_counts().unwrap().characters, 3);
+        doc.content = "新草稿".to_owned();
+        doc.record_edit("旧".to_owned(), None, None, EditKind::Other);
+        assert_eq!(doc.display_counts(), None);
+        doc.refresh_derived_state();
+        assert_eq!(doc.analysis, crate::markdown::analyze(&doc.content));
     }
 
     #[test]

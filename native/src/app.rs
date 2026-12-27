@@ -1918,6 +1918,7 @@ impl RuporaApp {
                 self.find_match_case,
             ))
         .then_some(&self.find_index);
+        let before = self.session[index].snapshot_token();
         let output = self.editor_surface.show(
             ui,
             &mut self.session[index],
@@ -1933,8 +1934,10 @@ impl RuporaApp {
                     }),
             },
         );
-        // The outline panel is painted before the central editor.
-        if self.state.show_outline && self.editor_surface.outline_position(mode) != previous {
+        // The footer and outline are painted before the central editor.
+        if self.session[index].snapshot_token() != before
+            || (self.state.show_outline && self.editor_surface.outline_position(mode) != previous)
+        {
             ui.ctx().request_repaint();
         }
         let document_id = self.session[index].id();
