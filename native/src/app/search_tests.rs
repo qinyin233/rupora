@@ -323,7 +323,7 @@ fn workspace_search_navigation_keeps_the_query_caret_and_fits_narrow_windows() {
         vec![shortcut(), egui::Event::Text("春天".into())],
     );
     results(&mut app, &ctx);
-    for (width, height, visible) in [(410., 493., 4), (358., 384., 2)] {
+    for (width, height) in [(410., 493.), (358., 384.)] {
         let mut frame = |events| {
             editor_frame_at_size(&mut app, &ctx, events, egui::vec2(width, height))
                 .platform_output
@@ -334,20 +334,30 @@ fn workspace_search_navigation_keeps_the_query_caret_and_fits_narrow_windows() {
             frame(vec![]);
         }
         let tree = frame(vec![]);
-        let rows: Vec<_> = tree
+        // The native fonts give the heading and query different heights on
+        // each OS. Check all exposed rows against the real viewport, not a
+        // fixed count or a filtered subset that could hide clipped options.
+        let mut rows: Vec<_> = tree
             .nodes
             .iter()
             .filter(|(_, n)| n.role() == Role::ListBoxOption)
-            .filter_map(|(_, n)| n.bounds())
-            .filter(|r| r.y1 <= f64::from(height) - 48.)
+            .map(|(_, n)| n.bounds().expect("each result needs a focus target"))
             .collect();
-        assert_eq!(rows.len(), visible, "{width} {rows:?}");
-        for rect in rows {
+        rows.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+        assert!(rows.len() >= 2, "{width} {rows:?}");
+        assert!(rows.windows(2).all(|pair| pair[0].y1 <= pair[1].y0));
+        for rect in &rows {
             assert!(
-                rect.x0 > 6. && rect.x1 < f64::from(width) - 6. && rect.y0 > 100.,
+                rect.x0 > 6.
+                    && rect.x1 < f64::from(width) - 6.
+                    && rect.y0 > 100.
+                    && rect.y1 - rect.y0 >= 53.,
                 "{rect:?}"
             );
         }
+        // Leave room for the footer, but less than a whole extra unused row.
+        let space = f64::from(height) - rows.last().unwrap().y1;
+        assert!((60.0..124.0).contains(&space), "{width} {rows:?}");
     }
     send(&mut app, &ctx, vec![pressed(Key::ArrowUp)]);
     send(&mut app, &ctx, vec![egui::Event::Text("呢".into())]);
