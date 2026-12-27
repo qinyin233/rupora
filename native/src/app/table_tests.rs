@@ -645,6 +645,60 @@ fn newly_inserted_table_accepts_typing_in_the_last_visible_cell_after_switch_and
 }
 
 #[test]
+fn continuing_a_cell_replacement_in_source_stays_before_alignment_padding() {
+    for mode in [ViewMode::Edit, ViewMode::Split] {
+        for (value, replacement) in [("中", "6"), ("旧值", "新🙂"), ("多词组", "雨"), ("A", "B")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = isolated_app(dir.path());
+            let prefix = "前文\n\n| 名称 | 次数 |\n| --- | --- |\n| ";
+            let suffix = "   | 7   |\n|     |  5  |";
+            let source = format!("{prefix}{value}{suffix}");
+            let ctx = document(&mut app, &source, ViewMode::Hybrid);
+            let draw = |app: &mut RuporaApp, events| {
+                shortcut_editor_frame(app, &ctx, events);
+                drain_ordered_input(app, &ctx);
+            };
+            let start = prefix.chars().count();
+            app.queue_editor_selection(start..start + value.chars().count());
+            draw(&mut app, vec![]);
+            draw(&mut app, vec![egui::Event::Text(replacement.into())]);
+            let after = format!("{prefix}{replacement}{suffix}");
+            assert_eq!(app.session[0].content, after);
+            app.execute(AppCommand::SetView(mode));
+            draw(&mut app, vec![]);
+            draw(&mut app, vec![egui::Event::Text("8".into())]);
+            assert_eq!(
+                app.session[0].content,
+                format!("{prefix}{replacement}8{suffix}"),
+                "{mode:?} {value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn writing_clicks_and_end_land_after_the_visible_value_not_after_cell_padding() {
+    let source = "前文\n\n| 名称 | 数量 |\n| --- | --- |\n| 鹭🙂   | 7   |\n| 下一行 | 8  |";
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    let ctx = document(&mut app, source, ViewMode::Hybrid);
+    let draw = |app: &mut RuporaApp, events| hybrid_test_frame(app, &ctx, events, Modifiers::NONE);
+    let click = at(&draw(&mut app, vec![]), "鹭🙂", 2);
+    let end = source[..source.find("   | 7").unwrap()].chars().count();
+    for pressed in [true, false] {
+        draw(&mut app, mouse(click, pressed));
+    }
+    draw(&mut app, vec![]);
+    assert_eq!(app.active_selection(0), end..end);
+    app.queue_editor_selection(end - 2..end - 2);
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![key(Key::End, Modifiers::NONE)]);
+    assert_eq!(app.active_selection(0), end..end);
+    assert_eq!(app.session[0].content, source);
+}
+
+#[test]
 fn focused_cells_keep_their_layout_and_ime_replacement_stays_in_the_selected_cell() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = isolated_app(dir.path());

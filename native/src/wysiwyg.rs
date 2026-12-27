@@ -141,7 +141,7 @@ impl VisualProjection {
     ) -> Self {
         let mut builder = ProjectionBuilder::new();
         let mut format = FormatState::default();
-        let mut table_cells = 0usize;
+        let mut table_cell_start = None;
         let mut block_depth = 0usize;
         let mut trailing_container_block = false;
         let mut trailing_fenced_code_block = false;
@@ -300,28 +300,32 @@ impl VisualProjection {
                             }
                         }
                         Tag::TableHead => {
-                            table_cells = 0;
+                            table_cell_start = None;
                             format.table_header += 1;
                         }
-                        Tag::TableRow => table_cells = 0,
+                        Tag::TableRow => table_cell_start = None,
                         Tag::TableCell => {
-                            if table_cells > 0 {
+                            if let Some(start) = table_cell_start {
+                                let edge = builder.char_count();
+                                let previous = builder.source_boundaries[edge];
                                 if let Some(separator) = table_separator_range(source, range.start)
-                                    .filter(|separator| {
-                                        separator.start
-                                            >= builder
-                                                .source_boundaries
-                                                .last()
-                                                .copied()
-                                                .unwrap_or_default()
-                                    })
+                                    .filter(|separator| separator.start >= previous)
                                 {
+                                    let pipe = separator.start;
                                     builder.append_marker(
                                         source,
                                         "  │  ",
                                         separator,
                                         marker_style(format),
                                     );
+                                    // Keep the caret after the visible value and any
+                                    // inline closers, before the hidden padding. Empty
+                                    // cells retain their insertion point between pipes.
+                                    if edge > start {
+                                        let gap = &source[previous..pipe];
+                                        builder.source_boundaries[edge] =
+                                            previous + gap.trim_end_matches([' ', '\t']).len();
+                                    }
                                 } else {
                                     builder.append_virtual(
                                         "  │  ",
@@ -333,7 +337,7 @@ impl VisualProjection {
                             if let Some(table) = table.as_deref_mut() {
                                 table.start_cell(range, &builder);
                             }
-                            table_cells += 1;
+                            table_cell_start = Some(builder.char_count());
                         }
                         Tag::Emphasis => {
                             builder.begin_inline_wrapper(range.start, false);
@@ -4680,6 +4684,31 @@ mod tests {
             "before 文档 after"
         );
         assert_eq!(VisualProjection::from_markdown(image).text(), "▧ 截图");
+    }
+
+    #[test]
+    fn visual_cell_ends_skip_padding_without_crossing_the_pipe() {
+        for value in ["湖🙂", r"河\|口", "红&#32;"] {
+            for padding in ["", "   ", "\t", " \t "] {
+                let left = format!("| a | b |\r\n| --- | --- |\r\n| {value}");
+                let source = format!("{left}{padding}| 下游 |");
+                let projection = VisualProjection::from_markdown(&source);
+                let edge = projection
+                    .text()
+                    .rsplit_once("  │  ")
+                    .unwrap()
+                    .0
+                    .chars()
+                    .count();
+                let at = left.chars().count();
+                assert_eq!(
+                    projection.source_char_range(&source, edge..edge),
+                    at..at,
+                    "{source:?}"
+                );
+                assert_eq!(projection.visual_char_for_source_byte(left.len()), edge);
+            }
+        }
     }
 
     #[test]
