@@ -106,3 +106,12 @@ winresource = "0.1.31"
 lto = "thin"
 strip = true
 codegen-units = 1
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Exercise the same D-Bus decoder as the AccessKit adapter.
+zbus = { version = "=5.18.0", default-features = false, features = ["async-io"] }
+
+# Temporary RUSTSEC-2026-0724 backport for the zbus 5 API required by AT-SPI.
+# Keep fuzz/Cargo.toml in sync. See vendor/README.md for removal criteria.
+[patch.crates-io]
+zbus = { path = "vendor/zbus" }

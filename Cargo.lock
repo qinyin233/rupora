@@ -4174,6 +4174,7 @@ dependencies = [
  "url",
  "usvg",
  "winresource",
+ "zbus",
 ]
 
 [[package]]
@@ -6232,9 +6233,7 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe18fb60dc696039e738717b76eaea21e7a4489bbb1885020b43c94236d7e98a"
+version = "5.18.0+rupora.1"
 dependencies = [
  "async-broadcast",
  "async-executor",
