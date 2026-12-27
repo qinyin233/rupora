@@ -3,6 +3,8 @@
 mod codec_tests;
 #[path = "app/export_tests.rs"]
 mod export_tests;
+#[path = "app/focus_tests.rs"]
+mod focus_tests;
 #[path = "app/image_tests.rs"]
 mod image_tests;
 #[path = "app/library_tests.rs"]
@@ -1595,7 +1597,7 @@ fn find_controls_fit_the_minimum_window_beside_a_wide_library() {
             "上一个匹配项",
             "下一个匹配项",
             "区分大小写",
-            "关闭",
+            "关闭查找",
             "替换",
             "全部替换",
             "匹配结果：无匹配",

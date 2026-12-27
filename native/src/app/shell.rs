@@ -990,6 +990,8 @@ impl RuporaApp {
                             };
                             if response.command_clicked() {
                                 self.execute(AppCommand::SetView(mode));
+                                // A document first opened in reading mode can have no caret yet.
+                                self.refocus_editor();
                             }
                         }
                         ui.add_space(16.0);

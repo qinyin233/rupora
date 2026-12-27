@@ -249,7 +249,8 @@ impl RuporaApp {
         };
         // The first frame after a command can already contain the next
         // keystroke. Give TextEdit its focus and selection before it reads it.
-        if self.find_focus_requested == Some(field) {
+        let opening = self.find_focus_requested == Some(field);
+        if opening {
             self.find_focus_requested = None;
             ui.memory_mut(|memory| memory.request_focus(field.id()));
             let mut state = TextEdit::load_state(ui.ctx(), field.id()).unwrap_or_default();
@@ -266,6 +267,11 @@ impl RuporaApp {
                 .hint_text(hint)
                 .return_key(None),
         );
+        // Allocating the field can surrender the focus we just requested
+        // when the same pointer click opened the bar from the toolbar.
+        if opening && response.enabled() {
+            response.request_focus();
+        }
         crate::editor_buffer::set_accessible_label(ui.ctx(), field.id(), hint);
         // Keep the text field focused. Forwarding Enter to the newly selected
         // document range would replace a match with a newline.
@@ -338,9 +344,9 @@ impl RuporaApp {
                         ui.checkbox(&mut self.find_match_case, "区分大小写")
                             .on_hover_text("关闭时忽略英文字母 A–Z 的大小写。");
                     });
-                    if app_icon_button(ui, AppIcon::Close, false, "关闭查找", palette)
-                        .command_clicked()
-                    {
+                    let close = app_icon_button(ui, AppIcon::Close, false, "关闭查找", palette);
+                    crate::editor_buffer::set_accessible_label(ui.ctx(), close.id, "关闭查找");
+                    if close.command_clicked() {
                         self.close_find();
                     }
                 });

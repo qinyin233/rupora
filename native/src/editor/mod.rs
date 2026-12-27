@@ -478,6 +478,20 @@ impl EditorSurface {
                 true
             });
         }
+        // egui surrenders focus when allocating TextEdit on an outside click.
+        // A shelf or toolbar action may have requested this very editor in
+        // response to that click. Finish the hand-off after widget allocation.
+        let handoff = self.pending_editor_cursor.is_some()
+            && options.mode != ViewMode::Preview
+            && !options.keep_selection_visible
+            && ui.is_enabled()
+            && ui.input(|i| {
+                i.focused
+                    && i.pointer.any_click()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !ui.max_rect().contains(p))
+            });
         let mut output = EditorOutput::default();
         match options.mode {
             ViewMode::Edit => {
@@ -541,6 +555,13 @@ impl EditorSurface {
                     _ => editor_scroll,
                 });
             }
+        }
+        if handoff
+            && let Some(id) = self.editor_widget_id
+            && ui.memory(|m| m.focused().is_none())
+        {
+            ui.memory_mut(|m| m.request_focus(id));
+            ui.ctx().request_repaint();
         }
         if self
             .editor_widget_id
