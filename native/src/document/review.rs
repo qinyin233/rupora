@@ -332,8 +332,8 @@ impl Review {
                 patch,
                 before_hash: text_hash(&local),
                 after_hash: text_hash(&result),
-                selection_before: None,
-                selection_after: Some(at..at),
+                selection_before: None.into(),
+                selection_after: (at..at).into(),
                 kind: EditKind::Other,
                 created_at: Instant::now(),
             };
@@ -397,8 +397,9 @@ impl Prepared {
     pub(crate) fn install(
         self,
         doc: &mut Document,
-        selection: Option<Range<usize>>,
-    ) -> Result<Option<Range<usize>>, &'static str> {
+        selection: impl Into<EditSelection>,
+    ) -> Result<EditSelection, &'static str> {
+        let selection = selection.into();
         if !self.target.current(doc) {
             return Err(CHANGED);
         }

@@ -507,6 +507,31 @@ fn a_committed_command_cancels_old_composition_before_following_input() {
 }
 
 #[test]
+fn undoing_a_cross_block_edit_preserves_the_original_moving_end() {
+    let ctx = context();
+    let mut surface = EditorSurface::default();
+    let source = "甲🙂\n\n乙丙";
+    let mut document = document(source);
+    surface.bind_document(Some(&document), EditorBookmark::default());
+    let original = CCursorRange::two(CCursor::new(5), CCursor::new(1));
+    surface.select_cursor(original);
+    let show = |surface: &mut EditorSurface, document: &mut Document, events| {
+        frame(surface, document, &ctx, ViewMode::Hybrid, events);
+    };
+    show(&mut surface, &mut document, vec![]);
+    show(
+        &mut surface,
+        &mut document,
+        vec![egui::Event::Text("新".into())],
+    );
+    assert_eq!(document.content, "甲新丙");
+    surface.apply_history(&mut document, false);
+    show(&mut surface, &mut document, vec![]);
+    assert_eq!(document.content, source);
+    assert_eq!(surface.cursor(), Some(original));
+}
+
+#[test]
 fn a_committed_command_replaces_a_cross_block_selection_with_its_new_cursor() {
     let ctx = context();
     let mut surface = EditorSurface::default();

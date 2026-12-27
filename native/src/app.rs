@@ -599,7 +599,8 @@ impl RuporaApp {
         };
         let selection = self.active_selection(index);
         let cursor = selection.start + text.chars().count();
-        self.session[index].edit(kind, Some(selection.clone()), |content| {
+        let before = self.editor_surface.history_selection(selection.clone());
+        self.session[index].edit_with_selection(kind, before, |content| {
             let start = char_to_byte(content, selection.start);
             let end = char_to_byte(content, selection.end);
             content.replace_range(start..end, text);
@@ -619,7 +620,8 @@ impl RuporaApp {
         let selection = self.active_selection(index);
         let reference = format!("[^{number}]");
         let cursor = selection.start + reference.chars().count();
-        self.session[index].edit(EditKind::Format, Some(selection.clone()), |content| {
+        let before = self.editor_surface.history_selection(selection.clone());
+        self.session[index].edit_with_selection(EditKind::Format, before, |content| {
             let start = char_to_byte(content, selection.start);
             let end = char_to_byte(content, selection.end);
             content.replace_range(start..end, &reference);
@@ -1517,7 +1519,8 @@ impl RuporaApp {
         let image = is_image_path(path);
         let selection = self.active_selection(index);
         let mut next = selection.clone();
-        self.session[index].edit(EditKind::Other, Some(selection.clone()), |content| {
+        let before = self.editor_surface.history_selection(selection.clone());
+        self.session[index].edit_with_selection(EditKind::Other, before, |content| {
             next = editing::insert_resource_link(content, selection, &label, &destination, image);
             Some(next.clone())
         });

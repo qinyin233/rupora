@@ -1,7 +1,7 @@
 //! Stateful editor surface. Owns input, selection, IME and per-document view state.
 //! External effects are returned to the shell after document edits have committed.
 use crate::{
-    document::{Document, EditKind},
+    document::{Document, EditKind, EditSelection},
     editing::{self, MarkdownCommand, char_to_byte, line_break_before},
     editor_buffer::{TrackingTextBuffer, set_accessible_label},
     markdown::{self, BlockId},
@@ -131,7 +131,7 @@ struct HybridImeSession {
 struct SourceImeSession {
     document_id: u64,
     visual_content: String,
-    selection_before: Option<std::ops::Range<usize>>,
+    cursor_before: Option<CCursorRange>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -246,11 +246,17 @@ impl EditorSurface {
                 end..end
             })
     }
+    pub(crate) fn current_selection(&self) -> EditSelection {
+        edit_selection(
+            self.editor_cursor.map(cursor_range_to_char_range),
+            self.editor_cursor,
+        )
+    }
+    pub(crate) fn history_selection(&self, range: std::ops::Range<usize>) -> EditSelection {
+        edit_selection(Some(range), self.editor_cursor)
+    }
     pub(crate) fn queue_editor_selection(&mut self, range: std::ops::Range<usize>) {
-        self.select_cursor(CCursorRange::two(
-            CCursor::new(range.start),
-            CCursor::new(range.end),
-        ));
+        self.select_cursor(directed_cursor(range, false));
     }
     pub(crate) fn select_match(&mut self, range: std::ops::Range<usize>) {
         self.queue_editor_selection(range);
@@ -360,7 +366,8 @@ impl EditorSurface {
     ) {
         self.invalidate_content();
         let selection = selection.unwrap_or_else(|| self.selection(document));
-        self.queue_editor_selection(clamp_char_range(&document.content, selection));
+        let range = clamp_char_range(&document.content, selection);
+        self.restore_selection(self.history_selection(range));
     }
     pub(crate) fn bookmark(&self) -> EditorBookmark {
         EditorBookmark {
@@ -418,7 +425,8 @@ impl EditorSurface {
     ) -> &'static str {
         let selection = self.selection(document);
         let mut next = selection.clone();
-        let changed = document.edit(EditKind::Format, Some(selection.clone()), |text| {
+        let before = self.history_selection(selection.clone());
+        let changed = document.edit_with_selection(EditKind::Format, before, |text| {
             next = editing::apply_markdown_command(text, selection, command);
             Some(next.clone())
         });
@@ -446,9 +454,9 @@ impl EditorSurface {
     }
     pub(crate) fn apply_history(&mut self, document: &mut Document, redo: bool) -> &'static str {
         let outcome = if redo {
-            document.redo()
+            document.redo_selection()
         } else {
-            document.undo()
+            document.undo_selection()
         };
         let Some(outcome) = outcome else {
             return if redo {
@@ -458,13 +466,15 @@ impl EditorSurface {
             };
         };
         self.invalidate_content();
-        if let Some(selection) = outcome.selection {
-            self.queue_editor_selection(selection);
-        } else {
-            self.editor_cursor = None;
-            self.pending_editor_cursor = None;
-        }
+        self.restore_selection(outcome);
         if redo { "已重做" } else { "已撤销" }
+    }
+    pub(crate) fn restore_selection(&mut self, selection: EditSelection) {
+        if let Some(range) = selection.range {
+            self.select_cursor(directed_cursor(range, selection.reversed));
+        } else {
+            self.clear_selection();
+        }
     }
     fn finish_deferred_command(&mut self, document: &mut Document, output: &mut EditorOutput) {
         if let Some(command) = self.deferred_command.take() {

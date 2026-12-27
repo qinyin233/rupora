@@ -2,13 +2,13 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ops::Range,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use crate::{
     document::{
+        EditSelection,
         review::Prepared,
         watch::{Change, FileCheck, Observed, Review},
     },
@@ -33,7 +33,7 @@ pub(crate) struct ExternalResolutionResult {
     pub document_id: u64,
     pub previous_path: Option<PathBuf>,
     pub path: PathBuf,
-    pub selection: Option<Range<usize>>,
+    pub selection: EditSelection,
 }
 
 pub(crate) struct ExternalChanges {
@@ -247,7 +247,7 @@ impl ExternalChanges {
         &mut self,
         session: &mut DocumentSession,
         prepared: Prepared,
-        selection: Option<Range<usize>>,
+        selection: impl Into<EditSelection>,
     ) -> Result<ExternalResolutionResult, String> {
         let document_id = prepared.document_id();
         let Some(document) = session.get_mut(document_id) else {

@@ -191,7 +191,7 @@ impl ResizeEdit {
         document: &mut Document,
         output: &mut EditorOutput,
     ) {
-        let before = editor.editor_cursor.map(cursor_range_to_char_range);
+        let before = editor.current_selection();
         // Only ASCII characters are inserted or removed. Leave selections
         // before the comment alone and keep subsequent carets with their text.
         if let Some(cursor) = &mut editor.editor_cursor {
@@ -204,7 +204,7 @@ impl ResizeEdit {
                 }
             }
         }
-        document.edit(EditKind::Format, before, |content| {
+        document.edit_with_selection(EditKind::Format, before, |content| {
             content.replace_range(self.range, &self.replacement);
             editor.editor_cursor.map(cursor_range_to_char_range)
         });

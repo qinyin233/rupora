@@ -8,7 +8,7 @@ use super::{
     byte_range_to_char_range, char_to_byte, escape_selected_link_label, protect_link_prefix,
 };
 use crate::{
-    document::{Document, EditKind, SnapshotToken},
+    document::{Document, EditKind, EditSelection, SnapshotToken},
     markdown::{self, ReferenceDefinitions},
 };
 
@@ -29,7 +29,7 @@ struct Inline {
 #[derive(Debug)]
 pub(crate) struct LinkDraft {
     pub token: SnapshotToken,
-    pub selection: Range<usize>,
+    pub selection: EditSelection,
     pub label: String,
     pub destination: String,
     pub title: String,
@@ -39,11 +39,16 @@ pub(crate) struct LinkDraft {
 }
 
 impl LinkDraft {
-    pub fn open(document: &mut Document, selection: Range<usize>) -> Result<Self, &'static str> {
+    pub fn open(
+        document: &mut Document,
+        selection: impl Into<EditSelection>,
+    ) -> Result<Self, &'static str> {
+        let selection = selection.into();
+        let range = selection.range.as_ref().ok_or(SINGLE_LINE)?;
         let token = document.snapshot_token();
         let view = document.render_view();
-        let start = char_to_byte(view.source, selection.start);
-        let end = char_to_byte(view.source, selection.end);
+        let start = char_to_byte(view.source, range.start);
+        let end = char_to_byte(view.source, range.end);
         let selected = view.source.get(start..end).ok_or(SINGLE_LINE)?;
         if selected.contains(['\r', '\n']) {
             return Err(SINGLE_LINE);
@@ -135,7 +140,7 @@ impl LinkDraft {
             return Err(TOO_LONG);
         }
         if raw == replacement {
-            return Ok(self.selection.clone());
+            return self.selection.range.clone().ok_or(STALE);
         }
         let mut updated = block.to_owned();
         let mut range = self.target.clone();
@@ -180,7 +185,7 @@ impl LinkDraft {
         };
         document.commit_edit(
             EditKind::Format,
-            Some(self.selection.clone()),
+            self.selection.clone(),
             Some(after.clone()),
             output,
         );

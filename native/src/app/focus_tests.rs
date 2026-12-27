@@ -34,11 +34,125 @@ fn button(pos: egui::Pos2, pressed: bool) -> Event {
 }
 
 fn select_one(app: &mut RuporaApp, ctx: &Context) {
-    let mut event = pressed(Key::ArrowRight);
+    send(app, ctx, vec![extend(Key::ArrowRight)]);
+}
+
+fn extend(key: Key) -> Event {
+    let mut event = pressed(key);
     if let Event::Key { modifiers, .. } = &mut event {
         modifiers.shift = true;
     }
-    send(app, ctx, vec![event]);
+    event
+}
+
+fn with_directed_selection(mut check: impl FnMut(&mut RuporaApp, &Context)) {
+    for mode in [ViewMode::Split, ViewMode::Edit, ViewMode::Hybrid] {
+        for (key, anchor, caret, extended) in
+            [(Key::ArrowLeft, 2, 1, 0..2), (Key::ArrowRight, 1, 2, 1..3)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut app, ctx) = setup(tmp.path(), mode);
+            click(&mut app, &ctx, "湖畔.md");
+            app.queue_editor_selection(anchor..anchor);
+            send(&mut app, &ctx, vec![]);
+            send(&mut app, &ctx, vec![extend(key)]);
+            assert_eq!(app.active_selection(0), 1..2, "{mode:?}");
+            assert_eq!(app.editor_surface.cursor().unwrap().primary.index.0, caret);
+            check(&mut app, &ctx);
+            send(&mut app, &ctx, vec![]);
+            assert_eq!(app.session[0].content, "A🙂B", "{mode:?}");
+            assert_eq!(app.active_selection(0), 1..2, "{mode:?}");
+            // Same highlighted text, different behavior if the moving end was lost.
+            send(&mut app, &ctx, vec![extend(key)]);
+            assert_eq!(app.active_selection(0), extended, "{mode:?} {key:?}");
+        }
+    }
+}
+
+#[test]
+fn selection_direction_after_undoing_an_ime_commit() {
+    with_directed_selection(|app, ctx| {
+        send(
+            app,
+            ctx,
+            vec![Event::Ime(egui::ImeEvent::Preedit {
+                text: "xin".into(),
+                active_range_chars: None,
+            })],
+        );
+        assert_eq!(app.session[0].content, "A🙂B");
+        send(
+            app,
+            ctx,
+            vec![Event::Ime(egui::ImeEvent::Commit("新".into()))],
+        );
+        assert_eq!(app.session[0].content, "A新B");
+        send(app, ctx, vec![command_key(Key::Z)]);
+        assert_eq!(app.session[0].content, "A🙂B");
+        app.redo_active();
+        assert_eq!(app.session[0].content, "A新B");
+        app.undo_active();
+    });
+}
+
+#[test]
+fn selection_direction_after_deleting_and_undoing() {
+    with_directed_selection(|app, ctx| {
+        send(app, ctx, vec![pressed(Key::Backspace)]);
+        assert_eq!(app.session[0].content, "AB");
+        send(app, ctx, vec![command_key(Key::Z)]);
+    });
+}
+
+#[test]
+fn selection_direction_after_cancelling_a_link() {
+    with_directed_selection(|app, ctx| {
+        app.open_link_editor();
+        send(app, ctx, vec![]);
+        assert!(app.link_editor.is_some());
+        send(app, ctx, vec![pressed(Key::Escape)]);
+        assert!(app.link_editor.is_none());
+    });
+}
+
+#[test]
+fn selection_direction_after_applying_a_link() {
+    with_directed_selection(|app, ctx| {
+        app.open_link_editor();
+        send(app, ctx, vec![]);
+        app.link_editor.as_mut().unwrap().draft.destination = "path.md".into();
+        send(app, ctx, vec![pressed(Key::Enter)]);
+        assert_eq!(app.session[0].content, "A[🙂](path.md)B");
+        app.undo_active();
+    });
+}
+
+#[test]
+fn selection_direction_after_format_and_redo() {
+    with_directed_selection(|app, ctx| {
+        let reversed = app.editor_surface.current_selection().reversed;
+        send(app, ctx, vec![command_key(Key::B)]);
+        let range = app.active_selection(0);
+        let text = &app.session[0].content;
+        assert_ne!(text, "A🙂B");
+        assert_eq!(
+            &text[char_to_byte(text, range.start)..char_to_byte(text, range.end)],
+            "🙂"
+        );
+        assert_eq!(
+            app.editor_surface.cursor().unwrap().primary.index.0,
+            if reversed { range.start } else { range.end }
+        );
+        app.undo_active();
+        app.redo_active();
+        send(app, ctx, vec![]);
+        assert_eq!(app.active_selection(0), range);
+        assert_eq!(
+            app.editor_surface.cursor().unwrap().primary.index.0,
+            if reversed { range.start } else { range.end }
+        );
+        app.undo_active();
+    });
 }
 
 fn setup(root: &Path, mode: ViewMode) -> (RuporaApp, Context) {

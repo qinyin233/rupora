@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::document::{Document, EditKind, SnapshotToken};
+use crate::document::{Document, EditKind, EditSelection, SnapshotToken};
 use std::ops::Range;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,12 +37,12 @@ impl DocumentSession {
         &mut self,
         token: SnapshotToken,
         kind: EditKind,
-        selection_before: Option<Range<usize>>,
+        selection_before: impl Into<EditSelection>,
         edit: impl FnOnce(&mut String) -> Option<Range<usize>>,
     ) -> Result<bool, SnapshotApplyError> {
         self.get_mut(token.document_id())
             .ok_or(SnapshotApplyError::Closed)?
-            .edit_if_current(token, kind, selection_before, edit)
+            .edit_current_with_selection(token, kind, selection_before.into(), edit)
             .map_err(|_| SnapshotApplyError::Changed)
     }
 

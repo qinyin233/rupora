@@ -135,7 +135,7 @@ impl EditorSurface {
         if self.apply_leading_tab_input(ui, document) {
             effects.notice = "已修改缩进".to_owned();
         }
-        let cursor_before = self.editor_cursor;
+        let mut cursor_before = self.editor_cursor;
         let mut selection_before = cursor_before.map(cursor_range_to_char_range);
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(("editor-scroll", document.id()))
@@ -203,7 +203,7 @@ impl EditorSurface {
                             composition = Some(SourceImeSession {
                                 document_id: document.id(),
                                 visual_content: document.content.clone(),
-                                selection_before: selection_before.clone(),
+                                cursor_before,
                             });
                         }
                         let anchor = self.source_position.as_ref().filter(|old|
@@ -309,7 +309,8 @@ impl EditorSurface {
                                 state.store(ui.ctx(), editor_id);
                                 return;
                             }
-                            selection_before = session.selection_before;
+                            cursor_before = session.cursor_before;
+                            selection_before = cursor_before.map(cursor_range_to_char_range);
                             before_content = Some(std::mem::replace(
                                 &mut document.content, session.visual_content,
                             ));
@@ -388,21 +389,21 @@ impl EditorSurface {
                             cursor_adjusted = true;
                         }
 
+                        let direction = if cursor_adjusted { cursor_before } else { cursor_after };
+                        let after = edit_selection(selection_after, direction);
                         if changed
                             && let Some(before_content) = before_content.take()
-                            && document.record_edit(
+                            && document.record_with_selection(
                                 before_content,
-                                selection_before,
-                                selection_after.clone(),
+                                edit_selection(selection_before, cursor_before),
+                                after.clone(),
                                 kind,
                             )
                         {
                             effects.notice = "已修改".to_owned();
                         }
-                        if cursor_adjusted && let Some(selection) = selection_after {
-                            let direction =
-                                cursor_before.unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
-                            self.select_cursor(cursor_range_with_direction(selection, direction));
+                        if cursor_adjusted && after.range.is_some() {
+                            self.restore_selection(after);
                         }
                     });
                 });

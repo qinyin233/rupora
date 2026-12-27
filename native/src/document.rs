@@ -54,6 +54,41 @@ pub struct HistoryOutcome {
     pub selection: Option<Range<usize>>,
 }
 
+/// Source operations use sorted character ranges, but Shift+Arrow also needs
+/// to know which end was moving. Keep that detail out of the public range API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EditSelection {
+    pub range: Option<Range<usize>>,
+    pub reversed: bool,
+}
+
+impl From<Option<Range<usize>>> for EditSelection {
+    fn from(range: Option<Range<usize>>) -> Self {
+        Self::new(range, false)
+    }
+}
+
+impl From<Range<usize>> for EditSelection {
+    fn from(range: Range<usize>) -> Self {
+        Self::new(Some(range), false)
+    }
+}
+
+impl EditSelection {
+    pub(crate) fn new(range: Option<Range<usize>>, reversed: bool) -> Self {
+        Self {
+            reversed: reversed && range.as_ref().is_some_and(|r| !r.is_empty()),
+            range,
+        }
+    }
+
+    fn outcome(self) -> HistoryOutcome {
+        HistoryOutcome {
+            selection: self.range,
+        }
+    }
+}
+
 /// An opaque version of one document's content and path context.
 ///
 /// Equal text after an undo or reload does not make an older token current again.
@@ -383,6 +418,16 @@ impl Document {
         selection_before: Option<Range<usize>>,
         action: impl FnOnce(&mut String) -> Option<Range<usize>>,
     ) -> bool {
+        self.edit_with_selection(kind, selection_before.into(), action)
+    }
+
+    /// Commands that leave text selected keep the original moving end.
+    pub(crate) fn edit_with_selection(
+        &mut self,
+        kind: EditKind,
+        selection_before: EditSelection,
+        action: impl FnOnce(&mut String) -> Option<Range<usize>>,
+    ) -> bool {
         let mut working = self.content.clone();
         let selection_after = action(&mut working);
         self.commit_edit(kind, selection_before, selection_after, working)
@@ -392,7 +437,7 @@ impl Document {
     pub(crate) fn commit_edit(
         &mut self,
         kind: EditKind,
-        selection_before: Option<Range<usize>>,
+        selection_before: impl Into<EditSelection>,
         selection_after: Option<Range<usize>>,
         working: String,
     ) -> bool {
@@ -400,7 +445,9 @@ impl Document {
             return false;
         }
         let before = std::mem::replace(&mut self.content, working);
-        self.record_edit(before, selection_before, selection_after, kind)
+        let selection_before = selection_before.into();
+        let after = EditSelection::new(selection_after, selection_before.reversed);
+        self.record_with_selection(before, selection_before, after, kind)
     }
 
     /// Validates delayed work before running its closure, then commits through `edit`.
@@ -411,10 +458,20 @@ impl Document {
         selection_before: Option<Range<usize>>,
         action: impl FnOnce(&mut String) -> Option<Range<usize>>,
     ) -> Result<bool, StaleSnapshot> {
+        self.edit_current_with_selection(token, kind, selection_before.into(), action)
+    }
+
+    pub(crate) fn edit_current_with_selection(
+        &mut self,
+        token: SnapshotToken,
+        kind: EditKind,
+        selection_before: EditSelection,
+        action: impl FnOnce(&mut String) -> Option<Range<usize>>,
+    ) -> Result<bool, StaleSnapshot> {
         if token != self.snapshot_token() {
             return Err(StaleSnapshot);
         }
-        Ok(self.edit(kind, selection_before, action))
+        Ok(self.edit_with_selection(kind, selection_before, action))
     }
 
     fn advance_revision(&mut self) {
@@ -547,9 +604,24 @@ impl Document {
 
     pub fn record_edit(
         &mut self,
-        mut before: String,
+        before: String,
         selection_before: Option<Range<usize>>,
         selection_after: Option<Range<usize>>,
+        kind: EditKind,
+    ) -> bool {
+        self.record_with_selection(
+            before,
+            selection_before.into(),
+            selection_after.into(),
+            kind,
+        )
+    }
+
+    pub(crate) fn record_with_selection(
+        &mut self,
+        mut before: String,
+        selection_before: EditSelection,
+        selection_after: EditSelection,
         kind: EditKind,
     ) -> bool {
         if before == self.content {
@@ -620,6 +692,10 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> Option<HistoryOutcome> {
+        self.undo_selection().map(EditSelection::outcome)
+    }
+
+    pub(crate) fn undo_selection(&mut self) -> Option<EditSelection> {
         let transaction = self.undo_history.pop()?;
         let counts = self.counts_before(&self.content, transaction.after_hash);
         if text_hash(&self.content) != transaction.after_hash
@@ -628,9 +704,7 @@ impl Document {
             self.undo_history.push(transaction);
             return None;
         }
-        let outcome = HistoryOutcome {
-            selection: transaction.selection_before.clone(),
-        };
+        let outcome = transaction.selection_before.clone();
         self.marks.reverse(&transaction.patch);
         let counts = counts
             .and_then(|c| transaction.patch.reverse_counts(&self.content, c))
@@ -643,6 +717,10 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> Option<HistoryOutcome> {
+        self.redo_selection().map(EditSelection::outcome)
+    }
+
+    pub(crate) fn redo_selection(&mut self) -> Option<EditSelection> {
         let transaction = self.redo_history.pop()?;
         let counts = self.counts_before(&self.content, transaction.before_hash);
         if text_hash(&self.content) != transaction.before_hash
@@ -651,9 +729,7 @@ impl Document {
             self.redo_history.push(transaction);
             return None;
         }
-        let outcome = HistoryOutcome {
-            selection: transaction.selection_after.clone(),
-        };
+        let outcome = transaction.selection_after.clone();
         self.marks.forward(&transaction.patch, false);
         let counts = counts
             .and_then(|c| transaction.patch.forward_counts(&self.content, c))
@@ -1161,8 +1237,8 @@ struct EditTransaction {
     patch: TextPatch,
     before_hash: u64,
     after_hash: u64,
-    selection_before: Option<Range<usize>>,
-    selection_after: Option<Range<usize>>,
+    selection_before: EditSelection,
+    selection_after: EditSelection,
     kind: EditKind,
     created_at: Instant,
 }
@@ -2752,6 +2828,26 @@ mod tests {
 
         assert_eq!(document.redo().unwrap().selection, Some(2..2));
         assert_eq!(document.content, "你好");
+    }
+
+    #[test]
+    fn coalesced_typing_keeps_the_original_reverse_selection_and_the_final_caret() {
+        let mut doc = Document::untitled(1);
+        doc.content = "a🙂b".to_owned();
+        let original = EditSelection::new(Some(1..2), true);
+        doc.edit_with_selection(EditKind::Typing, original.clone(), |s| {
+            *s = "a新b".into();
+            Some(2..2)
+        });
+        doc.edit(EditKind::Typing, Some(2..2), |s| {
+            *s = "a新年b".into();
+            Some(3..3)
+        });
+        assert_eq!(doc.undo_selection(), Some(original));
+        assert_eq!(doc.content, "a🙂b");
+        assert!(!doc.can_undo());
+        assert_eq!(doc.redo_selection(), Some((3..3).into()));
+        assert_eq!(doc.content, "a新年b");
     }
 
     #[test]

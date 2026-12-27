@@ -288,7 +288,7 @@ impl RuporaApp {
             return;
         };
         let selection = self.editor_surface.selection(document);
-        match LinkDraft::open(document, selection) {
+        match LinkDraft::open(document, self.editor_surface.history_selection(selection)) {
             Ok(draft) => {
                 self.editor_surface.cancel_focus_request();
                 self.find_focus_requested = None;
@@ -356,7 +356,7 @@ impl RuporaApp {
         if close {
             if !stale {
                 self.editor_surface
-                    .queue_editor_selection(editor.draft.selection.clone());
+                    .restore_selection(editor.draft.selection.clone());
             }
             self.link_editor = None;
             return;
@@ -395,7 +395,8 @@ impl RuporaApp {
                     if changed {
                         self.editor_surface.document_edited(doc, Some(selection));
                     } else {
-                        self.editor_surface.queue_editor_selection(selection);
+                        self.editor_surface
+                            .restore_selection(editor.draft.selection.clone());
                     }
                     self.status = if !changed {
                         "链接未更改"

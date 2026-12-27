@@ -1,6 +1,6 @@
 //! Draft table editing and guarded write-back to the originating document.
 use super::*;
-use std::ops::Range;
+use crate::document::EditSelection;
 
 mod sheet;
 
@@ -13,7 +13,7 @@ enum CloseRequest {
 pub(super) struct TableEditorState {
     pub(super) snapshot: DocumentSnapshot,
     pub(super) table: MarkdownTable,
-    selection: Range<usize>,
+    selection: EditSelection,
     extra_columns: usize,
     sheet: sheet::Sheet,
     changed: bool,
@@ -101,7 +101,7 @@ impl RuporaApp {
                     closing: None,
                     snapshot: document.snapshot(),
                     table,
-                    selection,
+                    selection: self.editor_surface.history_selection(selection),
                     extra_columns,
                 });
             }
@@ -336,7 +336,7 @@ impl RuporaApp {
         match self.session.edit_if_current(
             token,
             EditKind::Format,
-            Some(state.selection.clone()),
+            state.selection.clone(),
             |text| {
                 text.replace_range(range, &replacement);
                 Some(cursor..cursor)

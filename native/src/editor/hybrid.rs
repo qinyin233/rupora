@@ -123,10 +123,10 @@ impl EditorSurface {
 
         document.content.replace_range(start..end, &replacement);
         let cursor = CCursorRange::one(CCursor::new(cursor));
-        document.record_edit(
+        document.record_with_selection(
             before,
-            Some(range),
-            Some(cursor_range_to_char_range(cursor)),
+            edit_selection(Some(range), Some(selection.cursor)),
+            cursor_range_to_char_range(cursor).into(),
             EditKind::Typing,
         );
         self.editor_cursor = Some(cursor);
@@ -345,8 +345,14 @@ impl EditorSurface {
         let range = block.range.clone();
         let before = before.to_owned();
         document.content.replace_range(range, &update.source);
-        document.record_edit(before, Some(selected), Some(next.clone()), kind);
-        self.queue_editor_selection(next);
+        let after = cursor_range_with_direction(next.clone(), cursor);
+        document.record_with_selection(
+            before,
+            edit_selection(Some(selected), Some(cursor)),
+            edit_selection(Some(next), Some(after)),
+            kind,
+        );
+        self.select_cursor(after);
         ui.input_mut(|input| {
             input.events.remove(event_index);
         });
@@ -443,14 +449,15 @@ impl EditorSurface {
                     .filter(|&b| b == b'\n')
                     .count();
                 let suffix = "\n".repeat(2usize.saturating_sub(breaks));
-                let cursor = source.chars().count() + suffix.len();
+                let end = source.chars().count() + suffix.len();
                 if !suffix.is_empty() {
-                    document.edit(EditKind::Typing, Some(selected), |text| {
+                    let before = edit_selection(Some(selected), Some(cursor));
+                    document.edit_with_selection(EditKind::Typing, before, |text| {
                         text.push_str(&suffix);
-                        Some(cursor..cursor)
+                        Some(end..end)
                     });
                 }
-                Some(cursor)
+                Some(end)
             }
             CellTarget::After => None,
         };
@@ -1584,13 +1591,9 @@ impl EditorSurface {
                                                         updated.push_str(&"\n".repeat(suffix));
                                                         selection = selection.start + prefix..selection.end + prefix;
                                                     }
-                                                    next_global_cursor = Some(CCursorRange::two(
-                                                        CCursor::new(
-                                                            block_char_start + selection.start,
-                                                        ),
-                                                        CCursor::new(
-                                                            block_char_start + selection.end,
-                                                        ),
+                                                    next_global_cursor = Some(directed_cursor(
+                                                        block_char_start + selection.start..block_char_start + selection.end,
+                                                        cursor_before.is_some_and(cursor_reversed),
                                                     ));
                                                     pending_edit =
                                                         Some((edit_range.clone(), updated, kind));
@@ -1918,10 +1921,14 @@ impl EditorSurface {
         }
         if let Some((range, replacement, kind)) = pending_edit {
             let selection_after = next_global_cursor.map(cursor_range_to_char_range);
-            document.edit(kind, selection_before, |content| {
-                content.replace_range(range, &replacement);
-                selection_after
-            });
+            document.edit_with_selection(
+                kind,
+                edit_selection(selection_before, cursor_before),
+                |content| {
+                    content.replace_range(range, &replacement);
+                    selection_after
+                },
+            );
             let cursor_block_id = next_global_cursor.map(|cursor_range| {
                 let cursor = cursor_range.sorted_cursors()[1].index.0;
                 let updated = document.render_view();

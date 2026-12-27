@@ -187,8 +187,9 @@ impl RuporaApp {
             return;
         }
         let mut cursor = selection.clone();
+        let before = self.editor_surface.history_selection(selection.clone());
         let changed =
-            self.session[index].edit(EditKind::Replace, Some(selection.clone()), |content| {
+            self.session[index].edit_with_selection(EditKind::Replace, before, |content| {
                 cursor = editing::replace_range(content, selection, &self.replace_query);
                 Some(cursor.clone())
             });
@@ -232,7 +233,7 @@ impl RuporaApp {
                 return;
             }
         };
-        let selection_before = self.editor_surface.cursor().map(cursor_range_to_char_range);
+        let selection_before = self.editor_surface.current_selection();
         if self.session[index].commit_edit(EditKind::Replace, selection_before, None, output) {
             self.editor_surface.invalidate_content();
             self.editor_surface.clear_selection();

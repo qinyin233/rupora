@@ -54,7 +54,8 @@ impl EditorSurface {
             };
             let selected = clamp_char_range(&document.content, cursor_range_to_char_range(cursor));
             let mut next = selected.clone();
-            document.edit(EditKind::Other, Some(selected.clone()), |source| {
+            let before = edit_selection(Some(selected.clone()), Some(cursor));
+            document.edit_with_selection(EditKind::Other, before, |source| {
                 next = editing::indent_selected_lines(source, selected, modifiers.shift);
                 Some(next.clone())
             });
@@ -217,11 +218,28 @@ pub(super) fn cursor_range_with_direction(
     sorted: std::ops::Range<usize>,
     direction: CCursorRange,
 ) -> CCursorRange {
-    if direction.primary.index >= direction.secondary.index {
-        CCursorRange::two(CCursor::new(sorted.start), CCursor::new(sorted.end))
+    directed_cursor(sorted, cursor_reversed(direction))
+}
+
+pub(super) fn cursor_reversed(cursor: CCursorRange) -> bool {
+    cursor.primary.index < cursor.secondary.index
+}
+
+pub(super) fn directed_cursor(sorted: std::ops::Range<usize>, reversed: bool) -> CCursorRange {
+    let start = CCursor::new(sorted.start);
+    let end = CCursor::new(sorted.end);
+    if reversed {
+        CCursorRange::two(end, start)
     } else {
-        CCursorRange::two(CCursor::new(sorted.end), CCursor::new(sorted.start))
+        CCursorRange::two(start, end)
     }
+}
+
+pub(super) fn edit_selection(
+    range: Option<std::ops::Range<usize>>,
+    direction: Option<CCursorRange>,
+) -> EditSelection {
+    EditSelection::new(range, direction.is_some_and(cursor_reversed))
 }
 
 pub(super) fn text_edit_cursor_after_input(

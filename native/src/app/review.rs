@@ -307,7 +307,7 @@ impl RuporaApp {
         let pending = self.reviews.job.is_some() || matches!(dialog.state, State::Queued);
         match self.reviews.advance(&mut dialog, doc, modal.inner) {
             Ok(Some(prepared)) => {
-                let selection = self.editor_surface.cursor().map(cursor_range_to_char_range);
+                let selection = self.editor_surface.current_selection();
                 match self
                     .external_changes
                     .resolve(&mut self.session, *prepared, selection)
@@ -317,8 +317,8 @@ impl RuporaApp {
                             self.remember_recent(result.path);
                         }
                         self.reconcile_reloaded_document(result.document_id);
-                        if let Some(range) = result.selection {
-                            self.queue_editor_selection(range);
+                        if result.selection.range.is_some() {
+                            self.editor_surface.restore_selection(result.selection);
                         }
                         self.status = match (&dialog.operation, self.session[index].dirty) {
                             (Operation::Reload, _) => "已载入磁盘版本",

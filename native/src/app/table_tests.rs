@@ -194,7 +194,8 @@ fn switching_tables_never_discards_an_unapplied_draft_or_hidden_columns() {
     let mut app = isolated_app(dir.path());
     let source = "| 名称 | 物种 |\n| - | - |\n| 开始 | 白鹭 | 笔记🙂 |\n\n正文";
     let _ = document(&mut app, source, ViewMode::Hybrid);
-    app.queue_editor_selection(2..2);
+    let original = CCursorRange::two(CCursor::new(4), CCursor::new(2));
+    app.editor_surface.select_cursor(original);
     app.open_table_editor();
     app.table_editor.as_mut().unwrap().table.headers[0] = "更新".into();
     let end = source.chars().count();
@@ -207,6 +208,7 @@ fn switching_tables_never_discards_an_unapplied_draft_or_hidden_columns() {
     assert!(result.ends_with("\n\n正文"));
     app.undo_active();
     assert_eq!(app.session[0].content, source);
+    assert_eq!(app.editor_surface.cursor(), Some(original));
 }
 
 fn dialog_frame(

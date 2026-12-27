@@ -35,16 +35,17 @@ fn accept_updates_the_baseline_but_never_writes_and_can_be_undone() {
     assert!(current.current(&doc));
     let prepared = review.prepare(&[]).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), disk);
-    let after = prepared.install(&mut doc, Some(5..7)).unwrap();
+    let selection = EditSelection::new(Some(5..7), true);
+    let after = prepared.install(&mut doc, selection.clone()).unwrap();
     assert_ne!(doc.snapshot_token(), stamp);
     assert!(!current.current(&doc));
     assert_eq!(doc.content, "# 北风\n\n霜降🙂\n\n尾声");
     assert!(!doc.derived_state_is_stale());
     assert!(doc.dirty && doc.lock.is_some());
     assert!(!doc.has_external_changes().unwrap());
-    assert_eq!(doc.undo().unwrap().selection, Some(5..7));
+    assert_eq!(doc.undo_selection(), Some(selection));
     assert_eq!(doc.content, original);
-    assert_eq!(doc.redo().unwrap().selection, after);
+    assert_eq!(doc.redo().unwrap().selection, after.range);
     assert_eq!(fs::read_to_string(&path).unwrap(), disk);
     doc.save(false).unwrap();
     assert_eq!(
