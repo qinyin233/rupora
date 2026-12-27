@@ -83,6 +83,25 @@ fn painted(grid: &TablePreview, index: usize) -> &PaintedCell {
 }
 
 #[test]
+fn accessible_cell_context_shares_the_unicode_character_budget() {
+    let source = "| 名称 | 次数 |\n| --- | --- |\n| 湖🙂岸 | 7 |\n| 新🦆 | 3 |";
+    let f = Fixture::new(source);
+    let pos = source.find('7').unwrap();
+    let cell =
+        ActiveCell::at(&f.grid, source, pos..pos, None, f.owner, app_palette(false)).unwrap();
+    let (before, after) = f.grid.model.projection.text().split_once('7').unwrap();
+    let total = before.chars().count() + after.chars().count();
+    for remaining in 0..=total + 1 {
+        let (prefix, suffix) = cell.accessible_parts(remaining);
+        assert!(before.ends_with(prefix) && after.starts_with(suffix));
+        assert_eq!(
+            prefix.chars().count() + suffix.chars().count(),
+            total.min(remaining)
+        );
+    }
+}
+
+#[test]
 fn aligned_cells_keep_links_and_unicode_hit_testing_at_their_painted_positions() {
     let fixture = Fixture::new(
         "| 名称 | 说明 | 数量 |\n| :--- | :---: | ---: |\n| **白鹭** | [中文🙂][more] | 1234 |\n| 甲\\|乙 | \x60code\x60 | 2 |",

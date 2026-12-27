@@ -1166,6 +1166,7 @@ impl EditorSurface {
                                                         editor_id,
                                                         (document_id, block.id),
                                                         &accessible_remainder,
+                                                        active_cell.as_ref(),
                                                         self.hybrid_cross_selection
                                                             .filter(|s| s.document_id == document_id && active_cell.is_none() && !had_ime_session)
                                                             .and_then(|s| accessible_remainder.selection(source, blocks, &references, s.cursor)),

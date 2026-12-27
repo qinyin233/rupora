@@ -83,6 +83,23 @@ impl<'a> ActiveCell<'a> {
         &self.grid.model.projection
     }
 
+    /// TextEdit owns just this cell, including any IME composition. Borrow
+    /// the adjacent values from the existing projection, within the same
+    /// character limit as the rest of the document.
+    pub(in crate::rendering) fn accessible_parts(&self, remaining: usize) -> (&str, &str) {
+        let text = self.projection().text();
+        let span = &self.cell().bytes;
+        let before = &text[..span.start];
+        let after = &text[span.end..];
+        if before.len() + after.len() <= remaining {
+            return (before, after);
+        }
+        let count = before.chars().count();
+        let start = char_to_byte(before, count.saturating_sub(remaining));
+        let end = char_to_byte(after, remaining.saturating_sub(count));
+        (&before[start..], &after[..end])
+    }
+
     pub(crate) fn offset(&self) -> usize {
         self.cell().visual.start
     }

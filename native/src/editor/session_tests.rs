@@ -814,6 +814,68 @@ fn accessible_selection(output: egui::FullOutput) -> (String, usize, usize) {
 }
 
 #[test]
+fn writing_accessibility_keeps_the_whole_table_when_changing_cells() {
+    let prefix = "山".repeat(260);
+    let source = format!(
+        "序言🙂\n\n| 区域 | 名称 |\n| --- | --- |\n| {prefix} | **白鹭**🙂 |\n| 末行 |  |\n\n尾声"
+    );
+    let expected = format!("序言🙂\n区域  │  名称\n\n{prefix}  │  白鹭🙂\n末行  │  \n尾声");
+    let mut document = document(&source);
+    let mut surface = EditorSurface::default();
+    let ctx = context();
+    ctx.enable_accesskit();
+    surface.bind_document(Some(&document), bookmark(0..0));
+    for (needle, reverse) in [
+        ("名称", false),
+        ("白鹭", true),
+        ("末行", false),
+        ("尾声", false),
+    ] {
+        let start = source[..source.find(needle).unwrap()].chars().count();
+        surface.select_cursor(directed_cursor(start..start + 2, reverse));
+        for _ in 0..2 {
+            let (out, _) = frame(&mut surface, &mut document, &ctx, ViewMode::Hybrid, vec![]);
+            let (text, anchor, focus) = accessible_selection(out);
+            assert_eq!(text, expected, "{needle}");
+            let at = expected[..expected.find(needle).unwrap()].chars().count();
+            assert_eq!(anchor.min(focus), at);
+            assert_eq!(anchor.max(focus), at + 2);
+            assert_eq!(focus < anchor, reverse);
+        }
+    }
+    assert_eq!(document.content, source);
+}
+
+#[test]
+fn writing_accessibility_reports_table_preedit_once_and_restores_after_cancel() {
+    let source = "前文\n\n| 左 | 右 |\n| --- | --- |\n| 中 | 7 |\n|  | 5 |\n\n后文";
+    let before = "前文\n左  │  右\n\n中  │  7\n  │  ";
+    let mut document = document(source);
+    let mut surface = EditorSurface::default();
+    let ctx = context();
+    ctx.enable_accesskit();
+    let at = source[..source.find('5').unwrap()].chars().count();
+    surface.bind_document(Some(&document), bookmark(at..at + 1));
+    let _ = frame(&mut surface, &mut document, &ctx, ViewMode::Hybrid, vec![]);
+    for (composition, visible) in [("xin", "xin"), ("", "5")] {
+        let event = egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: composition.into(),
+            active_range_chars: Some(0..composition.len()),
+        });
+        let (out, _) = frame(
+            &mut surface,
+            &mut document,
+            &ctx,
+            ViewMode::Hybrid,
+            vec![event],
+        );
+        let (text, _, _) = accessible_selection(out);
+        assert_eq!(text, format!("{before}{visible}\n后文"));
+        assert_eq!(document.content, source);
+    }
+}
+
+#[test]
 fn writing_accessibility_reports_both_cross_paragraph_endpoints() {
     for padding in [0, 253, 254, 255, 520] {
         let prefix = "湖".repeat(padding);

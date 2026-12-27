@@ -1047,6 +1047,7 @@ pub(crate) fn set_wysiwyg_document_accessibility(ui: &Ui, title: &str) {
 pub(crate) struct SurroundingText {
     before: String,
     after: String,
+    remaining_chars: usize,
     // Visible character offsets, local to the prefix or suffix. Keep only
     // block boundaries in the cache, not a second projection per paragraph.
     spans: Vec<std::ops::Range<usize>>,
@@ -1157,6 +1158,7 @@ pub(crate) fn accessible_document_remainder(
             offset += 1;
         }
     }
+    output.remaining_chars = remaining;
     output
 }
 
@@ -1165,6 +1167,7 @@ pub(crate) fn append_accessible_text_runs(
     parent_id: egui::Id,
     salt: (u64, BlockId),
     text: &SurroundingText,
+    active_cell: Option<&grid::ActiveCell<'_>>,
     selection: Option<[AccessiblePosition; 2]>,
     bounds: egui::Rect,
 ) {
@@ -1187,8 +1190,11 @@ pub(crate) fn append_accessible_text_runs(
         }
         index - first
     };
-    let suffix_runs = append(&text.after);
-    let prefix_runs = append(&text.before);
+    let (before_cell, after_cell) = active_cell
+        .map(|cell| cell.accessible_parts(text.remaining_chars))
+        .unwrap_or_default();
+    let suffix_runs = append(after_cell) + append(&text.after);
+    let prefix_runs = append(&text.before) + append(before_cell);
     if prefix_runs > 0 || selection.is_some() {
         ui.ctx().accesskit_node_builder(parent_id, |node| {
             let mut children = node.children().to_vec();
@@ -2132,6 +2138,7 @@ mod tests {
                 editor_id,
                 (7, blocks[0].id),
                 &remainder,
+                None,
                 None,
                 output.response.rect,
             );
