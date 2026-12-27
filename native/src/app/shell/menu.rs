@@ -26,12 +26,16 @@ impl RuporaApp {
             return;
         }
         egui::Popup::close_all(ctx);
+        self.restore_popup_focus();
+    }
+
+    fn restore_popup_focus(&mut self) {
         if self.dialog_open() {
             return;
         }
         if let Some(field) = self.popup_find_focus.take().filter(|_| self.find_open) {
             // Reopening the bar would select all and discard the find caret.
-            ctx.memory_mut(|m| m.request_focus(field.id()));
+            self.find_focus_requested = Some(FindFocus::Restore(field));
         } else {
             self.refocus_editor();
         }
@@ -180,14 +184,23 @@ impl RuporaApp {
         self.history_controls(ui, app_palette(self.state.dark), true);
         ui.separator();
         let theme_label = if self.state.dark { "浅色" } else { "深色" };
-        if self.menu_keys.row(ui.button(theme_label)).command_clicked() {
+        let theme = self.menu_keys.row(ui.button(theme_label)).command_clicked();
+        if theme {
             self.state.dark = !self.state.dark;
             apply_theme(ui.ctx(), self.state.dark);
         }
-        self.menu_keys
-            .row(ui.checkbox(&mut self.state.show_outline, "大纲"));
-        self.menu_keys
-            .row(ui.checkbox(&mut self.state.show_sidebar, "文稿架"));
+        let outline = self
+            .menu_keys
+            .row(ui.checkbox(&mut self.state.show_outline, "大纲"))
+            .command_clicked();
+        let sidebar = self
+            .menu_keys
+            .row(ui.checkbox(&mut self.state.show_sidebar, "文稿架"))
+            .command_clicked();
+        if theme || outline || sidebar {
+            ui.close();
+            self.restore_popup_focus();
+        }
         ui.separator();
         self.menu_command(ui, "快捷键设置…", AppCommand::ShortcutSettings);
     }

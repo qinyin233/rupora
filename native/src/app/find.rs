@@ -91,11 +91,11 @@ impl RuporaApp {
         }
         self.editor_surface.cancel_focus_request();
         self.find_open = true;
-        self.find_focus_requested = Some(if self.find_query.is_empty() {
+        self.find_focus_requested = Some(FindFocus::SelectAll(if self.find_query.is_empty() {
             FindField::Query
         } else {
             field
-        });
+        }));
     }
 
     pub(super) fn close_find(&mut self) {
@@ -250,10 +250,13 @@ impl RuporaApp {
         };
         // The first frame after a command can already contain the next
         // keystroke. Give TextEdit its focus and selection before it reads it.
-        let opening = self.find_focus_requested == Some(field);
-        if opening {
+        let opening = self.find_focus_requested == Some(FindFocus::SelectAll(field));
+        let focus = opening || self.find_focus_requested == Some(FindFocus::Restore(field));
+        if focus {
             self.find_focus_requested = None;
             ui.memory_mut(|memory| memory.request_focus(field.id()));
+        }
+        if opening {
             let mut state = TextEdit::load_state(ui.ctx(), field.id()).unwrap_or_default();
             state.cursor.set_char_range(Some(CCursorRange::two(
                 CCursor::new(0),
@@ -270,7 +273,7 @@ impl RuporaApp {
         );
         // Allocating the field can surrender the focus we just requested
         // when the same pointer click opened the bar from the toolbar.
-        if opening && response.enabled() {
+        if focus && response.enabled() {
             response.request_focus();
         }
         crate::editor_buffer::set_accessible_label(ui.ctx(), field.id(), hint);

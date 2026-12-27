@@ -155,6 +155,81 @@ fn escaping_the_more_menu_returns_the_keyboard_to_the_selected_text() {
 }
 
 #[test]
+fn appearance_menu_returns_pointer_and_keyboard_choices_to_the_selection() {
+    for (setting, key) in [
+        ("深色", None),
+        ("大纲", Some(Key::Enter)),
+        ("文稿架", Some(Key::Space)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx, tree) = menu(dir.path(), false);
+        let outline = app.state.show_outline;
+        let sidebar = app.state.show_sidebar;
+        if let Some(key) = key {
+            for (key, label) in [
+                (Key::End, "帮助"),
+                (Key::ArrowUp, "扩展"),
+                (Key::ArrowUp, "外观与导航"),
+                (Key::ArrowRight, "深色"),
+                (Key::ArrowDown, "大纲"),
+            ] {
+                move_to(&mut app, &ctx, key, label);
+            }
+            if setting == "文稿架" {
+                move_to(&mut app, &ctx, Key::ArrowDown, "文稿架");
+            }
+            let mut events = vec![pressed(key)];
+            if key == Key::Space {
+                events.push(Event::Text(" ".into()));
+            }
+            send(&mut app, &ctx, events);
+            send(&mut app, &ctx, vec![]);
+        } else {
+            let group = click(&mut app, &ctx, button(&tree, "外观与导航"));
+            click(&mut app, &ctx, button(&group, setting));
+        }
+        assert!(!egui::Popup::is_any_open(&ctx), "{setting}");
+        assert_eq!(app.state.dark, setting == "深色");
+        assert_eq!(app.state.show_outline, outline ^ (setting == "大纲"));
+        assert_eq!(app.state.show_sidebar, sidebar ^ (setting == "文稿架"));
+        assert_eq!(app.session[0].content, "山水", "{setting}");
+        assert_eq!(app.active_selection(0), 0..2, "{setting}");
+        send(&mut app, &ctx, vec![Event::Text("夏".into())]);
+        assert_eq!(app.session[0].content, "夏", "{setting}");
+        app.undo_active();
+        assert_eq!(app.session[0].content, "山水");
+    }
+}
+
+#[test]
+fn appearance_menu_keeps_the_find_field_and_its_caret() {
+    for field in [FindField::Query, FindField::Replacement] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx, _) = menu(dir.path(), true);
+        send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+        app.find_query = "原".into();
+        app.open_find(field);
+        send(&mut app, &ctx, vec![]);
+        send(&mut app, &ctx, vec![Event::Text("春风".into())]);
+        let tree = send(&mut app, &ctx, vec![pressed(Key::ArrowLeft)]);
+        assert!(ctx.memory(|m| m.has_focus(field.id())));
+        let popup = click(&mut app, &ctx, button(&tree, "更多操作"));
+        let group = click(&mut app, &ctx, button(&popup, "外观与导航"));
+        click(&mut app, &ctx, button(&group, "浅色"));
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(!app.state.dark);
+        assert!(ctx.memory(|m| m.has_focus(field.id())));
+        send(&mut app, &ctx, vec![Event::Text("和".into())]);
+        let value = match field {
+            FindField::Query => &app.find_query,
+            FindField::Replacement => &app.replace_query,
+        };
+        assert_eq!(value, "春和风");
+        assert_eq!(app.session[0].content, "山水");
+    }
+}
+
+#[test]
 fn starting_a_menu_paste_preserves_typing_before_the_png_is_ready() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, ctx, tree) = menu(dir.path(), false);

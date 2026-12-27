@@ -108,6 +108,12 @@ enum FindField {
     Replacement,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindFocus {
+    SelectAll(FindField),
+    Restore(FindField),
+}
+
 impl FindField {
     fn id(self) -> egui::Id {
         egui::Id::new(match self {
@@ -316,7 +322,7 @@ pub struct RuporaApp {
     pending_find: Option<find::PendingFind>,
     replace_query: String,
     find_match_case: bool,
-    find_focus_requested: Option<FindField>,
+    find_focus_requested: Option<FindFocus>,
     popup_find_focus: Option<FindField>,
     menu_keys: shell::MenuKeys,
     workspace: Option<Workspace>,
