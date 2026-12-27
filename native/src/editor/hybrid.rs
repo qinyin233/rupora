@@ -701,6 +701,7 @@ impl EditorSurface {
         document: &mut Document,
         options: &EditorOptions<'_>,
         effects: &mut EditorOutput,
+        mut opening: bool,
     ) {
         normalize_editor_input_line_endings(ui);
         self.finish_leading_ime_cancel(ui, document);
@@ -773,8 +774,8 @@ impl EditorSurface {
             self.image_drag.take(),
             &self.render_cache,
         );
-        let cursor_before = self.editor_cursor;
-        let selection_before = cursor_before.map(cursor_range_to_char_range);
+        let mut cursor_before = self.editor_cursor;
+        let mut selection_before = cursor_before.map(cursor_range_to_char_range);
         let omitted = selection_before
             .as_ref()
             .and_then(|s| self.omitted_column(document, s.start));
@@ -805,7 +806,7 @@ impl EditorSurface {
             self.hybrid_active = Some((document_id, blocks[index].id));
         }
 
-        let active_id = self
+        let mut active_id = self
             .hybrid_active
             .filter(|(document, id)| {
                 *document == document_id && blocks.iter().any(|block| block.id == *id)
@@ -860,6 +861,20 @@ impl EditorSurface {
                                     viewport.reveal(index);
                                 }
                                 while let Some((block_index, block, prepared_block)) = viewport.next(ui) {
+                                    // Keep generated previews and images intact. Focus only
+                                    // visible text, including the first editable table cell.
+                                    if opening && ui.next_widget_position().y < ui.clip_rect().bottom()
+                                        && let Some(byte) = prepared_block.opening_byte()
+                                    {
+                                        opening = false;
+                                        let at = source[..block.range.start + byte].chars().count();
+                                        self.queue_editor_selection(at..at);
+                                        active_id = Some(block.id);
+                                        self.hybrid_active = Some((document_id, block.id));
+                                        pending_source_cursor = self.pending_editor_cursor.take();
+                                        cursor_before = self.editor_cursor;
+                                        selection_before = Some(at..at);
+                                    }
                                     let source_block = &source[block.range.clone()];
                                     let code_content = fenced_code_content(source_block);
                                     let block_is_code = code_content.is_some();

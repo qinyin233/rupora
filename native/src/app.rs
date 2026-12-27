@@ -1433,11 +1433,7 @@ impl RuporaApp {
 
     fn refocus_editor(&mut self) {
         if self.state.view_mode != ViewMode::Preview && self.session.active_id().is_some() {
-            let cursor = self
-                .editor_surface
-                .cursor()
-                .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
-            self.editor_surface.select_cursor(cursor);
+            self.editor_surface.refocus();
         }
     }
 

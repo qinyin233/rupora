@@ -222,3 +222,132 @@ fn clicking_save_during_composition_preserves_the_original_and_refocuses() {
         assert_eq!(app.active_selection(1), 1..2, "{mode:?}");
     }
 }
+
+#[test]
+fn small_startup_files_and_restored_sessions_accept_the_first_keystroke() {
+    for mode in [
+        ViewMode::Split,
+        ViewMode::Edit,
+        ViewMode::Hybrid,
+        ViewMode::Preview,
+    ] {
+        for restore in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = isolated_app(dir.path());
+            app.state.view_mode = mode;
+            let a = dir.path().join("第一篇.md");
+            let b = dir.path().join("第二篇.md");
+            fs::write(&a, "原稿").unwrap();
+            fs::write(&b, "湖🙂心").unwrap();
+            if restore {
+                app.state.session_files = vec![a, b.clone()];
+                app.state.active_session_file = Some(b);
+                app.start_recovery(vec![]);
+            } else {
+                app.start_recovery(vec![a, b]);
+            }
+            let ctx = context();
+            send(&mut app, &ctx, vec![]);
+            send(&mut app, &ctx, vec![]);
+            assert_eq!(app.session.active_index(), Some(1));
+            if mode == ViewMode::Preview {
+                send(&mut app, &ctx, vec![Event::Text("水".into())]);
+                assert_eq!(app.session[1].content, "湖🙂心");
+                continue;
+            }
+            select_one(&mut app, &ctx);
+            assert_eq!(app.active_selection(1), 0..1, "{mode:?} restore {restore}");
+            send(&mut app, &ctx, vec![Event::Text("水".into())]);
+            assert_eq!(app.session[1].content, "水🙂心");
+            assert_eq!(app.session[0].content, "原稿");
+        }
+    }
+}
+
+#[test]
+fn opening_a_new_local_file_or_link_uses_its_own_bookmark_or_line_start() {
+    for linked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = setup(dir.path(), ViewMode::Split);
+        for at in [0, 1] {
+            let path = dir.path().join(format!("小稿{at}.md"));
+            fs::write(&path, "山🙂雪").unwrap();
+            if at > 0 {
+                app.state
+                    .cursor_positions
+                    .insert(crate::document::canonical_document_path(&path).unwrap(), at);
+            }
+            if linked {
+                app.open_linked_document(path, None);
+            } else {
+                app.open_paths([path]);
+            }
+            send(&mut app, &ctx, vec![]);
+            select_one(&mut app, &ctx);
+            let index = app.session.active_index().unwrap();
+            assert_eq!(app.active_selection(index), at..at + 1, "link {linked}");
+            assert_eq!(app.session[index].content, "山🙂雪");
+            assert!(!app.session[index].dirty);
+        }
+    }
+}
+
+#[test]
+fn opening_special_first_blocks_keeps_their_rendered_form() {
+    for (source, label) in [
+        ("[TOC]\n\n# 河边", "• 河边"),
+        ("- [x] 河边", "河边"),
+        ("> 河边", "河边"),
+        ("1. 河边", "河边"),
+        ("## 河边", "河边"),
+        ("```text\n河边\n```", "河边"),
+        ("![封面](cover.png)\n\n# 河边", "河边"),
+        ("---\ntitle: 手记\n---\n\n# 河边", "文档元数据"),
+        ("| 名称 | 数量 |\n| --- | --- |\n| 白鹭 | 1 |", "数量"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("手记.md");
+        fs::write(&file, source).unwrap();
+        let mut app = isolated_app(dir.path());
+        app.state.view_mode = ViewMode::Hybrid;
+        app.start_recovery(vec![file]);
+        let ctx = context();
+        for _ in 0..2 {
+            let frame = editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820., 560.));
+            let text = audit_painted_text(&frame);
+            assert!(text.contains(label), "{label:?} missing in {text:?}");
+        }
+        assert_eq!(app.session[0].content, source);
+        assert!(!app.session[0].dirty);
+        send(&mut app, &ctx, vec![Event::Text("水".into())]);
+        let expected = source.replace("河边", "水河边").replace("名称", "水名称");
+        assert_eq!(app.session[0].content, expected);
+        app.undo_active();
+        assert_eq!(app.session[0].content, source);
+        assert!(!app.session[0].dirty);
+    }
+}
+
+#[test]
+fn visiting_a_new_tab_starts_after_the_heading_marker_even_from_reading_mode() {
+    for mode in [ViewMode::Preview, ViewMode::Hybrid] {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("一.md");
+        let b = dir.path().join("二.md");
+        fs::write(&a, "# 云").unwrap();
+        fs::write(&b, "雨").unwrap();
+        let mut app = isolated_app(dir.path());
+        app.state.view_mode = mode;
+        app.state.show_sidebar = true;
+        app.start_recovery(vec![a, b]);
+        let ctx = context();
+        send(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, "一.md");
+        if mode == ViewMode::Preview {
+            click(&mut app, &ctx, "写作");
+        }
+        send(&mut app, &ctx, vec![Event::Text("白".into())]);
+        assert_eq!(app.session[0].content, "# 白云", "{mode:?}");
+        assert_eq!(app.session[1].content, "雨");
+    }
+}

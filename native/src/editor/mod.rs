@@ -167,6 +167,7 @@ pub(crate) enum OutlinePosition {
 pub(crate) struct EditorSurface {
     editor_cursor: Option<CCursorRange>,
     pending_editor_cursor: Option<CCursorRange>,
+    focus_on_open: bool,
     reveal_find: bool,
     suppress_wheel_tail: bool,
     editor_widget_id: Option<egui::Id>,
@@ -197,7 +198,18 @@ pub(crate) struct EditorSurface {
 }
 
 impl EditorSurface {
+    pub(crate) fn refocus(&mut self) {
+        // Opening a file or selecting a new tab can also request focus.
+        // Let its first frame resolve the visual start before setting a caret.
+        if !self.focus_on_open {
+            self.select_cursor(
+                self.editor_cursor
+                    .unwrap_or_else(|| CCursorRange::one(CCursor::new(0))),
+            );
+        }
+    }
     pub(crate) fn cancel_focus_request(&mut self) {
+        self.focus_on_open = false;
         self.reveal_find = false;
         self.pending_reading = None;
         self.pending_editor_cursor = None;
@@ -245,6 +257,7 @@ impl EditorSurface {
         self.reveal_find = true;
     }
     pub(crate) fn select_cursor(&mut self, cursor: CCursorRange) {
+        self.focus_on_open = false;
         self.reveal_find = false;
         self.pending_reading = None;
         self.editor_cursor = Some(cursor);
@@ -371,6 +384,7 @@ impl EditorSurface {
     pub(crate) fn bind_document(&mut self, document: Option<&Document>, fallback: EditorBookmark) {
         self.invalidate_content();
         self.editor_widget_id = None;
+        self.focus_on_open = document.is_some_and(|d| d.path.is_some());
         self.deferred_command = None;
         self.editor_cursor = None;
         self.pending_editor_cursor = None;
@@ -463,6 +477,18 @@ impl EditorSurface {
         document: &mut Document,
         options: EditorOptions<'_>,
     ) -> EditorOutput {
+        // Start the caret on the first editable frame, never while loading:
+        // programmatic edits with no selection still append before first paint.
+        let opening = options.mode != ViewMode::Preview
+            && std::mem::take(&mut self.focus_on_open)
+            && self.editor_cursor.is_none()
+            && !options.keep_selection_visible
+            && ui.is_enabled()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.top_modal_layer().is_none());
+        if opening && matches!(options.mode, ViewMode::Edit | ViewMode::Split) {
+            self.queue_editor_selection(0..0);
+        }
         // A wheel notch decays over several frames. An explicit jump takes
         // priority over its remainder, including in the other split pane.
         // A fresh gesture must take control again immediately.
@@ -494,7 +520,8 @@ impl EditorSurface {
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|m| {
                 m.top_modal_layer().is_none()
-                    && (self.pending_editor_cursor.is_some()
+                    && (opening
+                        || self.pending_editor_cursor.is_some()
                         || self.editor_widget_id.is_some_and(|id| m.has_focus(id)))
             });
         let mut output = EditorOutput::default();
@@ -505,7 +532,7 @@ impl EditorSurface {
             ViewMode::Preview => {
                 self.preview_pane(ui, document, &options, &mut output, None);
             }
-            ViewMode::Hybrid => self.hybrid_pane(ui, document, &options, &mut output),
+            ViewMode::Hybrid => self.hybrid_pane(ui, document, &options, &mut output, opening),
             ViewMode::Split => {
                 let requested = self.pending_editor_cursor.is_some();
                 let before = self.editor_cursor;

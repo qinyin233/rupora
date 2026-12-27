@@ -315,6 +315,30 @@ impl PreparedBlock<'_> {
         )
     }
 
+    pub(crate) fn opening_byte(&self) -> Option<usize> {
+        if self.is_generated()
+            || self.data.image.is_some()
+            || (self.source.trim_start().starts_with("$$")
+                && standalone_display_math(self.source).is_some())
+            || (self.data.fenced_code && standalone_mermaid(self.source).is_some())
+        {
+            None
+        } else if let Some(table) = &self.data.grid {
+            table.first_cell_byte()
+        } else if self.source.starts_with(char::is_alphabetic) {
+            Some(0)
+        } else {
+            Some(
+                VisualProjection::from_markdown_with_context(
+                    self.source,
+                    None,
+                    self.references.clone(),
+                )
+                .first_text_byte(),
+            )
+        }
+    }
+
     pub(crate) fn is_generated(&self) -> bool {
         self.data.generated.is_some()
     }

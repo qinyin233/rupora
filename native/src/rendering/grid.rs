@@ -58,6 +58,11 @@ impl Table {
         }))
     }
 
+    pub(super) fn first_cell_byte(&self) -> Option<usize> {
+        let cell = self.model.cells.first()?;
+        Some(self.model.source_byte(cell, 0))
+    }
+
     pub(super) fn show(
         &self,
         ui: &mut Ui,

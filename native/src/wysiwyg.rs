@@ -588,6 +588,16 @@ impl VisualProjection {
         &self.text
     }
 
+    /// The writing caret belongs in the text, after any heading or list marker.
+    pub(crate) fn first_text_byte(&self) -> usize {
+        let index = self
+            .runs
+            .iter()
+            .find(|run| !run.style.marker)
+            .map_or_else(|| self.char_count(), |run| run.range.start);
+        self.source_boundaries[index]
+    }
+
     pub fn visual_char_for_source_byte(&self, source_byte: usize) -> usize {
         self.source_boundaries
             .partition_point(|boundary| *boundary < source_byte)
