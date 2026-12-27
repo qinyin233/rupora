@@ -103,7 +103,7 @@ pub fn replace_range(text: &mut String, range: Range<usize>, replacement: &str) 
 
 pub fn replace_all(text: &mut String, query: &str, replacement: &str, match_case: bool) -> usize {
     let Ok(Some((output, count))) =
-        prepare_replace_all(text, query, replacement, match_case, usize::MAX)
+        prepare_replace_all(text, query, replacement, match_case, usize::MAX, None)
     else {
         return 0;
     };
@@ -113,12 +113,14 @@ pub fn replace_all(text: &mut String, query: &str, replacement: &str, match_case
 
 /// Build one complete edit before touching the document or its history.
 /// Growing replacements need a sizing pass, never a list of every match.
+/// If supplied, update the character selection only after the full edit succeeds.
 pub(crate) fn prepare_replace_all(
     text: &str,
     query: &str,
     replacement: &str,
     match_case: bool,
     max_bytes: usize,
+    selection: Option<&mut Range<usize>>,
 ) -> Result<Option<(String, usize)>, String> {
     let mut matches = byte_matches(text, query, match_case).peekable();
     if matches.peek().is_none() {
@@ -142,16 +144,49 @@ pub(crate) fn prepare_replace_all(
     output
         .try_reserve_exact(capacity)
         .map_err(|_| "内存不足，未修改文稿".to_owned())?;
+    // Track the two endpoints in bytes through the same non-overlapping
+    // matches as the copy. No per-match rescans of Unicode prefixes.
+    let mut mapped = selection.as_deref().map(|r| {
+        let start = char_to_byte(text, r.start);
+        start..start + char_to_byte(&text[start..], r.end.saturating_sub(r.start))
+    });
     let mut cursor = 0;
     let mut count = 0;
     for range in matches {
         output.push_str(&text[cursor..range.start]);
+        if let Some(span) = &mut mapped {
+            map_replacement(span, output.len(), &text[range.clone()], replacement);
+        }
         output.push_str(replacement);
         cursor = range.end;
         count += 1;
     }
     output.push_str(&text[cursor..]);
+    if let (Some(selection), Some(span)) = (selection, mapped) {
+        *selection = byte_range_to_char_range(&output, span);
+    }
     Ok(Some((output, count)))
+}
+
+// A selection touching part of a match includes its entire replacement.
+// An insertion point inside a match stays collapsed just after the new text.
+fn map_replacement(span: &mut Range<usize>, start: usize, removed: &str, inserted: &str) {
+    if span.end <= start || removed == inserted {
+        return;
+    }
+    let end = start + removed.len();
+    let after = start + inserted.len();
+    let map = |position, inside| {
+        if position <= start {
+            position
+        } else if position < end {
+            inside
+        } else {
+            position - end + after
+        }
+    };
+    let left = if span.start == span.end { after } else { start };
+    *span = map(span.start, left)..map(span.end, after);
 }
 
 pub fn selection_matches(text: &str, range: Range<usize>, query: &str, match_case: bool) -> bool {
@@ -2839,18 +2874,66 @@ mod tests {
     }
 
     #[test]
+    fn replacement_endpoints_follow_adjacent_growth_and_deletion_for_every_selection() {
+        let text = "🙂aAaA界aA";
+        for (replacement, expected, left, right) in [
+            (
+                "猫🍀x",
+                "🙂猫🍀x猫🍀x界猫🍀x",
+                [0, 1, 1, 4, 4, 7, 8, 8, 11],
+                [0, 1, 4, 4, 7, 7, 8, 11, 11],
+            ),
+            (
+                "",
+                "🙂界",
+                [0, 1, 1, 1, 1, 1, 2, 2, 2],
+                [0, 1, 1, 1, 1, 1, 2, 2, 2],
+            ),
+        ] {
+            for start in 0..=8 {
+                for end in start..=8 {
+                    let mut span = start..end;
+                    let result =
+                        prepare_replace_all(text, "aa", replacement, false, 100, Some(&mut span));
+                    assert_eq!(result.unwrap(), Some((expected.to_owned(), 3)));
+                    let first = if start == end {
+                        right[start]
+                    } else {
+                        left[start]
+                    };
+                    assert_eq!(span, first..right[end], "{start}..{end} / {replacement:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_preserves_exact_occurrences_and_leaves_endpoints_alone_on_failure() {
+        let mut span = 3..3;
+        let result = prepare_replace_all("Abab", "ab", "ab", false, 4, Some(&mut span));
+        assert_eq!(result.unwrap(), Some(("abab".to_owned(), 2)));
+        assert_eq!(span, 3..3);
+        let result = prepare_replace_all("Abab", "ab", "中文", false, 4, Some(&mut span));
+        assert!(result.is_err());
+        assert_eq!(span, 3..3);
+    }
+
+    #[test]
     fn replacement_budget_includes_retained_utf8_and_allows_exact_fit_or_shrinking() {
         let text = "🙂aA";
         assert_eq!(
-            prepare_replace_all(text, "a", "中", false, 10).unwrap(),
+            prepare_replace_all(text, "a", "中", false, 10, None).unwrap(),
             Some(("🙂中中".to_owned(), 2))
         );
-        assert!(prepare_replace_all(text, "a", "中", false, 9).is_err());
+        assert!(prepare_replace_all(text, "a", "中", false, 9, None).is_err());
         assert_eq!(
-            prepare_replace_all(text, "a", "", false, 4).unwrap(),
+            prepare_replace_all(text, "a", "", false, 4, None).unwrap(),
             Some(("🙂".to_owned(), 2))
         );
-        assert_eq!(prepare_replace_all(text, "", "x", true, 0).unwrap(), None);
+        assert_eq!(
+            prepare_replace_all(text, "", "x", true, 0, None).unwrap(),
+            None
+        );
     }
 
     #[test]

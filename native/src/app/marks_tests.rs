@@ -368,3 +368,89 @@ fn wrapped_hit_is_painted_on_each_visible_row_without_reflowing_the_document() {
         }
     }
 }
+
+#[test]
+fn bulk_replace_keeps_the_selected_span_and_moving_end_across_history() {
+    for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
+        for reversed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = context();
+            let mut app = isolated_app(dir.path());
+            app.new_document();
+            app.state.view_mode = mode;
+            app.insert_text("A**中文**🙂B", EditKind::Other);
+            let cursor = |end| {
+                let (anchor, head) = if reversed { (end, 3) } else { (3, end) };
+                CCursorRange::two(CCursor::new(anchor), CCursor::new(head))
+            };
+            app.editor_surface.select_cursor(cursor(5));
+            send(&mut app, &ctx, vec![]);
+            app.find_query = "中".into();
+            app.replace_query = "新56".into();
+            app.open_find(FindField::Replacement);
+            send(&mut app, &ctx, vec![]);
+            let tree = send(&mut app, &ctx, vec![]);
+            let click = target(&tree, "全部替换", egui::accesskit::Action::Click);
+            send(&mut app, &ctx, vec![click]);
+            let tree = send(&mut app, &ctx, vec![]);
+            assert_eq!(
+                tree.focus,
+                node(&tree, "替换为"),
+                "{mode:?} reversed={reversed}"
+            );
+            send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+            let check = |app: &RuporaApp, end| {
+                let actual = app.editor_surface.cursor().unwrap();
+                assert_eq!(
+                    (actual.secondary.index, actual.primary.index),
+                    (cursor(end).secondary.index, cursor(end).primary.index),
+                    "{mode:?} reversed={reversed}"
+                );
+            };
+            assert_eq!(app.session[0].content, "A**新56文**🙂B");
+            check(&app, 7);
+            send(&mut app, &ctx, vec![command_key(Key::Z)]);
+            assert_eq!(app.session[0].content, "A**中文**🙂B");
+            check(&app, 5);
+            app.redo_active();
+            send(&mut app, &ctx, vec![]);
+            check(&app, 7);
+            send(&mut app, &ctx, vec![egui::Event::Text("雨".into())]);
+            assert_eq!(app.session[0].content, "A**雨**🙂B");
+        }
+    }
+}
+
+#[test]
+fn bulk_replace_maps_carets_and_partial_matches_without_selecting_unrelated_text() {
+    // Replacing both case-insensitive matches shrinks their width from
+    // two characters to one, while increasing the UTF-8 byte count.
+    for (range, expected) in [
+        (0..0, 0..0),
+        (1..1, 1..1),
+        (2..2, 2..2),
+        (3..3, 2..2),
+        (3..4, 2..3),
+        (1..3, 1..2),
+        (2..5, 1..4),
+        (4..6, 3..4),
+        (6..7, 4..5),
+        (7..7, 5..5),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(dir.path());
+        app.new_document();
+        app.insert_text("甲aA🙂AA尾", EditKind::Other);
+        app.queue_editor_selection(range.clone());
+        app.find_match_case = false;
+        app.find_query = "aa".into();
+        app.replace_query = "猫".into();
+        app.replace_all_matches();
+        assert_eq!(app.session[0].content, "甲猫🙂猫尾");
+        assert_eq!(app.active_selection(0), expected, "before {range:?}");
+        app.undo_active();
+        assert_eq!(app.active_selection(0), range);
+        app.redo_active();
+        assert_eq!(app.active_selection(0), expected);
+    }
+}

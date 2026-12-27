@@ -216,12 +216,15 @@ impl RuporaApp {
         let limit = source
             .len()
             .max(crate::document::MAX_DOCUMENT_BYTES as usize);
+        let selection_before = self.editor_surface.current_selection();
+        let mut after = selection_before.clone();
         let (output, count) = match editing::prepare_replace_all(
             source,
             &self.find_query,
             &self.replace_query,
             self.find_match_case,
             limit,
+            after.range.as_mut(),
         ) {
             Ok(Some(result)) => result,
             Ok(None) => {
@@ -233,10 +236,14 @@ impl RuporaApp {
                 return;
             }
         };
-        let selection_before = self.editor_surface.current_selection();
-        if self.session[index].commit_edit(EditKind::Replace, selection_before, None, output) {
+        if self.session[index].commit_edit(
+            EditKind::Replace,
+            selection_before,
+            after.range.clone(),
+            output,
+        ) {
             self.editor_surface.invalidate_content();
-            self.editor_surface.clear_selection();
+            self.editor_surface.restore_selection(after);
             self.status = format!("已替换 {count} 处");
         } else {
             self.status = "替换内容相同，文稿未变化".to_owned();
