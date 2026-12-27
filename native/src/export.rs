@@ -125,7 +125,7 @@ fn create_pdf_document(html: &str, images: &LocalImages) -> Result<PdfDocument, 
         ..GeneratePdfOptions::default()
     };
     let mut inputs = pdf_images::PdfImages::prepare(html, images)?;
-    pdf_html::prepare(&mut inputs.html)?;
+    let dark = pdf_html::prepare(&mut inputs.html)?;
     let mut warnings = Vec::new();
     let mut document = PdfDocument::from_html(
         &inputs.html,
@@ -144,6 +144,9 @@ fn create_pdf_document(html: &str, images: &LocalImages) -> Result<PdfDocument, 
         &mut document,
         printpdf::Mm(options.margin_top.unwrap_or_default()).into(),
     )?;
+    if dark {
+        pdf_html::dark_pages(&mut document, &options);
+    }
     Ok(document)
 }
 

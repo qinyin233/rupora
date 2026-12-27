@@ -21,7 +21,9 @@ th,td { padding: 4px 12px 12px; }
 }
 "#;
 
-pub(super) fn prepare(html: &mut String) -> Result<(), String> {
+/// Return whether the renderer requested a dark page background.
+pub(super) fn prepare(html: &mut String) -> Result<bool, String> {
+    let mut dark = false;
     if html.contains("<img width=") {
         lift_images(html)?;
     }
@@ -35,7 +37,10 @@ pub(super) fn prepare(html: &mut String) -> Result<(), String> {
             .replace(r#"<input disabled="" type="checkbox">"#, "[ ] ");
     }
     if let Some(end) = html.find("</style>") {
-        if html[..end].contains("color-scheme: dark;") {
+        dark = html[..end]
+            .split_once("<style>")
+            .is_some_and(|(_, css)| css.contains("color-scheme: dark;"));
+        if dark {
             html.insert_str(
                 end,
                 ".rupora-code { color: #e8eaf0; background-color: #20242c; }",
@@ -49,7 +54,46 @@ pub(super) fn prepare(html: &mut String) -> Result<(), String> {
     }
     ensure_pdf_html_size(html.len())?;
     keep_end_marks(html);
-    Ok(())
+    Ok(dark)
+}
+
+/// The paged layout clips the body background to a different box than
+/// the glyphs. A final baseline can sit below that box, and the first line
+/// of the next page can start above it. Paint an underlay before any text,
+/// preserving the side margins and leaving the footer on white paper.
+pub(super) fn dark_pages(
+    document: &mut printpdf::PdfDocument,
+    options: &printpdf::GeneratePdfOptions,
+) {
+    use printpdf::{Color, Mm, Op, Pt, Rect, Rgb};
+    let pt = |mm: Option<f32>| Pt::from(Mm(mm.unwrap_or_default()));
+    let left = pt(options.margin_left);
+    let right = pt(options.margin_right);
+    let bottom = pt(options.margin_bottom);
+    // Keep half the top margin as headroom for ascenders across page breaks.
+    let top = Pt(pt(options.margin_top).0 / 2.0);
+    for page in &mut document.pages {
+        let bounds = &page.media_box;
+        let paper = Rect::from_xywh(
+            bounds.x + left,
+            bounds.y + bottom,
+            bounds.width - left - right,
+            bounds.height - bottom - top,
+        );
+        // Match the HTML body's #111318.
+        let col = Color::Rgb(Rgb::new(17.0 / 255.0, 19.0 / 255.0, 24.0 / 255.0, None));
+        page.ops.splice(
+            ..0,
+            [
+                Op::SaveGraphicsState,
+                Op::SetFillColor { col },
+                Op::DrawPolygon {
+                    polygon: paper.to_polygon(),
+                },
+                Op::RestoreGraphicsState,
+            ],
+        );
+    }
 }
 
 /// printpdf can strand the last full stop on its own line. Inline boxes
@@ -247,6 +291,42 @@ mod tests {
     use super::*;
     use crate::{export, markdown};
     use printpdf::{Op, PdfDocument, PdfParseOptions};
+
+    #[test]
+    fn dark_paper_protects_text_at_page_breaks_only_for_dark_exports() {
+        let mut light =
+            markdown::render_html_document("color-scheme: dark;", "color-scheme: dark;", false);
+        assert!(!prepare(&mut light).unwrap());
+
+        let source = "A paragraph with ascenders and descenders.\n\n".repeat(80);
+        let html = markdown::render_html_document(&source, "Test", true);
+        assert!(html.contains("background: #111318;"));
+        let document = export::create_pdf_document(&html, &export::LocalImages::new()).unwrap();
+        assert!(document.pages.len() > 1);
+        for page in &document.pages {
+            let [
+                Op::SaveGraphicsState,
+                Op::SetFillColor {
+                    col: printpdf::Color::Rgb(rgb),
+                },
+                Op::DrawPolygon { polygon },
+                Op::RestoreGraphicsState,
+                ..,
+            ] = page.ops.as_slice()
+            else {
+                panic!("expected a background before page contents");
+            };
+            let bytes = [rgb.r, rgb.g, rgb.b].map(|c| (c * 255.).round() as u8);
+            assert_eq!(bytes, [17, 19, 24]);
+            let points = &polygon.rings[0].points;
+            let ys = points.iter().map(|point| point.p.y.0);
+            let bottom = ys.clone().fold(f32::INFINITY, f32::min);
+            let top = ys.fold(f32::NEG_INFINITY, f32::max);
+            // Extend above and below the layout area but keep a white border.
+            assert!(bottom > 0.0 && bottom < 50.0);
+            assert!(top < page.media_box.height.0 && top > page.media_box.height.0 - 30.0);
+        }
+    }
 
     #[test]
     fn pdf_keeps_only_plain_paragraph_end_marks_without_reordering_text() {
