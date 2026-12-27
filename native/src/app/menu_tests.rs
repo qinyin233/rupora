@@ -126,6 +126,50 @@ fn every_main_menu_group_and_insert_command_is_clickable_at_minimum_size() {
 }
 
 #[test]
+fn writing_menu_clicks_above_the_page_keep_the_active_selection() {
+    for mode in [ViewMode::Hybrid, ViewMode::Edit, ViewMode::Split] {
+        for dark in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = isolated_app(dir.path());
+            app.new_document();
+            app.state.view_mode = mode;
+            app.state.show_sidebar = true;
+            app.state.show_outline = false;
+            app.state.dark = dark;
+            let original = "# 湖岸记\n\nA**中文**🙂B\n\n甲🙂\n乙\n";
+            app.insert_text(original, EditKind::Other);
+            let start = original.split_once('中').unwrap().0.chars().count();
+            app.queue_editor_selection(start..start + 1);
+            let ctx = context();
+            apply_theme(&ctx, dark);
+            send(&mut app, &ctx, vec![]);
+            let tree = send(&mut app, &ctx, vec![]);
+            let menu = click(&mut app, &ctx, button(&tree, "更多操作"));
+            let group = click(&mut app, &ctx, button(&menu, "外观与导航"));
+            let action = if dark { "浅色" } else { "深色" };
+            click(&mut app, &ctx, button(&group, action));
+            assert_eq!(app.state.dark, !dark);
+            assert!(!egui::Popup::is_any_open(&ctx));
+            let mut extend = pressed(Key::ArrowRight);
+            if let Event::Key { modifiers, .. } = &mut extend {
+                modifiers.shift = true;
+            }
+            send(&mut app, &ctx, vec![extend]);
+            assert_eq!(
+                app.active_selection(0),
+                start..start + 2,
+                "{mode:?}, {action}"
+            );
+            send(&mut app, &ctx, vec![Event::Text("新".into())]);
+            assert_eq!(app.session[0].content, original.replace("中文", "新"));
+            app.undo_active();
+            assert_eq!(app.session[0].content, original);
+            assert_eq!(app.active_selection(0), start..start + 2);
+        }
+    }
+}
+
+#[test]
 fn each_heading_button_has_an_accessible_name_and_changes_only_the_selected_paragraph() {
     for level in 1..=6 {
         let dir = tempfile::tempdir().unwrap();

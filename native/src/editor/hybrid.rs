@@ -1786,10 +1786,14 @@ impl EditorSurface {
                 input.pointer.interact_pos(),
             )
         });
+        // A submenu can cover both blank page space and editable blocks.
+        // Only pointer actions on the editor layer may change its selection.
+        let over_page = page_rect.is_some_and(|rect| ui.rect_contains_pointer(rect));
         if resizing.claimed {
             self.hybrid_pointer_anchor = None;
             self.hybrid_cross_selection = None;
         } else if pointer.0
+            && over_page
             && let Some(origin) = pointer.4
             && let Some((block_id, source_char)) =
                 hybrid_pointer_hit(source, &pointer_regions, origin)
@@ -1854,10 +1858,10 @@ impl EditorSurface {
 
         let deactivate = ui.input(|input| {
             input.key_pressed(Key::Escape)
-                || input.pointer.any_click()
+                || over_page
+                    && input.pointer.any_click()
                     && input.pointer.interact_pos().is_some_and(|position| {
-                        page_rect.is_some_and(|rect| rect.contains(position))
-                            && active_editor_rect.is_some_and(|rect| !rect.contains(position))
+                        active_editor_rect.is_some_and(|rect| !rect.contains(position))
                     })
         });
 
