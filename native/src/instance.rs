@@ -25,6 +25,12 @@ pub enum InstanceRole {
     Secondary,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InboxRead {
+    Peek,
+    Take,
+}
+
 #[derive(Debug)]
 pub struct InstanceCoordinator {
     lock: File,
@@ -63,14 +69,24 @@ impl InstanceCoordinator {
     }
 
     pub fn poll(&mut self) -> Result<Option<OpenRequest>, String> {
+        self.poll_inbox(InboxRead::Take)
+    }
+
+    /// Restore the window first. Keep the request on disk until the editor
+    /// is ready to switch documents, including after a primary restart.
+    pub(crate) fn peek(&mut self) -> Result<Option<OpenRequest>, String> {
+        self.poll_inbox(InboxRead::Peek)
+    }
+
+    fn poll_inbox(&mut self, mode: InboxRead) -> Result<Option<OpenRequest>, String> {
         if self.last_poll.elapsed() < POLL_INTERVAL {
             return Ok(None);
         }
         self.last_poll = Instant::now();
-        self.read_inbox()
+        self.read_inbox(mode)
     }
 
-    fn acquire_at(directory: &Path, paths: &[PathBuf]) -> Result<InstanceRole, String> {
+    pub(crate) fn acquire_at(directory: &Path, paths: &[PathBuf]) -> Result<InstanceRole, String> {
         fs::create_dir_all(directory)
             .map_err(|error| format!("cannot create instance directory: {error}"))?;
         let lock_path = directory.join("instance.lock");
@@ -97,17 +113,27 @@ impl InstanceCoordinator {
         }
     }
 
-    fn read_inbox(&self) -> Result<Option<OpenRequest>, String> {
+    fn read_inbox(&self, mode: InboxRead) -> Result<Option<OpenRequest>, String> {
+        // Idle checks must neither create nor truncate the inbox. A request
+        // that arrives just after this check is picked up on the next tick.
+        match fs::metadata(&self.inbox_path) {
+            Ok(metadata) if metadata.len() == 0 => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("cannot inspect instance inbox: {error}")),
+            Ok(_) => {}
+        }
         let mut inbox = OpenOptions::new()
-            .create(true)
             .read(true)
             .write(true)
-            .truncate(false)
             .open(&self.inbox_path)
             .map_err(|error| format!("cannot open instance inbox: {error}"))?;
-        inbox
-            .lock_exclusive()
-            .map_err(|error| format!("cannot lock instance inbox: {error}"))?;
+        // The secondary holds this lock through sync_data. Never block the
+        // editor waiting for a partial request or a slow volume.
+        match inbox.try_lock_exclusive() {
+            Ok(()) => {}
+            Err(error) if is_lock_contended(&error) => return Ok(None),
+            Err(error) => return Err(format!("cannot lock instance inbox: {error}")),
+        }
 
         let length = inbox
             .metadata()
@@ -125,10 +151,11 @@ impl InstanceCoordinator {
         inbox
             .read_to_end(&mut contents)
             .map_err(|error| format!("cannot read instance inbox: {error}"))?;
-        inbox
-            .set_len(0)
-            .and_then(|()| inbox.seek(SeekFrom::Start(0)).map(|_| ()))
-            .map_err(|error| format!("cannot clear instance inbox: {error}"))?;
+        if mode == InboxRead::Take {
+            inbox
+                .set_len(0)
+                .map_err(|error| format!("cannot clear instance inbox: {error}"))?;
+        }
         FileExt::unlock(&inbox).ok();
 
         let mut paths = Vec::new();
@@ -365,14 +392,28 @@ mod tests {
             InstanceRole::Primary(primary) => primary,
             InstanceRole::Secondary => panic!("a released primary must not receive new requests"),
         };
-        assert_eq!(replacement.read_inbox().unwrap().unwrap().paths, [pending]);
+        assert_eq!(
+            replacement
+                .read_inbox(InboxRead::Take)
+                .unwrap()
+                .unwrap()
+                .paths,
+            [pending]
+        );
         drop(inherited);
         let next = directory.path().join("next.md");
         assert!(matches!(
             InstanceCoordinator::acquire_at(directory.path(), std::slice::from_ref(&next)).unwrap(),
             InstanceRole::Secondary
         ));
-        assert_eq!(replacement.read_inbox().unwrap().unwrap().paths, [next]);
+        assert_eq!(
+            replacement
+                .read_inbox(InboxRead::Take)
+                .unwrap()
+                .unwrap()
+                .paths,
+            [next]
+        );
         drop(replacement);
         assert!(matches!(
             InstanceCoordinator::acquire_at(directory.path(), &[]).unwrap(),
@@ -431,7 +472,7 @@ mod tests {
         let expected = first.into_iter().chain(second).collect::<Vec<_>>();
         // Previously read_inbox cleared all requests and silently dropped the final 32.
         assert_eq!(primary.poll().unwrap().unwrap().paths, expected);
-        assert!(primary.read_inbox().unwrap().is_none());
+        assert!(primary.read_inbox(InboxRead::Take).unwrap().is_none());
     }
 
     #[test]
@@ -453,7 +494,7 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(primary.poll().unwrap().unwrap().paths, expected);
-        assert!(primary.read_inbox().unwrap().is_none());
+        assert!(primary.read_inbox(InboxRead::Take).unwrap().is_none());
     }
 
     #[test]
@@ -503,6 +544,86 @@ mod tests {
 
         assert_eq!(
             primary.poll().expect("poll request"),
+            Some(OpenRequest::default())
+        );
+    }
+
+    #[test]
+    fn idle_inbox_checks_leave_absent_and_empty_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let InstanceRole::Primary(primary) =
+            InstanceCoordinator::acquire_at(dir.path(), &[]).unwrap()
+        else {
+            panic!("missing primary")
+        };
+        for mode in [InboxRead::Peek, InboxRead::Take] {
+            assert!(primary.read_inbox(mode).unwrap().is_none());
+        }
+        assert!(!primary.inbox_path.exists());
+        let file = File::create(&primary.inbox_path).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let before = file.metadata().unwrap().modified().unwrap();
+        assert!(primary.read_inbox(InboxRead::Take).unwrap().is_none());
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn peeking_before_restart_keeps_every_request_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let InstanceRole::Primary(mut primary) =
+            InstanceCoordinator::acquire_at(dir.path(), &[]).unwrap()
+        else {
+            panic!("missing primary")
+        };
+        let first = dir.path().join("首篇.md");
+        let second = dir.path().join("第二篇.md");
+        forward_request(&primary.inbox_path, std::slice::from_ref(&first)).unwrap();
+        assert_eq!(
+            primary.peek().unwrap().unwrap().paths,
+            std::slice::from_ref(&first)
+        );
+        forward_request(&primary.inbox_path, std::slice::from_ref(&second)).unwrap();
+        drop(primary);
+        let InstanceRole::Primary(mut resumed) =
+            InstanceCoordinator::acquire_at(dir.path(), &[]).unwrap()
+        else {
+            panic!("lost primary")
+        };
+        assert_eq!(resumed.poll().unwrap().unwrap().paths, [first, second]);
+        assert!(resumed.read_inbox(InboxRead::Take).unwrap().is_none());
+    }
+
+    #[test]
+    fn busy_inbox_defers_the_read_until_the_writer_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let InstanceRole::Primary(primary) =
+            InstanceCoordinator::acquire_at(dir.path(), &[]).unwrap()
+        else {
+            panic!("missing primary")
+        };
+        forward_request(&primary.inbox_path, &[]).unwrap();
+        let writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&primary.inbox_path)
+            .unwrap();
+        writer.lock_exclusive().unwrap();
+        // Release on timeout as well so a blocking-read regression fails
+        // without hanging the entire suite.
+        let (release, until) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let result = until.recv_timeout(Duration::from_secs(5));
+            FileExt::unlock(&writer).unwrap();
+            result
+        });
+        for mode in [InboxRead::Peek, InboxRead::Take] {
+            assert!(primary.read_inbox(mode).unwrap().is_none());
+        }
+        release.send(()).unwrap();
+        thread.join().unwrap().unwrap();
+        assert_eq!(
+            primary.read_inbox(InboxRead::Take).unwrap(),
             Some(OpenRequest::default())
         );
     }

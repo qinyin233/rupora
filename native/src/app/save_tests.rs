@@ -20,7 +20,7 @@ fn append(document: &mut Document, text: &str) {
     });
 }
 
-fn settle(app: &mut RuporaApp) {
+pub(super) fn settle(app: &mut RuporaApp) {
     let ctx = Context::default();
     let deadline = Instant::now() + Duration::from_secs(20);
     while app.saves.busy() {
@@ -29,6 +29,214 @@ fn settle(app: &mut RuporaApp) {
         std::thread::yield_now();
     }
     poll_timed_recovery(app);
+}
+
+fn minimized_frame(
+    app: &mut RuporaApp,
+    ctx: &Context,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    shortcut_raw_frame(
+        app,
+        ctx,
+        egui::RawInput {
+            focused: false,
+            events,
+            ..Default::default()
+        },
+        false,
+    )
+}
+
+fn settle_minimized(app: &mut RuporaApp, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.saves.busy() || app.recovery_store.writing() {
+        assert!(Instant::now() < deadline, "writes stalled while minimized");
+        minimized_frame(app, ctx, vec![]);
+        std::thread::yield_now();
+    }
+    assert!(app.ordered_shell_pending);
+}
+
+#[test]
+fn minimized_recovery_captures_only_confirmed_text_before_the_timer() {
+    for mode in [ViewMode::Hybrid, ViewMode::Edit, ViewMode::Split] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(directory.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        app.session[0].content = "A🙂B".into();
+        app.session[0].update_after_edit();
+        app.queue_editor_selection(1..1);
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        shortcut_editor_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "xin".into(),
+                    active_range_chars: Some(0..3),
+                }),
+                egui::Event::Ime(egui::ImeEvent::Commit("新".into())),
+            ],
+        );
+        shortcut_editor_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "mo".into(),
+                active_range_chars: Some(0..2),
+            })],
+        );
+        assert_eq!(app.session[0].content, "A新🙂B");
+        assert!(app.editor_surface.composing());
+        app.next_recovery_write = Instant::now() + Duration::from_secs(60);
+        minimized_frame(&mut app, &ctx, vec![egui::Event::WindowFocused(false)]);
+        assert!(app.ordered_shell_pending);
+        assert!(
+            app.recovery_store.writing(),
+            "{mode:?} must start backup on hide"
+        );
+        app.recovery_store.finish_write().unwrap().unwrap();
+        assert_eq!(app.recovery_store.load().unwrap()[0].content, "A新🙂B");
+        let deadline = app.next_recovery_write;
+        for _ in 0..4 {
+            let frame = minimized_frame(&mut app, &ctx, vec![]);
+            let wake = frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(wake <= RECOVERY_INTERVAL, "timer not armed: {wake:?}");
+            assert_eq!(app.next_recovery_write, deadline, "unchanged hidden frame");
+        }
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        drain_ordered_input(&mut app, &ctx);
+        assert_eq!(app.session[0].content, "A新🙂B");
+    }
+}
+
+#[test]
+fn minimized_recovery_keeps_the_last_edit_while_keys_wait_for_ui() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.state.view_mode = ViewMode::Edit;
+    app.queue_editor_selection(0..0);
+    let ctx = Context::default();
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    shortcut_editor_frame(&mut app, &ctx, vec![egui::Event::Text("A".into())]);
+    assert_eq!(app.session[0].content, "A");
+    assert!(app.editor_owns_keyboard(&ctx));
+    shortcut_raw_frame(
+        &mut app,
+        &ctx,
+        egui::RawInput {
+            events: vec![egui::Event::Text("B".into())],
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(app.ordered_input_pass.is_some());
+    assert_eq!(app.session[0].content, "A");
+    // The ordinary timer can still repair a lost checkpoint before showing UI.
+    app.recovery_store.finish_write().unwrap().unwrap();
+    fs::remove_file(directory.path().join("recovery.json")).unwrap();
+    app.next_recovery_write = Instant::now();
+    shortcut_raw_frame(&mut app, &ctx, egui::RawInput::default(), false);
+    assert!(app.recovery_store.writing());
+    app.recovery_store.finish_write().unwrap().unwrap();
+    assert_eq!(app.recovery_store.load().unwrap()[0].content, "A");
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    drain_ordered_input(&mut app, &ctx);
+    assert_eq!(app.session[0].content, "AB");
+}
+
+#[test]
+fn minimized_recovery_advances_an_explicit_save_without_writing_later_edits_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, path, ctx) = short_draft(dir.path(), ViewMode::Edit);
+    let hold = hold_next();
+    app.request_save();
+    assert!(app.saves.busy());
+    append(&mut app.session[0], "尚未保存");
+    minimized_frame(&mut app, &ctx, vec![egui::Event::WindowFocused(false)]);
+    assert!(app.ordered_shell_pending);
+    assert!(!app.recovery_store.writing());
+    drop(hold);
+
+    settle_minimized(&mut app, &ctx);
+    assert_eq!(fs::read_to_string(path).unwrap(), "\u{feff}初稿");
+    let entries = app.recovery_store.load().unwrap();
+    assert_eq!(entries[0].base_content.as_deref(), Some("初稿"));
+    assert_eq!(entries[0].content, "初稿尚未保存");
+    assert!(app.session[0].dirty);
+}
+
+#[test]
+fn minimized_recovery_catches_up_after_an_older_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    let ctx = Context::default();
+    app.new_document();
+    app.insert_text("第一版", EditKind::Other);
+    start_timed_recovery(&mut app);
+    app.insert_text("第二版", EditKind::Other);
+    let target = app.session[0].snapshot_token();
+    minimized_frame(&mut app, &ctx, vec![egui::Event::WindowFocused(false)]);
+    settle_minimized(&mut app, &ctx);
+    assert!(app.recovery_store.last_write_included(target));
+    assert_eq!(
+        app.recovery_store.load().unwrap()[0].content,
+        "第一版第二版"
+    );
+}
+
+#[test]
+fn minimized_recovery_skips_a_discarded_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.insert_text("已放弃", EditKind::Other);
+    app.discard_recovery_on_exit = true;
+    let ctx = Context::default();
+    minimized_frame(&mut app, &ctx, vec![egui::Event::WindowFocused(false)]);
+    assert!(!app.recovery_store.writing());
+    assert!(!dir.path().join("recovery.json").exists());
+}
+
+#[test]
+fn occluded_recovery_writes_each_new_draft_and_removes_a_reverted_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    let ctx = Context::default();
+    let hide = |app: &mut RuporaApp| {
+        let mut raw = egui::RawInput::default();
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .occluded = Some(true);
+        eframe::App::raw_input_hook(app, &ctx, &mut raw);
+        let _ = ctx.run_ui(raw, |_| {
+            eframe::App::logic(app, &ctx, &mut Frame::_new_kittest());
+        });
+    };
+    for text in ["第一个版本", "下一版"] {
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        app.insert_text(text, EditKind::Other);
+        hide(&mut app);
+        app.recovery_store.finish_write().unwrap().unwrap();
+        assert_eq!(
+            app.recovery_store.load().unwrap()[0].content,
+            app.session[0].content
+        );
+    }
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    while app.session[0].can_undo() {
+        app.session[0].undo().unwrap();
+    }
+    assert!(!app.session[0].dirty);
+    hide(&mut app);
+    assert!(!dir.path().join("recovery.json").exists());
 }
 
 #[test]

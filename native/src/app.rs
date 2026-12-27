@@ -218,6 +218,10 @@ fn has_batched_drag(ctx: &Context, events: &[egui::Event]) -> bool {
 fn defer_close(ctx: &Context) {
     // eframe reads the close flag before calling raw_input_hook.
     ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+    restore_window(ctx);
+}
+
+fn restore_window(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1445,23 +1449,28 @@ impl RuporaApp {
             .document_edited(&self.session[index], selection);
     }
 
-    fn poll_instance_requests(&mut self, ctx: &Context) {
-        let result = self
-            .instance_coordinator
-            .as_mut()
-            .map(InstanceCoordinator::poll);
+    fn poll_instance_requests(&mut self, ctx: &Context, visible: bool) {
+        let Some(coordinator) = &mut self.instance_coordinator else {
+            return;
+        };
+        let result = if visible {
+            coordinator.poll()
+        } else {
+            coordinator.peek()
+        };
         match result {
-            Some(Ok(Some(request))) => {
+            Ok(Some(_)) if !visible => restore_window(ctx),
+            Ok(Some(request)) => {
                 if !request.paths.is_empty() {
                     self.open_paths(request.paths);
                 }
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 diagnostics::append_event("WARN", &format!("instance inbox failed: {error}")).ok();
                 self.status = format!("读取第二实例请求失败：{error}");
             }
-            Some(Ok(None)) | None => {}
+            Ok(None) => {}
         }
     }
 
@@ -1599,7 +1608,7 @@ impl RuporaApp {
     }
 
     fn save_recovery_snapshot_if_due(&mut self) {
-        if self.recovery_store.protected() {
+        if self.discard_recovery_on_exit || self.recovery_store.protected() {
             return;
         }
         if let Some(result) = self.recovery_store.poll_write() {
@@ -1698,11 +1707,11 @@ impl RuporaApp {
             || Self::interacting(ctx)
     }
 
-    fn poll_external_changes(&mut self, ctx: &Context) {
+    fn document_input_pending(&self, ctx: &Context) -> bool {
         // The editor consumes text and IME events later in this same frame.
         // Do not rebind it underneath a pending edit or composition. Table
         // and link dialogs also have drafts outside the document buffer.
-        if self.table_editor.is_some()
+        self.table_editor.is_some()
             || self.link_editor.is_some()
             || self.editor_surface.composing()
             || self.codecs.active()
@@ -1713,7 +1722,10 @@ impl RuporaApp {
             // A drag spans multiple passes without any new button presses.
             || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.any_touches())
             || Self::interacting(ctx)
-        {
+    }
+
+    fn poll_external_changes(&mut self, ctx: &Context) {
+        if self.document_input_pending(ctx) {
             return;
         }
         let repaint = ctx.clone();
@@ -2160,6 +2172,11 @@ impl eframe::App for RuporaApp {
         // also drops egui's widget hit-test map. Paint once on return before
         // dispatching a queued click, or Enter on a previously focused row.
         let visible = raw.viewport().visible().unwrap_or(true);
+        if !visible && ctx.input(|input| input.viewport().visible() != Some(false)) {
+            // Checkpoint the committed document once on hide, even if the
+            // next periodic backup is several seconds away.
+            self.next_recovery_write = Instant::now();
+        }
         if !visible
             && self.ordered_input_pass.is_none()
             && !self.ordered_shell_pending
@@ -2387,13 +2404,23 @@ impl eframe::App for RuporaApp {
             self.poll_recovery(ctx);
             return;
         }
-        if self.ordered_shell_pending {
-            return;
-        }
-        if self.resume_ordered_input(ctx) {
+        // A visible supplemental pass must finish the original gesture first.
+        // When hidden there is no UI pass to drain the queue. Keep accepted
+        // writes moving without dispatching any of the queued input.
+        let waiting_for_ui = self.ordered_shell_pending || self.resume_ordered_input(ctx);
+        let visible = ctx.input(|input| input.viewport().visible().unwrap_or(true));
+        if waiting_for_ui && visible {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
+        self.poll_saves(ctx);
+        if !visible {
+            self.save_recovery_snapshot_if_due();
+            self.poll_instance_requests(ctx, false);
+            if waiting_for_ui {
+                return;
+            }
+        }
         for document in self.session.documents_mut() {
             document.refresh_derived_state_if_idle(Duration::from_millis(120));
             if document.derived_state_is_stale() {
@@ -2402,14 +2429,15 @@ impl eframe::App for RuporaApp {
         }
         self.codecs.reap_cancelled();
         self.reviews.reap_cancelled();
-        self.poll_saves(ctx);
         self.poll_export(ctx);
         self.poll_image(ctx);
         self.poll_open(ctx);
         // A later open request must not change which document receives a
         // queued edit or save, even on the last packet of the batch.
         if !self.replaying_input && self.ordered_raw_input.is_empty() {
-            self.poll_instance_requests(ctx);
+            if visible && self.instance_coordinator.is_some() && !self.document_input_pending(ctx) {
+                self.poll_instance_requests(ctx, true);
+            }
             self.poll_background();
             if self.library.loader.target().is_some() {
                 ctx.request_repaint_after(Duration::from_millis(40));
@@ -2422,7 +2450,9 @@ impl eframe::App for RuporaApp {
         }
         self.restore_ordered_input_budget(ctx);
         self.handle_dropped_files(ctx);
-        self.save_recovery_snapshot_if_due();
+        if visible {
+            self.save_recovery_snapshot_if_due();
+        }
         if !self.replaying_input && self.ordered_raw_input.is_empty() {
             self.poll_external_changes(ctx);
         }
@@ -2537,9 +2567,7 @@ impl eframe::App for RuporaApp {
         eframe::set_value(storage, UI_EXPERIENCE_KEY, &CURRENT_UI_EXPERIENCE);
         // eframe also saves settings periodically on the UI thread. Share the
         // ordinary checkpoint timer here. on_exit handles the final barrier.
-        if !self.discard_recovery_on_exit {
-            self.save_recovery_snapshot_if_due();
-        }
+        self.save_recovery_snapshot_if_due();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

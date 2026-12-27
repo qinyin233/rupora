@@ -21,6 +21,149 @@ fn finish(app: &mut RuporaApp, ctx: &Context) {
     }
 }
 
+fn forward_launch(root: &Path, app: &mut RuporaApp, files: &[PathBuf]) {
+    use crate::instance::InstanceRole;
+    let InstanceRole::Primary(primary) = InstanceCoordinator::acquire_at(root, &[]).unwrap() else {
+        panic!("missing primary")
+    };
+    app.instance_coordinator = Some(primary);
+    assert!(matches!(
+        InstanceCoordinator::acquire_at(root, files).unwrap(),
+        InstanceRole::Secondary
+    ));
+}
+
+fn wait_for_forwarded_tab(app: &mut RuporaApp, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.session.documents().len() == 1 {
+        assert!(
+            Instant::now() < deadline,
+            "launch request was not delivered"
+        );
+        shortcut_editor_frame(app, ctx, vec![]);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(app.session.documents().len(), 2);
+    assert_eq!(app.session.active().unwrap().content, "外部正文");
+}
+
+#[test]
+fn forwarded_launch_restores_a_minimized_window_before_opening_the_file() {
+    for with_file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("第二份 笔记.md");
+        fs::write(&path, "外部正文").unwrap();
+        let mut app = isolated_app(dir.path());
+        app.new_document();
+        app.queue_editor_selection(0..0);
+        let ctx = context();
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        let original = app.session.active_id();
+        let paths = if with_file {
+            std::slice::from_ref(&path)
+        } else {
+            &[]
+        };
+        forward_launch(dir.path(), &mut app, paths);
+        let inbox = dir.path().join("open-requests.jsonl");
+        let request = fs::read(&inbox).unwrap();
+        assert!(!request.is_empty());
+        let frame = shortcut_raw_frame(
+            &mut app,
+            &ctx,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Text("归原稿".into()),
+                    egui::Event::WindowFocused(false),
+                ],
+                focused: false,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(app.ordered_shell_pending);
+        let commands = &frame.viewport_output[&egui::ViewportId::ROOT].commands;
+        for command in [
+            ViewportCommand::Minimized(false),
+            ViewportCommand::Visible(true),
+            ViewportCommand::Focus,
+        ] {
+            assert!(
+                commands.contains(&command),
+                "{commands:?} missing {command:?}"
+            );
+        }
+        assert_eq!(fs::read(&inbox).unwrap(), request);
+        assert_eq!(app.session.active_id(), original);
+        assert!(app.session[0].content.is_empty());
+        shortcut_editor_frame(&mut app, &ctx, vec![]);
+        drain_ordered_input(&mut app, &ctx);
+        assert_eq!(app.session[0].content, "归原稿");
+        if with_file {
+            wait_for_forwarded_tab(&mut app, &ctx);
+            assert!(fs::read(inbox).unwrap().is_empty());
+        } else {
+            assert_eq!(app.session.active_id(), original);
+        }
+    }
+}
+
+#[test]
+fn forwarded_launch_does_not_take_the_current_frames_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("转交.md");
+    fs::write(&path, "外部正文").unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.queue_editor_selection(0..0);
+    let ctx = context();
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
+    let original = app.session.active_id();
+    forward_launch(dir.path(), &mut app, &[path]);
+    shortcut_editor_frame(&mut app, &ctx, vec![egui::Event::Text("原窗口".into())]);
+    assert_eq!(app.session.active_id(), original);
+    assert_eq!(app.session[0].content, "原窗口");
+    wait_for_forwarded_tab(&mut app, &ctx);
+    assert_eq!(app.session[0].content, "原窗口");
+}
+
+#[test]
+fn forwarded_launch_waits_through_an_ime_pause_and_confirmation() {
+    for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("转交.md");
+        fs::write(&path, "外部正文").unwrap();
+        let mut app = isolated_app(dir.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        app.queue_editor_selection(0..0);
+        let ctx = context();
+        frame(&mut app, &ctx, vec![]);
+        let original = app.session.active_id();
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "xin".into(),
+                active_range_chars: Some(0..3),
+            })],
+        );
+        assert!(app.editor_surface.composing());
+        forward_launch(dir.path(), &mut app, &[path]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.active_id(), original);
+        assert!(app.session[0].content.is_empty());
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("新".into()))],
+        );
+        assert_eq!(app.session[0].content, "新");
+        wait_for_forwarded_tab(&mut app, &ctx);
+        assert_eq!(app.session[0].content, "新");
+    }
+}
+
 #[test]
 fn background_open_preserves_current_edits_history_and_ime_target() {
     for mode in [ViewMode::Edit, ViewMode::Hybrid, ViewMode::Split] {

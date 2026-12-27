@@ -2058,12 +2058,24 @@ fn mixed_order_click_and_save_target_the_document_at_the_time_of_the_command() {
                     Some(0),
                     "keyboard={by_keyboard} save_first={save_first} hide_at={hide_at:?}"
                 );
+                // A checkpoint started on minimize can move even a tiny
+                // save to the background. Check the target before polling.
+                let target = usize::from(save_first);
+                if app.saves.busy() {
+                    assert!(app.saves.pending(app.session[target].id()));
+                    assert!(!app.saves.pending(app.session[1 - target].id()));
+                }
+                save_tests::settle(&mut app);
+                let drafts = app.recovery_store.load().unwrap();
+                assert_eq!(drafts.len(), 1);
+                assert_eq!(drafts[0].path.as_ref(), Some(&paths[1 - target]));
+                assert_eq!(drafts[0].content, "disk编辑");
                 for (i, path) in paths.iter().enumerate() {
-                    let saved = i == usize::from(save_first);
+                    let saved = i == target;
                     assert_eq!(
                         fs::read_to_string(path).unwrap(),
                         if saved { "disk编辑" } else { "disk" },
-                        "keyboard={by_keyboard} save_first={save_first} doc={i}"
+                        "keyboard={by_keyboard} save_first={save_first} hide_at={hide_at:?} doc={i}"
                     );
                     assert_eq!(app.session[i].dirty, !saved);
                 }
