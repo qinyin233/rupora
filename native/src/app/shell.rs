@@ -179,28 +179,38 @@ impl RuporaApp {
                 AppIcon::Bold,
                 "粗体",
                 keys.bold.as_str(),
-                MarkdownCommand::Bold,
+                AppCommand::Format(MarkdownCommand::Bold),
             ),
             (
                 AppIcon::Italic,
                 "斜体",
                 keys.italic.as_str(),
-                MarkdownCommand::Italic,
+                AppCommand::Format(MarkdownCommand::Italic),
             ),
             (
                 AppIcon::Strike,
                 "删除线",
                 "",
-                MarkdownCommand::Strikethrough,
+                AppCommand::Format(MarkdownCommand::Strikethrough),
             ),
             (
                 AppIcon::Link,
-                "链接",
-                keys.link.as_str(),
-                MarkdownCommand::Link,
+                "插入或编辑链接",
+                keys.edit_link.as_str(),
+                AppCommand::EditLink,
             ),
-            (AppIcon::Quote, "引用", "", MarkdownCommand::Quote),
-            (AppIcon::Code, "行内代码", "", MarkdownCommand::InlineCode),
+            (
+                AppIcon::Quote,
+                "引用",
+                "",
+                AppCommand::Format(MarkdownCommand::Quote),
+            ),
+            (
+                AppIcon::Code,
+                "行内代码",
+                "",
+                AppCommand::Format(MarkdownCommand::InlineCode),
+            ),
         ] {
             if ui.available_width() < 34.0 {
                 break;
@@ -214,7 +224,7 @@ impl RuporaApp {
             )
             .command_clicked()
             {
-                command = Some(AppCommand::Format(action));
+                command = Some(action);
             }
         }
         if let Some(command) = command {
@@ -451,7 +461,17 @@ impl RuporaApp {
                         }
                         if ui
                             .button(format!(
-                                "链接    {}",
+                                "插入或编辑链接    {}",
+                                shortcuts::display_shortcut(ui, &self.state.key_bindings.edit_link)
+                            ))
+                            .command_clicked()
+                        {
+                            self.execute(AppCommand::EditLink);
+                            ui.close();
+                        }
+                        if ui
+                            .button(format!(
+                                "快速插入链接    {}",
                                 shortcuts::display_shortcut(ui, &self.state.key_bindings.link)
                             ))
                             .command_clicked()
@@ -495,31 +515,10 @@ impl RuporaApp {
                             self.execute(AppCommand::EditTable);
                             ui.close();
                         }
-                        let anchors = self
-                            .session
-                            .active()
-                            .map(|document| markdown::heading_anchors(&document.content))
-                            .unwrap_or_default();
-                        ui.menu_button("交叉引用", |ui| {
-                            Self::compact_menu_contents(ui, "references-menu-scroll", |ui| {
-                                if anchors.is_empty() {
-                                    ui.label("当前文档没有标题");
-                                }
-                                for anchor in &anchors {
-                                    let label = format!(
-                                        "H{}  {}",
-                                        anchor.heading.level, anchor.heading.text
-                                    );
-                                    if ui.button(label).command_clicked() {
-                                        self.insert_cross_reference(
-                                            &anchor.heading.text,
-                                            &anchor.id,
-                                        );
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        });
+                        if ui.button("交叉引用…").command_clicked() {
+                            self.open_heading_picker();
+                            ui.close();
+                        }
                     });
                 });
                 if ui

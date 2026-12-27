@@ -231,6 +231,12 @@ impl RuporaApp {
             ctx.request_repaint();
             return false;
         }
+        if let Some(editor) = self.link_editor.as_mut() {
+            editor.defer_exit();
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.request_repaint();
+            return false;
+        }
         // The document can still be clean while the table window contains
         // unapplied changes. Resume the normal exit flow after that decision.
         if self

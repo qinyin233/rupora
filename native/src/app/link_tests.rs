@@ -1,0 +1,421 @@
+use super::panel_input::*;
+use super::*;
+use egui::accesskit::{Action, TreeUpdate};
+
+fn release_enter() -> egui::Event {
+    let mut event = pressed(Key::Enter);
+    if let egui::Event::Key { pressed, .. } = &mut event {
+        *pressed = false;
+    }
+    event
+}
+
+fn shortcut() -> egui::Event {
+    let mut key = command_key(Key::K);
+    if let egui::Event::Key { modifiers, .. } = &mut key {
+        modifiers.shift = true;
+    }
+    key
+}
+
+fn send(app: &mut RuporaApp, ctx: &Context, events: Vec<egui::Event>) -> TreeUpdate {
+    let size = egui::vec2(980., 620.);
+    let mut frame = editor_frame_at_size(app, ctx, events, size);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.ordered_raw_input.is_empty()
+        || app.ordered_shell_pending
+        || app.ordered_input_pass.is_some()
+    {
+        frame = editor_frame_at_size(app, ctx, vec![], size);
+        assert!(Instant::now() < deadline, "link input did not settle");
+    }
+    frame.platform_output.accesskit_update.unwrap()
+}
+
+fn setup(
+    root: &Path,
+    ctx: &Context,
+    mode: ViewMode,
+    source: &str,
+    selection: std::ops::Range<usize>,
+) -> RuporaApp {
+    let mut app = isolated_app(root);
+    app.state.view_mode = mode;
+    app.new_document();
+    app.insert_text(source, EditKind::Other);
+    app.queue_editor_selection(selection);
+    send(&mut app, ctx, vec![]);
+    send(&mut app, ctx, vec![]);
+    app
+}
+
+#[test]
+fn link_shortcut_opens_on_selection_and_replays_text_after_apply() {
+    for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context();
+        let mut app = setup(dir.path(), &ctx, mode, "序🙂白鹭尾", 2..4);
+        send(
+            &mut app,
+            &ctx,
+            vec![
+                shortcut(),
+                egui::Event::Paste("https://example.org".into()),
+                pressed(Key::Enter),
+                egui::Event::Text("！".into()),
+            ],
+        );
+        assert!(app.link_editor.is_none(), "{mode:?}");
+        assert_eq!(
+            app.session[0].content, "序🙂[白鹭](https://example.org)！尾",
+            "{mode:?}"
+        );
+        app.undo_active();
+        assert_eq!(app.session[0].content, "序🙂[白鹭](https://example.org)尾");
+        app.undo_active();
+        assert_eq!(app.session[0].content, "序🙂白鹭尾");
+        assert_eq!(app.active_selection(0), 2..4);
+    }
+}
+
+#[test]
+fn editing_an_address_keeps_ime_acceptance_inside_the_modal() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let source = "位置 [北岸](notes.md) 详情";
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, source, 5..5);
+    let token = app.session[0].snapshot_token();
+    send(&mut app, &ctx, vec![shortcut()]);
+    let tree = send(&mut app, &ctx, vec![]);
+    for name in ["链接地址", "显示文字", "链接说明", "移除链接", "应用"] {
+        node(&tree, name);
+    }
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("北岸.md".into())),
+            pressed(Key::Enter),
+        ],
+    );
+    assert_eq!(
+        app.link_editor.as_ref().unwrap().draft.destination,
+        "北岸.md"
+    );
+    assert_eq!(app.session[0].snapshot_token(), token);
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    assert!(app.link_editor.is_none());
+    assert_eq!(app.active_selection(0), 5..5);
+    assert_eq!(app.session[0].snapshot_token(), token);
+    send(&mut app, &ctx, vec![shortcut()]);
+    let tree = send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "移除链接", Action::Click)],
+    );
+    assert_eq!(app.session[0].content, "位置 北岸 详情");
+    assert_eq!(app.active_selection(0), 3..5);
+    app.undo_active();
+    assert_eq!(app.session[0].content, source);
+}
+
+#[test]
+fn a_custom_binding_wins_over_the_new_edit_link_default() {
+    let mut keys = KeyBindings {
+        save: "Cmd+Shift+K".into(),
+        ..Default::default()
+    };
+    shortcuts::preserve_existing_bindings(&mut keys);
+    assert_eq!(keys.save, "Cmd+Shift+K");
+    assert_ne!(keys.edit_link, "Ctrl+Shift+K");
+    assert!(shortcuts::shortcut_error(&mut keys).is_none());
+}
+
+#[test]
+fn link_fields_isolate_shortcuts_and_apply_tabs_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, "原文", 0..2);
+    let token = app.session[0].snapshot_token();
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            shortcut(),
+            egui::Event::Paste("#初冬".into()),
+            pressed(Key::Tab),
+            command_key(Key::A),
+            egui::Event::Text("北岸".into()),
+            pressed(Key::Tab),
+            egui::Event::Text("今天".into()),
+        ],
+    );
+    let draft = &app.link_editor.as_ref().unwrap().draft;
+    assert_eq!(
+        (&draft.destination[..], &draft.label[..], &draft.title[..]),
+        ("#初冬", "北岸", "今天")
+    );
+    send(&mut app, &ctx, vec![command_key(Key::Z)]);
+    assert_eq!(app.session[0].snapshot_token(), token);
+    assert_eq!(app.link_editor.as_ref().unwrap().draft.title, "");
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            command_key(Key::N),
+            command_key(Key::W),
+            command_key(Key::P),
+        ],
+    );
+    assert_eq!(app.session[0].snapshot_token(), token);
+    assert!(!app.command_palette_open);
+    assert!(app.link_editor.is_some());
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert!(app.link_editor.is_none());
+    assert_eq!(app.session[0].content, "[北岸](#初冬)");
+    send(&mut app, &ctx, vec![command_key(Key::Z)]);
+    assert_eq!(app.session[0].content, "原文");
+    assert_eq!(app.active_selection(0), 0..2);
+}
+
+#[test]
+fn toolbar_and_palette_use_the_current_selection_and_refuse_a_stale_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, "标题 [旧](old.md)", 6..6);
+    let tree = send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![target(&tree, "链接", Action::Click)]);
+    assert!(app.link_editor.as_ref().unwrap().draft.existing());
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    app.execute(AppCommand::Palette);
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("编辑链接".into()), pressed(Key::Enter)],
+    );
+    assert_eq!(app.link_editor.as_ref().unwrap().draft.label, "旧");
+    app.session[0].edit(EditKind::Other, None, |s| {
+        s.push_str("更新");
+        None
+    });
+    send(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("another.md".into()), pressed(Key::Enter)],
+    );
+    assert!(app.link_editor.is_some());
+    assert_eq!(app.session[0].content, "标题 [旧](old.md)更新");
+}
+
+#[test]
+fn invalid_address_can_be_corrected_and_quick_insert_still_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, "", 0..0);
+    send(&mut app, &ctx, vec![command_key(Key::K)]);
+    assert_eq!(app.session[0].content, "[](https://)");
+    send(&mut app, &ctx, vec![shortcut(), pressed(Key::Enter)]);
+    assert!(app.link_editor.is_some());
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            command_key(Key::A),
+            release_enter(),
+            egui::Event::Text("north.md".into()),
+            pressed(Key::Enter),
+        ],
+    );
+    assert_eq!(app.session[0].content, "[north.md](north.md)");
+    send(&mut app, &ctx, vec![command_key(Key::Z)]);
+    assert_eq!(app.session[0].content, "[](https://)");
+}
+
+#[test]
+fn choosing_a_duplicate_heading_keeps_the_selection_until_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let source = "跳到这里。\n\n# 北岸\n\n## 北岸\n\n### 终点 {#北岸-1}";
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, source, 2..4);
+    let token = app.session[0].snapshot_token();
+    send(&mut app, &ctx, vec![shortcut()]);
+    let tree = send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "本篇标题", Action::Click)],
+    );
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Text("北岸".into()),
+            pressed(Key::ArrowDown),
+            pressed(Key::Enter),
+        ],
+    );
+    let draft = &app.link_editor.as_ref().unwrap().draft;
+    assert_eq!(draft.destination, "#北岸-2");
+    assert_eq!(draft.label, "这里");
+    assert_eq!(app.session[0].snapshot_token(), token);
+    // A native key repeat from the picker is not a second confirmation.
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert!(app.link_editor.is_some());
+    send(&mut app, &ctx, vec![release_enter(), pressed(Key::Enter)]);
+    assert_eq!(
+        app.session[0].content,
+        source.replace("这里", "[这里](#北岸-2)")
+    );
+    app.open_preview_destination(0, "#北岸-2");
+    assert_eq!(
+        app.active_selection(0).start,
+        app.session[0]
+            .content
+            .split_once("##")
+            .unwrap()
+            .0
+            .chars()
+            .count()
+    );
+    app.undo_active();
+    assert_eq!(app.session[0].content, source);
+}
+
+#[test]
+fn heading_picker_handles_explicit_fragment_ids_and_escape_returns_to_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let source = "前文\n\n## 北岸 [1] {#岸%23a}\n";
+    let mut app = setup(dir.path(), &ctx, ViewMode::Hybrid, source, 2..2);
+    app.open_heading_picker();
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    assert!(app.link_editor.is_some());
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    assert!(app.link_editor.is_none());
+    app.open_heading_picker();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![pressed(Key::Enter), release_enter(), pressed(Key::Enter)],
+    );
+    assert_eq!(
+        app.session[0].content,
+        source.replace("前文", r"前文[北岸 \[1\]](#岸%2523a)")
+    );
+    app.open_preview_destination(0, "#岸%2523a");
+    assert_eq!(app.status, "已定位到：北岸 [1]");
+}
+
+#[test]
+fn picker_links_to_the_chosen_workspace_file_with_literal_path_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("湿地");
+    fs::create_dir_all(root.join("照片")).unwrap();
+    fs::create_dir_all(root.join("笔记")).unwrap();
+    let current = root.join("笔记").join("周报.md");
+    let target_file = root.join("照片").join("北岸 #1 (50%).md");
+    fs::write(&current, "详情").unwrap();
+    fs::write(&target_file, "# 影像\n\n## 北岸\n\n说明").unwrap();
+    let ctx = context();
+    let mut app = isolated_app(dir.path());
+    app.state.view_mode = ViewMode::Split;
+    assert!(app.open_paths_now([current]));
+    app.open_workspace(root);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library.loader.target().is_some() {
+        app.poll_workspace();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.queue_editor_selection(0..2);
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![shortcut()]);
+    let tree = send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "工作区文稿", Action::Click)],
+    );
+    let tree = send(&mut app, &ctx, vec![]);
+    node(&tree, "北岸 #1 (50%)");
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("周报")));
+    send(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("北岸".into()), pressed(Key::Enter)],
+    );
+    let url = "../照片/北岸%20%231%20%2850%25%29.md";
+    assert_eq!(app.link_editor.as_ref().unwrap().draft.destination, url);
+    send(&mut app, &ctx, vec![release_enter(), pressed(Key::Enter)]);
+    assert_eq!(app.session[0].content, format!("[详情]({url})"));
+    app.open_preview_destination(0, &format!("{url}#北岸"));
+    assert_eq!(app.session.active().unwrap().title(), "北岸 #1 (50%).md");
+    assert_eq!(app.status, "已定位到：北岸");
+}
+
+#[test]
+fn filtering_targets_keeps_the_query_in_place_for_one_or_zero_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let source = format!("文稿\n\n{}# 鸟类记录\n", "# 早晨\n\n".repeat(45));
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, &source, 0..0);
+    app.open_heading_picker();
+    let bounds = |app: &mut RuporaApp| {
+        for _ in 0..4 {
+            send(app, &ctx, vec![]);
+        }
+        let tree = send(app, &ctx, vec![]);
+        let id = node(&tree, "搜索标题或锚点");
+        assert_eq!(tree.focus, id);
+        tree.nodes
+            .iter()
+            .find(|(nid, _)| *nid == id)
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap()
+    };
+    let all = bounds(&mut app);
+    for text in ["鸟类", "另一个"] {
+        send(&mut app, &ctx, vec![egui::Event::Text(text.into())]);
+        let rect = bounds(&mut app);
+        assert!((all.y0 - rect.y0).abs() < 2., "{all:?} {rect:?}");
+    }
+}
+
+#[test]
+fn closing_the_window_keeps_unapplied_fields_even_for_a_clean_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, "", 0..0);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("notes.md".into())],
+    );
+    assert!(!app.session[0].dirty);
+    let mut raw = egui::RawInput::default();
+    raw.viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let output = shortcut_raw_frame(&mut app, &ctx, raw, true);
+    assert!(
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::CancelClose)
+    );
+    assert!(!app.allow_close);
+    assert_eq!(
+        app.link_editor.as_ref().unwrap().draft.destination,
+        "notes.md"
+    );
+    assert!(!app.session[0].dirty);
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert_eq!(app.session[0].content, "[notes.md](notes.md)");
+}

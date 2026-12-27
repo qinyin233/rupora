@@ -43,7 +43,8 @@ const COMMANDS: &[(&str, AppCommand)] = &[
     ),
     ("格式：粗体", AppCommand::Format(MarkdownCommand::Bold)),
     ("格式：斜体", AppCommand::Format(MarkdownCommand::Italic)),
-    ("格式：链接", AppCommand::Format(MarkdownCommand::Link)),
+    ("插入或编辑链接", AppCommand::EditLink),
+    ("快速插入链接", AppCommand::Format(MarkdownCommand::Link)),
     (
         "格式：代码块",
         AppCommand::Format(MarkdownCommand::CodeBlock),
@@ -70,49 +71,73 @@ fn shortcut_label(command: AppCommand, bindings: &KeyBindings) -> Option<&str> {
         AppCommand::Format(MarkdownCommand::Bold) => &bindings.bold,
         AppCommand::Format(MarkdownCommand::Italic) => &bindings.italic,
         AppCommand::Format(MarkdownCommand::Link) => &bindings.link,
+        AppCommand::EditLink => &bindings.edit_link,
         _ => return None,
     })
 }
 
-/// Handle list navigation while keeping the search field focused.
-pub(super) fn navigate(
-    ui: &Ui,
-    count: usize,
-    selected: &mut Option<usize>,
-    reveal: &mut bool,
-) -> Option<usize> {
-    let mut execute = None;
-    ui.input_mut(|input| {
-        input.events.retain(|event| {
-            let egui::Event::Key {
-                key,
-                modifiers,
-                pressed: true,
-                repeat,
-                ..
-            } = event
-            else {
-                return true;
-            };
-            if !modifiers.is_none() || !matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Enter) {
-                return true;
-            }
-            if count > 0 && execute.is_none() {
-                match key {
-                    Key::ArrowDown => *selected = Some(selected.map_or(0, |i| (i + 1) % count)),
-                    Key::ArrowUp => {
-                        *selected = Some(selected.map_or(count - 1, |i| (i + count - 1) % count))
+/// Claim list keys before TextEdit treats arrows as Home/End. Apply them
+/// after filtering so text plus Down in one native packet uses the new list.
+pub(super) struct Navigation(Vec<Key>);
+
+impl Navigation {
+    pub(super) fn take(ui: &Ui, id: egui::Id) -> Self {
+        let mut keys = Vec::new();
+        if ui.memory(|m| m.has_focus(id)) {
+            ui.input_mut(|input| {
+                input.events.retain(|event| {
+                    if let egui::Event::Key {
+                        key,
+                        modifiers,
+                        pressed: true,
+                        repeat,
+                        ..
+                    } = event
+                        && modifiers.is_none()
+                        && matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Enter)
+                    {
+                        if *key != Key::Enter || !repeat {
+                            keys.push(*key);
+                        }
+                        return false;
                     }
-                    Key::Enter if !repeat => execute = *selected,
-                    _ => {}
-                }
-                *reveal = true;
+                    true
+                })
+            });
+            if keys
+                .iter()
+                .any(|key| matches!(key, Key::ArrowUp | Key::ArrowDown))
+            {
+                // Focus traversal is planned before widgets run, even on the
+                // first pass before a newly opened field has a keyboard lock.
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             }
-            // Do not deliver Enter to the newly focused editor.
-            false
-        });
-    });
-    execute
+        }
+        Self(keys)
+    }
+
+    pub(super) fn choose(
+        self,
+        count: usize,
+        selected: &mut Option<usize>,
+        reveal: &mut bool,
+    ) -> Option<usize> {
+        if count == 0 {
+            return None;
+        }
+        for key in self.0 {
+            *reveal = true;
+            match key {
+                Key::ArrowDown => *selected = Some(selected.map_or(0, |i| (i + 1) % count)),
+                Key::ArrowUp => {
+                    *selected = Some(selected.map_or(count - 1, |i| (i + count - 1) % count))
+                }
+                Key::Enter => return selected.filter(|i| *i < count),
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 impl RuporaApp {
@@ -168,6 +193,7 @@ impl RuporaApp {
             .open(&mut open)
             .show(root.ctx(), |ui| {
                 let id = query_id();
+                let navigation = Navigation::take(ui, id);
                 let response = ui.add_sized(
                     [ui.available_width(), 30.0],
                     TextEdit::singleline(&mut self.command_query)
@@ -196,7 +222,8 @@ impl RuporaApp {
                 }
                 let count = filtered.len();
                 if response.has_focus()
-                    && let Some(i) = navigate(ui, count, &mut self.command_selected, &mut reveal)
+                    && let Some(i) =
+                        navigation.choose(count, &mut self.command_selected, &mut reveal)
                 {
                     command = Some(filtered[i].1);
                 }

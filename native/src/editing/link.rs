@@ -1,0 +1,604 @@
+//! Edit one inline Markdown link in the same source block and revision that
+//! opened the dialog. Keep the user's spelling of untouched fields.
+use std::ops::Range;
+
+use pulldown_cmark::{Event, LinkType, Tag, TagEnd};
+
+use super::{
+    byte_range_to_char_range, char_to_byte, escape_selected_link_label, protect_link_prefix,
+};
+use crate::{
+    document::{Document, EditKind, SnapshotToken},
+    markdown::{self, ReferenceDefinitions},
+};
+
+const SINGLE_LINE: &str = "请在同一段落的单行文字内编辑链接";
+const UNSUPPORTED: &str = "此处无法插入行内链接，请在源码中编辑";
+const STALE: &str = "文稿已更改，请重新选择要编辑的链接";
+const TOO_LONG: &str = "链接过长，请在源码中编辑";
+const MAX_BYTES: usize = 32 * 1024;
+
+#[derive(Debug)]
+struct Inline {
+    label: Range<usize>,
+    destination: Range<usize>,
+    url: String,
+    title: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct LinkDraft {
+    pub token: SnapshotToken,
+    pub selection: Range<usize>,
+    pub label: String,
+    pub destination: String,
+    pub title: String,
+    block: Range<usize>,
+    target: Range<usize>,
+    original: Option<Inline>,
+}
+
+impl LinkDraft {
+    pub fn open(document: &mut Document, selection: Range<usize>) -> Result<Self, &'static str> {
+        let token = document.snapshot_token();
+        let view = document.render_view();
+        let start = char_to_byte(view.source, selection.start);
+        let end = char_to_byte(view.source, selection.end);
+        let selected = view.source.get(start..end).ok_or(SINGLE_LINE)?;
+        if selected.contains(['\r', '\n']) {
+            return Err(SINGLE_LINE);
+        }
+        if selected.len() > MAX_BYTES {
+            return Err(TOO_LONG);
+        }
+        let index = view.blocks.partition_point(|b| b.range.start <= start);
+        let previous = index.checked_sub(1).and_then(|i| view.blocks.get(i));
+        let block = if let Some(b) = previous.filter(|b| end <= b.range.end) {
+            b.range.clone()
+        } else {
+            // A lone terminal newline or the separator between paragraphs
+            // has no block of its own. Include its neighbours so the final
+            // parse can detect list, fence and indentation context.
+            let next = view.blocks.get(index);
+            let gap = previous.map_or(0, |b| b.range.end)
+                ..next.map_or(view.source.len(), |b| b.range.start);
+            if start != end || !view.source[gap].trim().is_empty() {
+                return Err(UNSUPPORTED);
+            }
+            previous.map_or(0, |b| b.range.start)..next.map_or(view.source.len(), |b| b.range.end)
+        };
+        if block.start == 0 && markdown::parse_front_matter(view.source).is_some() {
+            return Err("请在正文中编辑链接");
+        }
+        let source = &view.source[block.clone()];
+        let mut target = (start - block.start)..(end - block.start);
+        let original = locate(source, &view.references, &mut target)?;
+        let (label, destination, title) = if let Some(old) = &original {
+            let raw = &source[target.clone()];
+            (
+                raw[old.label.clone()].to_owned(),
+                old.url.clone(),
+                old.title.clone(),
+            )
+        } else {
+            (selected.to_owned(), String::new(), String::new())
+        };
+        Ok(Self {
+            token,
+            selection,
+            label,
+            destination,
+            title,
+            block,
+            target,
+            original,
+        })
+    }
+
+    pub fn existing(&self) -> bool {
+        self.original.is_some()
+    }
+
+    // Keep one extra character so even an oversized all-ASCII paste
+    // remains invalid instead of being accepted as a truncated address.
+    pub const FIELD_LIMIT: usize = MAX_BYTES + 1;
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.label.len() + self.destination.len() + self.title.len() > MAX_BYTES {
+            return Err(TOO_LONG);
+        }
+        if self.label.contains(['\r', '\n']) || self.title.contains(['\r', '\n']) {
+            return Err(SINGLE_LINE);
+        }
+        valid_destination(&self.destination)
+    }
+
+    pub fn apply(
+        &self,
+        document: &mut Document,
+        remove: bool,
+    ) -> Result<Range<usize>, &'static str> {
+        if document.snapshot_token() != self.token {
+            return Err(STALE);
+        }
+        let block = document.content.get(self.block.clone()).ok_or(STALE)?;
+        let raw = block.get(self.target.clone()).ok_or(STALE)?;
+        let destination = self.destination.trim();
+        let replacement = if remove {
+            let old = self.original.as_ref().ok_or(UNSUPPORTED)?;
+            raw[old.label.clone()].to_owned()
+        } else {
+            self.validate()?;
+            self.markdown(raw, destination)
+        };
+        if replacement.len() > MAX_BYTES {
+            return Err(TOO_LONG);
+        }
+        if raw == replacement {
+            return Ok(self.selection.clone());
+        }
+        let mut updated = block.to_owned();
+        let mut range = self.target.clone();
+        if !self.existing() {
+            let selection = byte_range_to_char_range(block, range.clone());
+            protect_link_prefix(&mut updated, selection, false);
+            let extra = updated.len() - block.len();
+            range = range.start + extra..range.end + extra;
+        }
+        updated.replace_range(range.clone(), &replacement);
+        let inserted = range.start..range.start + replacement.len();
+        if !remove {
+            let refs = document.cached_references();
+            let exact = markdown::events_with_references(&updated, &refs).any(|(event, bounds)| {
+                let Event::Start(Tag::Link {
+                    link_type: LinkType::Inline,
+                    dest_url,
+                    title,
+                    ..
+                }) = event
+                else {
+                    return false;
+                };
+                bounds == inserted
+                    && dest_url.as_ref() == destination
+                    && title.as_ref() == self.title
+            });
+            if !exact {
+                return Err("链接与周围的 Markdown 格式冲突，请检查括号或调整选区");
+            }
+        }
+        let mut output = document.content.clone();
+        output.replace_range(self.block.clone(), &updated);
+        let after = if remove {
+            byte_range_to_char_range(
+                &output,
+                self.block.start + inserted.start..self.block.start + inserted.end,
+            )
+        } else {
+            let end = output[..self.block.start + inserted.end].chars().count();
+            end..end
+        };
+        document.commit_edit(
+            EditKind::Format,
+            Some(self.selection.clone()),
+            Some(after.clone()),
+            output,
+        );
+        Ok(after)
+    }
+
+    fn markdown(&self, raw: &str, destination: &str) -> String {
+        let title = || {
+            if self.title.is_empty() {
+                String::new()
+            } else {
+                format!(" \"{}\"", escape_value(&self.title).replace('"', "\\\""))
+            }
+        };
+        let label = || {
+            if self.label.trim().is_empty() {
+                super::escape_link_label(destination)
+            } else {
+                escape_selected_link_label(&self.label)
+            }
+        };
+        if let Some(old) = &self.original {
+            // Work right to left. The offsets are for the untouched source.
+            let mut result = raw.to_owned();
+            if old.title != self.title {
+                result.replace_range(old.destination.end..raw.len() - 1, &title());
+            }
+            if old.url != destination {
+                result.replace_range(old.destination.clone(), &url_source(destination));
+            }
+            if raw[old.label.clone()] != self.label
+                || (old.label.is_empty() && old.url != destination)
+            {
+                result.replace_range(old.label.clone(), &label());
+            }
+            return result;
+        }
+        format!("[{}]({}{})", label(), url_source(destination), title())
+    }
+}
+
+fn escape_value(value: &str) -> String {
+    // Preserve literal entity-like sequences, e.g. a query containing "&copy;".
+    let value = value.replace('\\', "\\\\").replace('|', "\\|");
+    if value.contains(';') {
+        value.replace('&', "&amp;")
+    } else {
+        value
+    }
+}
+
+fn url_source(url: &str) -> String {
+    let value = escape_value(url);
+    if url.contains([' ', '(', ')']) {
+        format!("<{value}>")
+    } else {
+        value
+    }
+}
+
+fn valid_destination(value: &str) -> Result<(), &'static str> {
+    let url = value.trim();
+    if url.is_empty() {
+        return Err("请输入链接地址");
+    }
+    if value.len() > MAX_BYTES {
+        return Err(TOO_LONG);
+    }
+    if value.contains(char::is_control) || url.contains(['<', '>']) {
+        return Err("地址不能包含控制字符或尖括号");
+    }
+    if let Some(anchor) = url.strip_prefix('#') {
+        return if anchor.is_empty() {
+            Err("请填写标题锚点")
+        } else {
+            Ok(())
+        };
+    }
+    if markdown::is_local_link_destination(url) {
+        return if url.starts_with('?') {
+            Err("请填写相对路径")
+        } else {
+            Ok(())
+        };
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return Err("请选择相对路径或填写完整网址");
+    };
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+        if rest
+            .strip_prefix("//")
+            .is_none_or(|s| s.starts_with(['/', '\\']))
+            || url.contains('\\')
+            || !url::Url::parse(url).is_ok_and(|u| u.has_host())
+        {
+            return Err("请填写完整网址，例如 https://example.com");
+        }
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        let email = rest.split(['?', '#']).next().unwrap_or_default();
+        if email.contains(char::is_whitespace)
+            || !email
+                .split_once('@')
+                .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
+        {
+            return Err("请填写邮件地址，例如 mailto:me@example.com");
+        }
+    } else {
+        return Err("支持 HTTP、HTTPS、mailto、相对路径和标题锚点");
+    }
+    Ok(())
+}
+
+/// The parser reports the entire link for both Start and End. The furthest
+/// child end is the label boundary, even if the label, URL or title includes
+/// escaped brackets, code, entities or the literal string ']('.
+fn locate(
+    source: &str,
+    references: &ReferenceDefinitions,
+    target: &mut Range<usize>,
+) -> Result<Option<Inline>, &'static str> {
+    if source.contains("]:")
+        && pulldown_cmark::Parser::new_ext(source, markdown::parser_options())
+            .reference_definitions()
+            .iter()
+            .any(|(_, def)| def.span.start <= target.end && target.start <= def.span.end)
+    {
+        return Err("引用式链接的定义请在源码中编辑");
+    }
+    let mut events = markdown::events_with_references(source, references);
+    let mut preceding = None;
+    let mut table = false;
+    let mut cell = false;
+    while let Some((event, range)) = events.next() {
+        let inside = range.start <= target.start && target.end <= range.end;
+        let crosses = range.start < target.end && target.start < range.end;
+        let caret =
+            target.start == target.end && range.start < target.start && target.start < range.end;
+        match event {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                ..
+            }) if inside || crosses => {
+                if !inside {
+                    return Err("请只选择一个链接或一段不含链接的文字");
+                }
+                if link_type != LinkType::Inline {
+                    if target.start == target.end && target.start == range.end {
+                        continue;
+                    }
+                    return Err("引用式链接和自动链接请在源码中编辑");
+                }
+                let raw = &source[range.clone()];
+                if raw.len() > MAX_BYTES {
+                    return Err(TOO_LONG);
+                }
+                if raw.contains(['\r', '\n']) {
+                    return Err(SINGLE_LINE);
+                }
+                let mut label_end = 1;
+                for (child, bounds) in events.by_ref() {
+                    if matches!(child, Event::End(TagEnd::Link)) {
+                        break;
+                    }
+                    if matches!(child, Event::Start(Tag::Image { .. })) {
+                        return Err("图片链接请在源码中编辑");
+                    }
+                    label_end = label_end.max(bounds.end.saturating_sub(range.start));
+                }
+                let destination = destination_range(raw, label_end).ok_or(UNSUPPORTED)?;
+                let old = Inline {
+                    label: 1..label_end,
+                    destination,
+                    url: dest_url.into_string(),
+                    title: title.into_string(),
+                };
+                if target.start == target.end && target.start == range.end {
+                    // At [a](one)[b](two), prefer the link beginning here.
+                    preceding = Some((range, old));
+                } else {
+                    *target = range;
+                    return Ok(Some(old));
+                }
+            }
+            Event::Start(Tag::Table(_)) if inside => table = true,
+            Event::Start(Tag::TableCell) if inside => cell = true,
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) if inside || crosses => {
+                return Err(UNSUPPORTED);
+            }
+            Event::Start(Tag::Image { .. })
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_)
+            | Event::InlineHtml(_)
+            | Event::Html(_)
+            | Event::TaskListMarker(_)
+                if crosses || caret =>
+            {
+                return Err(UNSUPPORTED);
+            }
+            Event::Code(_)
+                if caret || (crosses && (target.start > range.start || target.end < range.end)) =>
+            {
+                return Err(UNSUPPORTED);
+            }
+            _ => {}
+        }
+    }
+    if table && !cell {
+        return Err("请在表格的单个单元格内编辑链接");
+    }
+    if let Some((range, old)) = preceding {
+        *target = range;
+        return Ok(Some(old));
+    }
+    Ok(None)
+}
+
+fn destination_range(raw: &str, label_end: usize) -> Option<Range<usize>> {
+    let body = raw
+        .get(label_end..)?
+        .strip_prefix("](")?
+        .strip_suffix(')')?;
+    let value = body.trim_start_matches([' ', '\t']);
+    let start = raw.len() - 1 - value.len();
+    let len = if value.starts_with('<') {
+        value
+            .match_indices('>')
+            .find(|(at, _)| !super::has_odd_trailing_backslashes(&value[..*at]))?
+            .0
+            + 1
+    } else {
+        value.find([' ', '\t']).unwrap_or(value.len())
+    };
+    Some(start..start + len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn doc(source: &str) -> Document {
+        let mut d = Document::untitled(1);
+        d.edit(EditKind::Other, None, |text| {
+            text.push_str(source);
+            None
+        });
+        d
+    }
+
+    #[test]
+    fn edits_only_the_url_keeping_source_spelling_and_selection_history() {
+        let source = r#"开头🙂 [**白鹭** \[注\] `a](b`](  <old a>  '说明 ]( 甲' )，尾"#;
+        let mut d = doc(source);
+        let original = 6..9;
+        let mut draft = LinkDraft::open(&mut d, original.clone()).unwrap();
+        assert!(draft.existing());
+        assert_eq!(draft.label, r#"**白鹭** \[注\] `a](b`"#);
+        assert_eq!(draft.destination, "old a");
+        assert_eq!(draft.title, "说明 ]( 甲");
+        draft.destination = "笔记/北 岸(新).md#第1节".into();
+        let after = draft.apply(&mut d, false).unwrap();
+        assert_eq!(d.content, source.replace("old a", &draft.destination));
+        assert_eq!(after.start, d.content.chars().count() - 2);
+        assert_eq!(d.undo().unwrap().selection, Some(original));
+        assert_eq!(d.content, source);
+        assert_eq!(d.redo().unwrap().selection, Some(after));
+        assert!(draft.apply(&mut d, true).is_err());
+    }
+
+    #[test]
+    fn changing_one_field_and_removing_the_link_preserve_other_source() {
+        let source = "前 [白](a\\)b?x=1&amp;y=2 \"示例\") 后";
+        let mut d = doc(source);
+        let mut draft = LinkDraft::open(&mut d, 12..12).unwrap();
+        assert_eq!(draft.destination, "a)b?x=1&y=2");
+        draft.label = "**白鹭** [图]".into();
+        draft.apply(&mut d, false).unwrap();
+        assert_eq!(d.content, source.replace("白", r"**白鹭** \[图\]"));
+        let mut draft = LinkDraft::open(&mut d, 4..4).unwrap();
+        draft.title = "引号 \" 和 &copy;".into();
+        draft.apply(&mut d, false).unwrap();
+        let draft = LinkDraft::open(&mut d, 4..4).unwrap();
+        assert_eq!(draft.title, "引号 \" 和 &copy;");
+        let after = draft.apply(&mut d, true).unwrap();
+        let kept = r"**白鹭** \[图\]";
+        assert_eq!(d.content, format!("前 {kept} 后"));
+        assert_eq!(after, 2..2 + kept.chars().count());
+    }
+
+    #[test]
+    fn insert_links_reparse_to_the_entered_value_and_escape_literal_bangs() {
+        for url in [
+            "https://example.org/考察(一)?x=1&copy;=2",
+            "http://localhost:3000/",
+            "mailto:me@example.org",
+            "./水 文(1).md#日期",
+            "#观测-1",
+            "docs/a%20b.md",
+            "a/b|c",
+        ] {
+            let mut d = doc("🙂!鸟群。");
+            let mut draft = LinkDraft::open(&mut d, 2..4).unwrap();
+            assert!(!draft.existing());
+            assert_eq!(draft.label, "鸟群");
+            draft.destination = url.to_owned();
+            let next = draft.apply(&mut d, false).unwrap();
+            assert!(d.content.starts_with("🙂\\![鸟群]("));
+            assert_eq!(d.content.chars().nth(next.start), Some('。'));
+            assert_eq!(LinkDraft::open(&mut d, 5..5).unwrap().destination, url);
+            d.undo().unwrap();
+            assert_eq!(d.content, "🙂!鸟群。");
+        }
+    }
+
+    #[test]
+    fn address_and_escaped_output_limits_never_commit_a_truncated_link() {
+        let mut d = doc("原文");
+        let mut draft = LinkDraft::open(&mut d, 0..2).unwrap();
+        for url in [
+            "a".repeat(LinkDraft::FIELD_LIMIT),
+            "路径|".repeat(MAX_BYTES / 7 - 1),
+        ] {
+            draft.destination = url;
+            assert_eq!(draft.apply(&mut d, false), Err(TOO_LONG));
+            assert_eq!(d.content, "原文");
+        }
+    }
+
+    #[test]
+    fn links_can_start_on_blank_lines_but_never_in_definitions_or_open_fences() {
+        for (source, at) in [
+            ("正文\n", 3),
+            ("正文\n\n标题", 3),
+            ("\n", 1),
+            ("文字\r\n", 4),
+        ] {
+            let mut d = doc(source);
+            let mut a = LinkDraft::open(&mut d, at..at).unwrap();
+            a.label = "路".into();
+            a.destination = "路径.md".into();
+            a.apply(&mut d, false).unwrap();
+            let mut expected = source.to_owned();
+            expected.insert_str(char_to_byte(source, at), "[路](路径.md)");
+            assert_eq!(d.content, expected);
+            d.undo().unwrap();
+            assert_eq!(d.content, source);
+        }
+        for (source, at) in [("[a]: old.md", 6), ("~~~\n文\n", 6), ("    code", 5)] {
+            let mut d = doc(source);
+            if let Ok(mut draft) = LinkDraft::open(&mut d, at..at) {
+                draft.destination = "new.md".into();
+                assert!(draft.apply(&mut d, false).is_err(), "{source}");
+            }
+            assert_eq!(d.content, source);
+        }
+    }
+
+    #[test]
+    fn invalid_or_stale_edits_never_mutate_text_or_history() {
+        let mut d = doc("[稿](draft.md)");
+        let mut draft = LinkDraft::open(&mut d, 1..2).unwrap();
+        let before = d.snapshot_token();
+        for bad in [
+            "",
+            "  ",
+            "https://",
+            "file:///a",
+            "//site",
+            "data:text/plain,Hello",
+            "a\nb",
+            "<link>",
+            "javascript:alert(1)",
+            "mailto:",
+            "C:\\doc.md",
+        ] {
+            draft.destination = bad.to_owned();
+            assert!(draft.apply(&mut d, false).is_err(), "{bad}");
+            assert_eq!(d.snapshot_token(), before);
+        }
+        draft.destination = "draft.md".into();
+        assert_eq!(draft.apply(&mut d, false).unwrap(), 1..2);
+        assert_eq!(d.snapshot_token(), before);
+        assert!(draft.apply(&mut doc(&d.content), true).is_err());
+        d.edit(EditKind::Typing, None, |s| {
+            s.push('.');
+            None
+        });
+        d.undo().unwrap();
+        assert!(draft.apply(&mut d, true).is_err());
+        assert!(d.redo().is_some());
+    }
+
+    #[test]
+    fn references_code_images_and_crossing_selections_stay_untouched() {
+        for (source, selection) in [
+            ("[abc][r]\n\n[r]: real.md", 1..1),
+            ("<https://example.org>", 5..5),
+            ("![img](photo.png)", 3..3),
+            ("[![img](photo.png)](url)", 4..4),
+            ("`[a](b)`", 3..3),
+            ("~~~\n[x](doc)\n~~~", 6..6),
+            ("前[x](doc)", 0..3),
+            ("一\n二", 0..3),
+            ("---\ntitle: [x](a)\n---\n内容", 13..13),
+        ] {
+            let mut d = doc(source);
+            assert!(LinkDraft::open(&mut d, selection).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn prefers_right_link_at_shared_boundary_and_handles_empty_documents() {
+        let mut d = doc("[a](b)[c](d)");
+        assert_eq!(LinkDraft::open(&mut d, 6..6).unwrap().label, "c");
+        let mut d = doc("");
+        let mut draft = LinkDraft::open(&mut d, 0..0).unwrap();
+        draft.destination = "https://example.org".into();
+        draft.apply(&mut d, false).unwrap();
+        assert_eq!(d.content, "[https://example.org](https://example.org)");
+    }
+}

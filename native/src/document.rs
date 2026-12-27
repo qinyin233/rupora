@@ -417,6 +417,11 @@ impl Document {
         self.block_index.blocks()
     }
 
+    pub(crate) fn heading_anchors(&mut self) -> Vec<crate::markdown::HeadingAnchor> {
+        self.refresh_block_index();
+        self.block_index.anchors(&self.analysis)
+    }
+
     /// Refreshes structure, then borrows one consistent set of rendering inputs.
     pub(crate) fn render_view(&mut self) -> DocumentRenderView<'_> {
         self.refresh_block_index();
@@ -2619,6 +2624,36 @@ mod tests {
 
         trim_history_to_budget(&mut document.undo_history, 10, 1);
         assert!(document.undo_history.is_empty());
+    }
+
+    #[test]
+    fn indexed_anchors_preserve_explicit_ids_during_deferred_edits_and_undo() {
+        let mut d = Document::untitled(1);
+        for (edits, source) in [
+            "---\ntitle: test\n---\n# 鸟\n\n## 鸟\n\n> ### 另一个 {#鸟-1}\n\n早晨",
+            "---\ntitle: test\n---\n# 鸟\n\n## 鸟\n\n> ### 另一个 {#鸟-1}\n\n早晨有雾",
+            "# [鸟][id] {#custom}\n\n鸟\n===\n\n# 鸟\n\n[id]: doc.md",
+            "没有标题",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            d.edit(EditKind::Typing, None, |s| {
+                *s = source.to_owned();
+                None
+            });
+            let expected = crate::markdown::heading_anchors(source);
+            assert_eq!(d.heading_anchors(), expected);
+            assert!(d.derived_state_is_stale());
+            if edits % 2 == 1 {
+                d.refresh_derived_state();
+                assert_eq!(d.heading_anchors(), expected);
+            }
+        }
+        while d.undo().is_some() {
+            let expected = crate::markdown::heading_anchors(&d.content);
+            assert_eq!(d.heading_anchors(), expected);
+        }
     }
 
     #[test]

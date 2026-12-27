@@ -5,6 +5,8 @@ mod export_tests;
 mod image_tests;
 #[path = "app/library_tests.rs"]
 mod library_tests;
+#[path = "app/link_tests.rs"]
+mod link_tests;
 #[path = "app/location_tests.rs"]
 mod location_tests;
 #[path = "app/opening_tests.rs"]

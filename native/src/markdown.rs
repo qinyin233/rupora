@@ -80,6 +80,8 @@ pub struct BlockIndex {
     // A full parse replaces this list, even when the new document has no
     // headings. An isolated paragraph edit cannot change headings or lines.
     pending_headings: Option<Vec<Heading>>,
+    // Only headings with an explicit {#id} allocate an entry.
+    explicit_ids: Vec<(usize, String)>,
 }
 
 impl BlockIndex {
@@ -88,7 +90,8 @@ impl BlockIndex {
         let mut previous_start = 0usize;
         let mut line = 1usize;
         let mut headings = Vec::new();
-        let (ranges, references) = block_ranges(source, &mut headings);
+        let mut explicit_ids = Vec::new();
+        let (ranges, references) = block_ranges(source, &mut headings, &mut explicit_ids);
         let blocks = ranges
             .into_iter()
             .map(|range| {
@@ -108,6 +111,7 @@ impl BlockIndex {
             blocks,
             next_id,
             pending_headings: Some(headings),
+            explicit_ids,
         }
     }
 
@@ -129,6 +133,22 @@ impl BlockIndex {
         *current = MarkdownAnalysis::from_headings(&self.source, headings);
     }
 
+    /// Use the current block pass even while publishing statistics is deferred.
+    pub(crate) fn anchors(&self, analysis: &MarkdownAnalysis) -> Vec<HeadingAnchor> {
+        let headings = self.pending_headings.as_ref().unwrap_or(&analysis.headings);
+        let mut explicit = self.explicit_ids.iter().peekable();
+        resolve_anchors(
+            headings
+                .iter()
+                .enumerate()
+                .map(|(i, heading)| {
+                    let id = explicit.next_if(|(n, _)| *n == i).map(|(_, id)| id.clone());
+                    (heading.clone(), id)
+                })
+                .collect(),
+        )
+    }
+
     pub fn blocks(&self) -> &[MarkdownBlock] {
         &self.blocks
     }
@@ -143,7 +163,8 @@ impl BlockIndex {
         }
 
         let mut headings = Vec::new();
-        let (new_ranges, references) = block_ranges(source, &mut headings);
+        self.explicit_ids.clear();
+        let (new_ranges, references) = block_ranges(source, &mut headings, &mut self.explicit_ids);
         self.pending_headings = Some(headings);
         if self.references != references {
             self.references = references;
@@ -520,8 +541,11 @@ fn parse_headings(source: &str) -> Vec<(Heading, Option<String>)> {
 }
 
 pub fn heading_anchors(source: &str) -> Vec<HeadingAnchor> {
+    resolve_anchors(parse_headings(source))
+}
+
+fn resolve_anchors(headings: Vec<(Heading, Option<String>)>) -> Vec<HeadingAnchor> {
     let mut occurrences = HashMap::<String, usize>::new();
-    let headings = parse_headings(source);
     let reserved = headings
         .iter()
         .filter_map(|(_, id)| id.clone())
@@ -763,6 +787,7 @@ fn task_markers(source: &str) -> Vec<(Range<usize>, bool)> {
 fn block_ranges(
     source: &str,
     headings: &mut Vec<Heading>,
+    explicit_ids: &mut Vec<(usize, String)>,
 ) -> (Vec<Range<usize>>, std::sync::Arc<ReferenceDefinitions>) {
     let mut ranges = Vec::<Range<usize>>::new();
     let body_start = parse_front_matter(source).map_or(0, |front| front.body_start);
@@ -785,7 +810,10 @@ fn block_ranges(
     let mut reader = HeadingReader::default();
     for (event, range) in parser.into_offset_iter() {
         let range = range.start + body_start..range.end + body_start;
-        if let Some((heading, _)) = reader.observe(source, &event, range.start) {
+        if let Some((heading, id)) = reader.observe(source, &event, range.start) {
+            if let Some(id) = id {
+                explicit_ids.push((headings.len(), id));
+            }
             headings.push(heading);
         }
         match event {

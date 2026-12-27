@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+pub(crate) mod link;
 pub(crate) mod location;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

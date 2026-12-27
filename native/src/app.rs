@@ -46,6 +46,7 @@ use std::{
 mod exporting;
 mod find;
 mod library;
+mod links;
 mod location;
 mod opening;
 mod outline;
@@ -315,6 +316,7 @@ pub struct RuporaApp {
     command_selected: Option<usize>,
     command_focus_requested: bool,
     shortcut_draft: Option<KeyBindings>,
+    link_editor: Option<links::LinkEditor>,
     external_diff_view: Option<String>,
     table_editor: Option<TableEditorState>,
     instance_coordinator: Option<InstanceCoordinator>,
@@ -481,6 +483,7 @@ impl RuporaApp {
             command_selected: None,
             command_focus_requested: false,
             shortcut_draft: None,
+            link_editor: None,
             external_diff_view: None,
             table_editor: None,
             instance_coordinator,
@@ -659,11 +662,6 @@ impl RuporaApp {
         self.status = format!("已插入脚注 {number}");
     }
 
-    fn insert_cross_reference(&mut self, label: &str, id: &str) {
-        self.insert_text(&format!("[{label}](#{id})"), EditKind::Format);
-        self.status = format!("已插入对“{label}”的交叉引用");
-    }
-
     fn close_document(&mut self, index: usize) {
         if index >= self.session.documents().len() {
             return;
@@ -786,6 +784,7 @@ impl RuporaApp {
         self.command_palette_open
             || self.shortcut_draft.is_some()
             || self.external_diff_view.is_some()
+            || self.link_editor.is_some()
             || self.table_editor.is_some()
             || self.about_open
     }
@@ -843,6 +842,10 @@ impl RuporaApp {
         event: &egui::Event,
         document_editing: bool,
     ) -> Option<InputShortcut> {
+        // The link modal owns keyboard shortcuts, including local text undo.
+        if self.link_editor.is_some() {
+            return None;
+        }
         if document_editing
             && self.shortcut_draft.is_none()
             && let Some(command) = self.editor_input_command(event)
@@ -865,6 +868,7 @@ impl RuporaApp {
             (&bindings.next_document, AppCommand::NextDocument),
             (&bindings.quick_open, AppCommand::QuickOpen),
             (&bindings.go_to_line, AppCommand::GoToLine),
+            (&bindings.edit_link, AppCommand::EditLink),
         ]
         .into_iter()
         .find_map(|(binding, action)| {
@@ -1067,7 +1071,27 @@ impl RuporaApp {
                 .take()
                 .expect("acknowledged shell barrier");
             if !pending.remaining.is_empty() {
-                let mut suffix = ctx.input(|input| input.raw.clone());
+                let mut suffix = ctx.input_mut(|input| {
+                    // begin_pass has already accounted for every key in the
+                    // original packet. Restore the prefix's held keys before
+                    // replay, or a first Enter after a shortcut becomes a repeat.
+                    for event in pending.remaining.iter().rev() {
+                        if let egui::Event::Key {
+                            key,
+                            pressed,
+                            repeat,
+                            ..
+                        } = event
+                        {
+                            if *pressed && !repeat {
+                                input.keys_down.remove(key);
+                            } else {
+                                input.keys_down.insert(*key);
+                            }
+                        }
+                    }
+                    input.raw.clone()
+                });
                 suffix.events = pending.remaining.into();
                 self.ordered_raw_input.push_front(suffix);
             }
@@ -1142,6 +1166,7 @@ impl RuporaApp {
                 self.request_export(command)
             }
             AppCommand::EditTable => self.open_table_editor(),
+            AppCommand::EditLink => self.open_link_editor(),
             AppCommand::InsertToc => self.insert_text("[TOC]\n", EditKind::Format),
             AppCommand::InsertFootnote => self.insert_footnote(),
             AppCommand::PasteImage => self.paste_clipboard_image(),
@@ -1606,9 +1631,12 @@ impl RuporaApp {
 
     fn poll_external_changes(&mut self, ctx: &Context) {
         // The editor consumes text and IME events later in this same frame.
-        // Do not rebind it underneath a pending edit or composition. A table
-        // dialog also has an unapplied draft outside the document buffer.
-        if self.table_editor.is_some() || self.editor_surface.composing() || Self::interacting(ctx)
+        // Do not rebind it underneath a pending edit or composition. Table
+        // and link dialogs also have drafts outside the document buffer.
+        if self.table_editor.is_some()
+            || self.link_editor.is_some()
+            || self.editor_surface.composing()
+            || Self::interacting(ctx)
         {
             return;
         }
@@ -2037,7 +2065,8 @@ impl RuporaApp {
     }
 
     fn jump_to_anchor(&mut self, index: usize, anchor: &str) {
-        let target = markdown::heading_anchors(&self.session[index].content)
+        let target = self.session[index]
+            .heading_anchors()
             .into_iter()
             .find(|heading| heading.id == anchor);
         if let Some(target) = target {
@@ -2138,6 +2167,10 @@ impl eframe::App for RuporaApp {
         let focused = ctx.memory(|memory| memory.focused());
         let inline_cell = focused.is_some_and(|id| self.editor_surface.editing_table_cell(id));
         if inline_cell
+            || self
+                .link_editor
+                .as_ref()
+                .is_some_and(|editor| focused.is_some_and(|id| editor.editing_field(id)))
             || (self.command_palette_open || self.find_open || self.table_editor.is_some())
                 && focused.is_some_and(|id| {
                     id == palette::query_id()
@@ -2341,6 +2374,8 @@ impl eframe::App for RuporaApp {
         self.about_window(ui);
         let settings_open = self.shortcut_draft.is_some();
         self.shortcut_settings(ui);
+        let link_open = self.link_editor.is_some();
+        self.link_window(ui);
         self.external_diff_window(ui);
         self.table_editor_window(ui);
         self.external_change_bar(ui);
@@ -2357,13 +2392,19 @@ impl eframe::App for RuporaApp {
         // pass. Queue the cursor after drawing the disabled editor, and
         // hold subsequent keyboard input until it can accept focus again.
         if self.shortcut_draft.is_none()
+            && self.link_editor.is_none()
             && (settings_open
-                || ui.memory(|m| m.top_modal_layer() == Some(shortcuts::settings_layer())))
+                || link_open
+                || ui.memory(|m| {
+                    m.top_modal_layer().is_some_and(|layer| {
+                        layer == shortcuts::settings_layer() || layer == links::modal_layer()
+                    })
+                }))
         {
             self.refocus_editor();
             self.ordered_shell_pending = true;
             ui.ctx()
-                .request_discard("restore editor after closing shortcut settings");
+                .request_discard("restore editor after closing a modal");
             ui.ctx().request_repaint();
         }
     }
@@ -2429,6 +2470,10 @@ fn markdown_resource_destination(path: &Path, base: &Path) -> String {
     let destination = pathdiff::diff_paths(&absolute_path, &absolute_base)
         .filter(|relative| !relative.as_os_str().is_empty())
         .unwrap_or(absolute_path);
+    resource_url(&destination)
+}
+
+fn resource_url(destination: &Path) -> String {
     destination
         .to_string_lossy()
         .replace('\\', "/")

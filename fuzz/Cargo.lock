@@ -3986,6 +3986,7 @@ dependencies = [
  "unicase",
  "unicode-segmentation",
  "ureq",
+ "url",
  "usvg",
  "winresource",
 ]

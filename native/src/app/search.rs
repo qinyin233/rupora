@@ -415,14 +415,11 @@ impl RuporaApp {
                 // Reserve ↑ and ↓ for the list before TextEdit interprets
                 // them as Home and End in a single-line field.
                 let mut reveal = false;
-                if ui.memory(|m| m.has_focus(query_id())) {
-                    choose = palette::navigate(
-                        ui,
-                        state.hits.len(),
-                        &mut self.command_selected,
-                        &mut reveal,
-                    );
-                }
+                choose = palette::Navigation::take(ui, query_id()).choose(
+                    state.hits.len(),
+                    &mut self.command_selected,
+                    &mut reveal,
+                );
                 let (changed, refresh) = state.controls(self, ui, palette);
                 if state.update(self, ui.ctx(), changed, refresh) {
                     choose = None;

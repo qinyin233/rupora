@@ -91,6 +91,7 @@ tempfile = "3.27.0"
 ureq = { version = "3.3.0", default-features = false, features = ["json", "rustls"] }
 unicase = "2.9.0"
 unicode-segmentation = "1.13.3"
+url = "2.5.9"
 usvg = "0.45.1"
 
 [dev-dependencies]

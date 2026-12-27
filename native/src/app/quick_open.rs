@@ -175,6 +175,7 @@ impl RuporaApp {
                     self.editor_surface.cancel_focus_request();
                     ui.memory_mut(|memory| memory.request_focus(id));
                 }
+                let navigation = palette::Navigation::take(ui, id);
                 let response = ui.add_sized(
                     [ui.available_width(), 32.0],
                     TextEdit::singleline(&mut self.command_query)
@@ -206,7 +207,7 @@ impl RuporaApp {
                 }
                 let count = picker.items.len();
                 if response.has_focus() {
-                    choose = palette::navigate(ui, count, &mut self.command_selected, &mut reveal);
+                    choose = navigation.choose(count, &mut self.command_selected, &mut reveal);
                 }
                 ui.separator();
                 if count == 0 {
@@ -276,8 +277,41 @@ impl RuporaApp {
 }
 
 fn item_row(ui: &mut Ui, item: &Item, active: bool, palette: AppPalette) -> egui::Response {
-    let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), 46.0));
     let id = ui.make_persistent_id(("quick-file", &item.target));
+    target_row(
+        ui,
+        id,
+        TargetRow {
+            title: &item.title,
+            subtitle: &item.folder,
+            detail: &item.detail,
+            badge: item.badge,
+            icon: AppIcon::File,
+        },
+        active,
+        palette,
+    )
+}
+
+pub(super) const ROW_HEIGHT: f32 = 46.;
+
+pub(super) struct TargetRow<'a> {
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub detail: &'a str,
+    pub badge: &'a str,
+    pub icon: AppIcon,
+}
+
+/// Keyboard selection, pointer hit area and spoken description stay together.
+pub(super) fn target_row(
+    ui: &mut Ui,
+    id: egui::Id,
+    item: TargetRow<'_>,
+    active: bool,
+    palette: AppPalette,
+) -> egui::Response {
+    let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), ROW_HEIGHT));
     let response = ui.interact(rect, id, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -307,7 +341,7 @@ fn item_row(ui: &mut Ui, item: &Item, active: bool, palette: AppPalette) -> egui
                 egui::pos2(rect.left() + 18., rect.center().y),
                 Vec2::splat(19.),
             ),
-            AppIcon::File,
+            item.icon,
             color,
         );
         let badge = painter.text(
@@ -319,8 +353,8 @@ fn item_row(ui: &mut Ui, item: &Item, active: bool, palette: AppPalette) -> egui
         );
         let x = rect.left() + 36.;
         for (label, y, size, ink) in [
-            (&item.title, 13., 14., color),
-            (&item.folder, 32., 12., palette.secondary),
+            (item.title, 13., 14., color),
+            (item.subtitle, 32., 12., palette.secondary),
         ] {
             let mut job = egui::text::LayoutJob::simple_singleline(
                 label.to_owned(),
@@ -339,9 +373,9 @@ fn item_row(ui: &mut Ui, item: &Item, active: bool, palette: AppPalette) -> egui
     }
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(egui::accesskit::Role::ListBoxOption);
-        node.set_label(item.title.as_str());
+        node.set_label(item.title);
         node.set_description(format!("{} · {}", item.badge, item.detail));
         node.set_selected(active);
     });
-    response.on_hover_text(&item.detail)
+    response.on_hover_text(item.detail)
 }

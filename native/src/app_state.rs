@@ -61,6 +61,7 @@ pub(crate) struct KeyBindings {
     pub(crate) bold: String,
     pub(crate) italic: String,
     pub(crate) link: String,
+    pub(crate) edit_link: String,
 }
 
 impl Default for KeyBindings {
@@ -85,6 +86,7 @@ impl Default for KeyBindings {
             bold: "Ctrl+B".to_owned(),
             italic: "Ctrl+I".to_owned(),
             link: "Ctrl+K".to_owned(),
+            edit_link: "Ctrl+Shift+K".to_owned(),
         }
     }
 }
@@ -114,6 +116,7 @@ pub(crate) enum AppCommand {
     ExportPdf,
     Print,
     EditTable,
+    EditLink,
     InsertToc,
     InsertFootnote,
     PasteImage,
@@ -138,6 +141,7 @@ mod tests {
             serde_json::from_str(r#"{"save":"F8","find":"Ctrl+L"}"#).unwrap();
         assert_eq!(bindings.save, "F8");
         assert_eq!(bindings.go_to_line, "Ctrl+G");
+        assert_eq!(bindings.edit_link, "Ctrl+Shift+K");
         assert_eq!(bindings.workspace_search, "Ctrl+Shift+F");
         assert_eq!(bindings.find, "Ctrl+L");
         assert_eq!(bindings.close_document, "Ctrl+W");
