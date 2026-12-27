@@ -483,6 +483,64 @@ pub(crate) fn paint_action_button(
     response
 }
 
+pub(crate) struct DocumentTabLabel {
+    pub(crate) title: String,
+    pub(crate) folder: Option<String>,
+    pub(crate) shared_prefix: usize,
+}
+
+impl DocumentTabLabel {
+    pub(crate) fn full_name(&self) -> String {
+        match &self.folder {
+            Some(folder) => format!("{} · {folder}", self.title),
+            None => self.title.clone(),
+        }
+    }
+}
+
+/// Elide each line separately so a long filename never pushes the
+/// distinguishing folder out of view. Preserve both full strings for AT.
+pub(crate) fn paint_document_label(
+    ui: &Ui,
+    rect: egui::Rect,
+    title: &str,
+    name: &DocumentTabLabel,
+    selected: bool,
+    palette: AppPalette,
+) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let rect = rect.shrink2(Vec2::new(3.0, 0.0));
+    let paint = |text: &str, size, y, color, shared_prefix| {
+        let layout = |value: String| {
+            let mut job =
+                egui::text::LayoutJob::simple_singleline(value, FontId::proportional(size), color);
+            job.wrap.max_width = rect.width().max(1.);
+            job.wrap.max_rows = 1;
+            ui.fonts_mut(|fonts| fonts.layout_job(job))
+        };
+        let mut galley = layout(text.to_owned());
+        if galley.elided && shared_prefix > 0 {
+            galley = layout(format!("…{}", &text[shared_prefix..]));
+        }
+        ui.painter().galley(
+            egui::pos2(rect.left(), rect.center().y + y - galley.size().y * 0.5),
+            galley,
+            color,
+        );
+    };
+    paint(title, 13., -7.5, palette.text, 0);
+    if let Some(folder) = &name.folder {
+        let color = if selected {
+            palette.accent
+        } else {
+            palette.secondary
+        };
+        paint(folder, 11.5, 7.5, color, name.shared_prefix);
+    }
+}
+
 pub(crate) struct DocumentTabResponse {
     pub(crate) response: egui::Response,
     pub(crate) activate: bool,
@@ -491,13 +549,14 @@ pub(crate) struct DocumentTabResponse {
 
 pub(crate) fn document_tab(
     ui: &mut Ui,
-    title: &str,
+    label: &DocumentTabLabel,
     path: Option<&std::path::Path>,
     dirty: bool,
     selected: bool,
     palette: AppPalette,
     width: f32,
 ) -> DocumentTabResponse {
+    let title = label.title.as_str();
     let mut activate = false;
     let mut close = false;
     let mut reveal = false;
@@ -530,9 +589,15 @@ pub(crate) fn document_tab(
                         },
                     );
                 }
-                let response = ui
-                    .add_sized(
-                        [(width - 66.0).max(40.0), 28.0],
+                let text_width = (width - 66.0).max(40.0);
+                let response = if label.folder.is_some() {
+                    let response =
+                        ui.add_sized([text_width, 30.0], egui::Button::new("").frame(false));
+                    paint_document_label(ui, response.rect, title, label, selected, palette);
+                    response
+                } else {
+                    ui.add_sized(
+                        [text_width, 28.0],
                         egui::Button::new("")
                             .left_text(if selected {
                                 RichText::new(title).size(14.0).strong().color(palette.text)
@@ -542,16 +607,17 @@ pub(crate) fn document_tab(
                             .frame(false)
                             .truncate(),
                     )
-                    .on_hover_ui(|ui| {
-                        if let Some(path) = path {
-                            ui.label(path.display().to_string());
-                        } else {
-                            ui.label(title);
-                        }
-                        if dirty {
-                            ui.label("有未保存的修改");
-                        }
-                    });
+                }
+                .on_hover_ui(|ui| {
+                    if let Some(path) = path {
+                        ui.label(path.display().to_string());
+                    } else {
+                        ui.label(title);
+                    }
+                    if dirty {
+                        ui.label("有未保存的修改");
+                    }
+                });
                 activate = response.command_clicked();
                 reveal = response.gained_focus();
                 response.widget_info(|| {
@@ -560,9 +626,9 @@ pub(crate) fn document_tab(
                         ui.is_enabled(),
                         selected,
                         if dirty {
-                            format!("{title}，未保存")
+                            format!("{}，未保存", label.full_name())
                         } else {
-                            title.to_owned()
+                            label.full_name()
                         },
                     )
                 });
@@ -1166,7 +1232,7 @@ mod tests {
                     };
                     let _ = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                         ui.horizontal(|ui| {
-                            let tab = document_tab(ui, "An extremely long document title that must never hide the close control.md", None, dirty, selected, app_palette(false), 160.0);
+                            let tab = document_tab(ui, &DocumentTabLabel {title: "An extremely long document title that must never hide the close control.md".to_owned(), folder: None, shared_prefix:0 }, None, dirty, selected, app_palette(false), 160.0);
                             tab_rect = tab.response.rect;
                             assert!(tab_rect.width() <= 161.0, "tab grew to {}", tab_rect.width());
                             assert_eq!(tab.close, phase == 2);

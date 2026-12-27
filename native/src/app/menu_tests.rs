@@ -245,6 +245,42 @@ fn move_to(app: &mut RuporaApp, ctx: &Context, key: Key, label: &str) {
 }
 
 #[test]
+fn keyboard_selects_the_correct_same_named_document_in_a_scrolled_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.state.show_sidebar = false;
+    for _ in 0..18 {
+        app.new_document();
+    }
+    let paths = ["南区", "北区"].map(|area| {
+        let path = dir.path().join(area).join("记录").join("README.md");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, area).unwrap();
+        path
+    });
+    app.open_paths_now(paths);
+    let south = app.session.documents().len() - 2;
+    let north = south + 1;
+    app.session[north].dirty = true;
+    app.activate_document(0);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    let tree = send(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, button(&tree, "所有文稿"));
+    move_to(&mut app, &ctx, Key::End, "README.md    北区 / 记录，未保存");
+    move_to(&mut app, &ctx, Key::ArrowUp, "README.md    南区 / 记录");
+    let tree = send(&mut app, &ctx, vec![]);
+    button(&tree, "README.md    南区 / 记录");
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    send(&mut app, &ctx, vec![]);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert_eq!(app.session.active_index(), Some(south));
+    assert_eq!(app.session[south].content, "南区");
+    assert_eq!(app.session[north].content, "北区");
+    assert!(app.session[north].dirty);
+}
+
+#[test]
 fn menu_keyboard_cycles_and_runs_only_the_selected_command() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, ctx, _) = menu(dir.path(), false);

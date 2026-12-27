@@ -3306,6 +3306,90 @@ fn activating_a_format_button_does_not_type_into_the_selection() {
 }
 
 #[test]
+fn same_named_documents_show_the_distinguishing_folder_in_both_layouts() {
+    use egui::accesskit::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    let paths = ["南区", "北区"].map(|area| dir.path().join(area).join("记录").join("README.md"));
+    for path in &paths {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "正文🙂").unwrap();
+    }
+    app.open_paths(paths);
+    app.activate_document(1);
+    app.session[1].dirty = true;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx);
+    for (dark, width) in [(false, 1000.0), (true, 720.0), (true, 480.0)] {
+        app.state.dark = dark;
+        apply_theme(&ctx, dark);
+        for expanded in [true, false] {
+            app.state.show_sidebar = expanded;
+            let render = |app: &mut RuporaApp| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 560.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.sidebar(ui);
+                        app.top_bar(ui);
+                    },
+                )
+            };
+            render(&mut app);
+            let out = render(&mut app);
+            let tree = out.platform_output.accesskit_update.unwrap();
+            for (i, area) in ["南区", "北区"].into_iter().enumerate() {
+                let folder = format!("{area} / 记录");
+                let label = format!(
+                    "README.md · {folder}{}",
+                    if i == 1 { "，未保存" } else { "" }
+                );
+                let path = app.session[i].path.as_ref().unwrap().display().to_string();
+                let button = |name: &str| {
+                    tree.nodes
+                        .iter()
+                        .map(|(_, n)| n)
+                        .find(|n| n.role() == Role::Button && n.label() == Some(name))
+                };
+                if !expanded && i == 0 {
+                    assert!(button(&label).is_none());
+                    continue;
+                }
+                let tab = button(&label)
+                    .unwrap_or_else(|| panic!("missing {label} (expanded={expanded})"));
+                assert_eq!(tab.description(), Some(path.as_str()));
+                let bounds = tab.bounds().unwrap();
+                let close = button(&format!("关闭 {path}")).unwrap().bounds().unwrap();
+                assert!(bounds.x1 <= close.x0 && close.x1 <= f64::from(width));
+                assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)
+                    if t.galley.job.text==folder && t.galley.rect.translate(t.pos.to_vec2()).right() <= close.x0 as f32)));
+            }
+        }
+    }
+    app.session[1].dirty = false;
+    app.close_document(0);
+    let out = ctx.run_ui(egui::RawInput::default(), |ui| app.top_bar(ui));
+    let tree = out.platform_output.accesskit_update.unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("README.md"))
+    );
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label().is_some_and(|s| s.contains("北区 / 记录")))
+    );
+}
+
+#[test]
 fn toolbar_switches_views_and_closes_only_the_intended_document() {
     use egui::accesskit::{Role, Toggled};
     fn frame(
@@ -3442,7 +3526,7 @@ fn toolbar_switches_views_and_closes_only_the_intended_document() {
     frame(&mut app, &ctx, vec![]);
     click(&mut app, &ctx, "README.md    甲");
     assert_eq!(app.session.active().unwrap().path.as_ref(), Some(&paths[0]));
-    click(&mut app, &ctx, "README.md");
+    click(&mut app, &ctx, "README.md · 甲");
     assert!(app.state.show_sidebar);
 }
 

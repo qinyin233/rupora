@@ -2,7 +2,9 @@
 
 mod keyboard;
 mod menu;
+mod names;
 pub(super) use keyboard::MenuKeys;
+use names::document_names;
 
 use super::*;
 
@@ -51,11 +53,13 @@ impl RuporaApp {
                                 self.execute(AppCommand::Open);
                             }
                         }
-                        if let Some(document) = self.session.active() {
+                        if let Some(index) = self.session.active_index() {
+                            let document = &self.session[index];
+                            let labels = document_names(ui, self.session.documents());
                             let size = (width * 0.24).clamp(116.0, 210.0);
                             let tab = document_tab(
                                 ui,
-                                &document.title(),
+                                &labels[index],
                                 document.path.as_deref(),
                                 document.dirty,
                                 true,
@@ -65,9 +69,7 @@ impl RuporaApp {
                             if tab.activate {
                                 self.state.show_sidebar = true;
                             }
-                            if tab.close
-                                && let Some(index) = self.session.active_index()
-                            {
+                            if tab.close {
                                 self.close_document(index);
                             }
                         }
@@ -432,6 +434,7 @@ impl RuporaApp {
                     Vec2::new(ui.available_width(), 18.0),
                     egui::Sense::hover(),
                 );
+                let labels = document_names(ui, self.session.documents());
                 let mut active_clipped = false;
                 let mut activate = None;
                 let mut close = None;
@@ -460,7 +463,7 @@ impl RuporaApp {
                                     .push_id(doc.id(), |ui| {
                                         document_tab(
                                             ui,
-                                            &doc.title(),
+                                            &labels[index],
                                             doc.path.as_deref(),
                                             doc.dirty,
                                             selected,
@@ -532,11 +535,18 @@ impl RuporaApp {
                         }
                     });
                 // Use the fixed gap above the list without moving its scroll origin.
-                if active_clipped && let Some(doc) = self.session.active() {
-                    let label = if doc.dirty {
-                        format!("未保存 · {}", doc.title())
+                if active_clipped && let Some(index) = self.session.active_index() {
+                    let doc = &self.session[index];
+                    let state = if doc.dirty {
+                        "未保存"
                     } else {
-                        format!("正在编辑 · {}", doc.title())
+                        "正在编辑"
+                    };
+                    let name = &labels[index];
+                    let label = if let Some(folder) = &name.folder {
+                        format!("{state} · {folder} · {}", name.title)
+                    } else {
+                        format!("{state} · {}", name.title)
                     };
                     let text = RichText::new(label).size(12.0).color(palette.accent);
                     let response = ui.place(
@@ -569,20 +579,40 @@ impl RuporaApp {
         let mut activate = None;
         egui::Popup::menu(&response).width(248.0).show(|ui| {
             Self::compact_menu_contents(ui, "document-menu-scroll", |ui| {
+                let labels = document_names(ui, self.session.documents());
                 for (index, document) in self.session.documents().iter().enumerate() {
                     let selected = self.session.active_id() == Some(document.id());
-                    let mut label = document.title();
-                    if document.dirty {
-                        label.push_str("  •");
-                    }
+                    let name = &labels[index];
                     let path = document.path.as_deref();
-                    if let Some(folder) = path.and_then(Path::parent).and_then(Path::file_name) {
-                        label.push_str("    ");
-                        label.push_str(&folder.to_string_lossy());
-                    }
-                    let item = self
-                        .menu_keys
-                        .row(ui.add(Button::selectable(selected, label)));
+                    let button = if let Some(folder) = &name.folder {
+                        let response = ui.add_sized(
+                            [ui.available_width(), 36.0],
+                            Button::selectable(selected, ""),
+                        );
+                        let title = if document.dirty {
+                            format!("•  {}", name.title)
+                        } else {
+                            name.title.clone()
+                        };
+                        paint_document_label(ui, response.rect, &title, name, selected, palette);
+                        ui.ctx().accesskit_node_builder(response.id, |node| {
+                            let status = if document.dirty { "，未保存" } else { "" };
+                            node.set_label(format!("{}    {folder}{status}", name.title));
+                        });
+                        response
+                    } else {
+                        let mut label = name.title.clone();
+                        if document.dirty {
+                            label.push_str("  •");
+                        }
+                        if let Some(folder) = path.and_then(Path::parent).and_then(Path::file_name)
+                        {
+                            label.push_str("    ");
+                            label.push_str(&folder.to_string_lossy());
+                        }
+                        ui.add(Button::selectable(selected, label))
+                    };
+                    let item = self.menu_keys.row(button);
                     if item.command_clicked() {
                         activate = Some(index);
                         ui.close();
