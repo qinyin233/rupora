@@ -3,7 +3,7 @@
 use super::*;
 use egui::{
     Id, Response,
-    menu::{MenuState, SubMenu},
+    menu::{MenuState, SubMenu, SubMenuButton},
 };
 
 #[derive(Default)]
@@ -13,7 +13,8 @@ pub(in crate::app) struct MenuKeys {
     parent: Option<Id>,
     enter: Option<Id>,
     deferred: Option<Id>,
-    back: bool,
+    keyboard: bool,
+    pinned: Option<Id>,
     held: Option<Key>,
 }
 
@@ -37,7 +38,8 @@ impl MenuKeys {
         if !open {
             self.enter = None;
             self.deferred = None;
-            self.back = false;
+            self.keyboard = false;
+            self.pinned = None;
         }
         let menu = open && !self.rows.is_empty();
         if !menu && self.held.is_none() {
@@ -75,7 +77,11 @@ impl MenuKeys {
 
     pub(super) fn navigate(&mut self, ctx: &Context) {
         self.enter = self.deferred.take();
-        self.back = false;
+        if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed()) {
+            self.keyboard = false;
+            self.pinned = None;
+            self.enter = None;
+        }
         if self.rows.is_empty() {
             return;
         }
@@ -101,10 +107,7 @@ impl MenuKeys {
                 let current = focus.and_then(|id| rows.iter().position(|item| *item == id));
                 let n = rows.len();
                 focus = match key {
-                    Key::ArrowLeft if nested => {
-                        self.back = true;
-                        self.parent
-                    }
+                    Key::ArrowLeft if nested => self.parent,
                     Key::ArrowRight if !nested => {
                         self.enter = focus;
                         focus
@@ -128,6 +131,13 @@ impl MenuKeys {
                 false
             })
         });
+        self.keyboard |= handled || self.enter.is_some();
+        if self.keyboard {
+            self.pinned = self.enter.or_else(|| {
+                self.parent
+                    .filter(|_| focus.is_none_or(|id| !self.rows.contains(&id)))
+            });
+        }
         if handled {
             ctx.memory_mut(|m| {
                 m.move_focus(egui::FocusDirection::None);
@@ -149,22 +159,37 @@ impl RuporaApp {
     ) {
         let id = ui.next_auto_id();
         let enter = self.menu_keys.enter == Some(id);
-        if enter {
+        // A stationary pointer can reopen a submenu on every repaint, even
+        // after Left. Only the chosen group gets hover handling until the
+        // pointer moves again. Keep real buttons for keyboard and AT clicks.
+        let pinned = self.menu_keys.pinned == Some(id);
+        let keyboard = self.menu_keys.keyboard;
+        if pinned {
             let sub = SubMenu::id_from_widget_id(id);
             MenuState::mark_shown(ui.ctx(), sub);
             MenuState::from_ui(ui, |state, _| state.open_item = Some(sub));
-        } else if std::mem::take(&mut self.menu_keys.back) {
-            MenuState::from_ui(ui, |state, _| state.open_item = None);
         }
         let first = self.menu_keys.rows.len();
-        let shown = ui.menu_button(label, |ui| {
+        let group = SubMenuButton::new(label);
+        let show = |ui: &mut Ui| {
             Self::compact_menu_contents(ui, label, |ui| contents(self, ui));
             ui.is_sizing_pass()
-        });
-        let response = shown.response;
+        };
+        let (response, inner) = if keyboard && !pinned {
+            let response = ui.add(group.button);
+            let inner = if response.clicked() {
+                MenuState::from_ui(ui, |state, _| state.open_item = None);
+                group.sub_menu.show(ui, &response, show)
+            } else {
+                None
+            };
+            (response, inner)
+        } else {
+            group.ui(ui, show)
+        };
         let activated =
             response.command_clicked() && !response.clicked_by(egui::PointerButton::Primary);
-        if let Some(measuring) = shown.inner {
+        if let Some(measuring) = inner.map(|v| v.inner) {
             // egui measures a new submenu with all of its widgets disabled.
             // Request keyboard focus once, when it becomes interactive.
             if (enter || activated) && measuring {

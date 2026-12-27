@@ -346,3 +346,41 @@ fn holding_a_submenu_key_does_not_activate_the_first_command() {
         assert!(app.session[0].content.contains('峰'));
     }
 }
+
+#[test]
+fn parked_pointer_does_not_reopen_or_replace_keyboard_submenus() {
+    for key in [Key::ArrowRight, Key::Enter, Key::Space] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx, tree) = menu(dir.path(), false);
+        let pos = button(&tree, "格式 ⏵");
+        let tree = click(&mut app, &ctx, pos);
+        button(&tree, "标题 1");
+        move_to(&mut app, &ctx, Key::ArrowDown, "粗体");
+        move_to(&mut app, &ctx, Key::ArrowLeft, "格式 ⏵");
+        let tree = send(&mut app, &ctx, vec![]);
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| n.label() == Some("标题 1")),
+            "hover reopened Format"
+        );
+        move_to(&mut app, &ctx, Key::ArrowUp, "插入 ⏵");
+        move_to(&mut app, &ctx, key, "粘贴剪贴板图片");
+        move_to(&mut app, &ctx, Key::Tab, "可视化表格…");
+        let tree = send(&mut app, &ctx, vec![]);
+        button(&tree, "快速插入链接");
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("标题 1")));
+        let edit = button(&tree, "编辑与查找");
+        send(&mut app, &ctx, vec![Event::PointerMoved(edit)]);
+        for _ in 0..3 {
+            send(&mut app, &ctx, vec![]);
+        }
+        let tree = send(&mut app, &ctx, vec![]);
+        button(&tree, "撤销 ");
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label().is_some_and(|s| s.starts_with("快速插入链接")))
+        );
+        assert_eq!(app.session[0].content, "山水");
+    }
+}
