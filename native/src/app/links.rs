@@ -43,8 +43,8 @@ impl Field {
             edit.store(ui.ctx(), id);
         }
         let width = ui.available_width();
-        let response = ui
-            .add_sized(
+        let response = fields::edit(ui, id, value, |ui, value| {
+            ui.add_sized(
                 [width, 34.],
                 TextEdit::singleline(value)
                     .id(id)
@@ -55,7 +55,8 @@ impl Field {
                     .return_key(None)
                     .hint_text(hint),
             )
-            .reveal_on_focus();
+            .reveal_on_focus()
+        });
         if opening && self == Self::Address {
             response.request_focus();
         }
@@ -205,11 +206,14 @@ impl LinkEditor {
             self.error.or_else(|| self.draft.validate().err())
         };
         let empty = self.draft.destination.trim().is_empty();
-        let notice = error
-            .filter(|_| !empty || stale || self.error.is_some())
-            .or(self
-                .close_requested
-                .then_some("请先应用或取消链接编辑，再退出"));
+        let composing = fields::busy(ui.ctx());
+        let notice = composing
+            .then_some("请先确认输入法候选字，或按 Esc 取消输入")
+            .or(error
+                .filter(|_| !empty || stale || self.error.is_some())
+                .or(self
+                    .close_requested
+                    .then_some("请先应用或取消链接编辑，再退出")));
         let hint = if existing {
             "移除链接会保留原来的显示文字"
         } else {
@@ -228,6 +232,7 @@ impl LinkEditor {
         if ui.memory(|m| m.focused().is_some_and(|id| self.editing_field(id)))
             && confirm_pressed(ui)
             && !stale
+            && !composing
         {
             if error.is_some() {
                 self.error = error;
@@ -240,7 +245,7 @@ impl LinkEditor {
             if existing
                 && ui
                     .add_enabled(
-                        !stale,
+                        !stale && !composing,
                         Button::new(RichText::new("移除链接").color(palette.accent))
                             .frame(false)
                             .min_size(Vec2::new(72., 32.)),
@@ -253,7 +258,7 @@ impl LinkEditor {
                 let label = if existing { "应用" } else { "插入" };
                 if ui
                     .add_enabled(
-                        error.is_none(),
+                        error.is_none() && !composing,
                         Button::new(RichText::new(label).strong().color(palette.surface))
                             .fill(palette.accent)
                             .min_size(Vec2::new(72., 32.)),

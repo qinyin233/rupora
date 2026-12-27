@@ -172,16 +172,18 @@ impl Picker {
             ui.memory_mut(|m| m.request_focus(id));
         }
         let navigation = palette::Navigation::take(ui, id);
-        let response = ui.add_sized(
-            [ui.available_width(), 34.],
-            TextEdit::singleline(&mut self.query)
-                .id(id)
-                .hint_text(hint)
-                .return_key(None)
-                .char_limit(256)
-                .background_color(palette.code_bg)
-                .margin(Margin::symmetric(10, 6)),
-        );
+        let response = fields::edit(ui, id, &mut self.query, |ui, value| {
+            ui.add_sized(
+                [ui.available_width(), 34.],
+                TextEdit::singleline(value)
+                    .id(id)
+                    .hint_text(hint)
+                    .return_key(None)
+                    .char_limit(256)
+                    .background_color(palette.code_bg)
+                    .margin(Margin::symmetric(10, 6)),
+            )
+        });
         crate::editor_buffer::set_accessible_label(ui.ctx(), id, hint);
         if opening {
             response.request_focus();

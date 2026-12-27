@@ -19,7 +19,6 @@ pub(super) struct Sheet {
     active: Cell,
     reveal: bool,
     offset: Vec2,
-    composing: bool,
 }
 
 impl Sheet {
@@ -30,7 +29,6 @@ impl Sheet {
             active: Cell { row, col },
             reveal: true,
             offset: Vec2::ZERO,
-            composing: false,
         }
     }
 
@@ -62,20 +60,17 @@ impl Sheet {
         apply: &mut bool,
     ) -> Option<Cell> {
         if !ui.memory(|m| m.has_focus(self.id(self.active))) {
-            self.composing = false;
             return None;
         }
         let Cell { row, col } = self.active;
         let mut next = None;
+        let composing = fields::busy(ui.ctx());
         ui.input_mut(|input| {
-            let mut ime = self.composing;
-            for event in &input.events {
-                if let egui::Event::Ime(action) = event {
-                    ime = true;
-                    self.composing =
-                        matches!(action,egui::ImeEvent::Preedit{text,..} if !text.is_empty());
-                }
-            }
+            let ime = composing
+                || input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Ime(_)));
             input.events.retain(|event| {
                 let egui::Event::Key {
                     key,
@@ -301,14 +296,16 @@ impl Sheet {
             ui.painter()
                 .rect_filled(rect.shrink(1.5), 4., palette.surface);
         }
-        let field = TextEdit::singleline(text)
-            .id(id)
-            .font(egui::FontId::proportional(14.5))
-            .return_key(None)
-            .desired_width(rect.width() - 12.)
-            .vertical_align(Align::Center)
-            .frame(egui::Frame::new().inner_margin(Margin::symmetric(8, 6)));
-        let response = ui.place(rect.shrink(2.), field);
+        let response = fields::edit(ui, id, text, |ui, text| {
+            let field = TextEdit::singleline(text)
+                .id(id)
+                .font(egui::FontId::proportional(14.5))
+                .return_key(None)
+                .desired_width(rect.width() - 12.)
+                .vertical_align(Align::Center)
+                .frame(egui::Frame::new().inner_margin(Margin::symmetric(8, 6)));
+            ui.place(rect.shrink(2.), field)
+        });
         if self.reveal
             && self.active == cell
             && response.enabled()

@@ -184,15 +184,17 @@ impl WorkspaceSearch {
         let (response, changed, refresh) = ui
             .horizontal(|ui| {
                 let width = ui.available_width() - 2. * ui.spacing().item_spacing.x - 64.;
-                let field = ui.add_sized(
-                    [width, 32.],
-                    TextEdit::singleline(&mut app.command_query)
-                        .id(id)
-                        .desired_width(width - 12.)
-                        .char_limit(MAX_QUERY + 1)
-                        .return_key(None)
-                        .hint_text("搜索正文"),
-                );
+                let field = fields::edit(ui, id, &mut app.command_query, |ui, value| {
+                    ui.add_sized(
+                        [width, 32.],
+                        TextEdit::singleline(value)
+                            .id(id)
+                            .desired_width(width - 12.)
+                            .char_limit(MAX_QUERY + 1)
+                            .return_key(None)
+                            .hint_text("搜索正文"),
+                    )
+                });
                 crate::editor_buffer::set_accessible_label(ui.ctx(), id, "搜索正文");
                 if opening {
                     field.request_focus();

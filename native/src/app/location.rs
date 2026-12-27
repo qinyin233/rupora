@@ -167,14 +167,16 @@ impl RuporaApp {
                 if opening {
                     ui.memory_mut(|memory| memory.request_focus(id));
                 }
-                let response = ui.add_sized(
-                    [ui.available_width(), 32.],
-                    TextEdit::singleline(&mut self.command_query)
-                        .id(id)
-                        .return_key(None)
-                        .char_limit(64)
-                        .hint_text("输入行号，如 42 或 42:8"),
-                );
+                let response = fields::edit(ui, id, &mut self.command_query, |ui, value| {
+                    ui.add_sized(
+                        [ui.available_width(), 32.],
+                        TextEdit::singleline(value)
+                            .id(id)
+                            .return_key(None)
+                            .char_limit(64)
+                            .hint_text("输入行号，如 42 或 42:8"),
+                    )
+                });
                 if opening {
                     response.request_focus();
                 }
@@ -225,7 +227,7 @@ impl RuporaApp {
                             "转到"
                         };
                         let go = ui.add_enabled(
-                            valid,
+                            valid && !fields::busy(ui.ctx()),
                             Button::new(RichText::new(action).color(palette.accent))
                                 .fill(palette.accent_soft)
                                 .min_size(egui::vec2(78., 30.))

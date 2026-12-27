@@ -264,13 +264,15 @@ impl RuporaApp {
             )));
             state.store(ui.ctx(), field.id());
         }
-        let response = ui.add_sized(
-            [width, 30.0],
-            TextEdit::singleline(value)
-                .id(field.id())
-                .hint_text(hint)
-                .return_key(None),
-        );
+        let response = fields::edit(ui, field.id(), value, |ui, value| {
+            ui.add_sized(
+                [width, 30.0],
+                TextEdit::singleline(value)
+                    .id(field.id())
+                    .hint_text(hint)
+                    .return_key(None),
+            )
+        });
         // Allocating the field can surrender the focus we just requested
         // when the same pointer click opened the bar from the toolbar.
         if focus && response.enabled() {
@@ -331,7 +333,7 @@ impl RuporaApp {
                     ] {
                         if ui
                             .add_enabled(
-                                !self.find_query.is_empty(),
+                                !self.find_query.is_empty() && !fields::busy(ui.ctx()),
                                 icon_button_widget(icon, false, palette),
                             )
                             .on_hover_text(label)
@@ -357,7 +359,7 @@ impl RuporaApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("替换").size(13.0));
                     let replacement = self.find_field(ui, FindField::Replacement, field_width);
-                    let can_replace = !self.find_query.is_empty();
+                    let can_replace = !self.find_query.is_empty() && !fields::busy(ui.ctx());
                     if ui
                         .add_enabled(
                             can_replace,

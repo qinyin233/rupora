@@ -200,13 +200,15 @@ impl RuporaApp {
             .show(root.ctx(), |ui| {
                 let id = query_id();
                 let navigation = Navigation::take(ui, id);
-                let response = ui.add_sized(
-                    [ui.available_width(), 30.0],
-                    TextEdit::singleline(&mut self.command_query)
-                        .id(id)
-                        .return_key(None)
-                        .hint_text("搜索命令，例如：全部保存、阅读、粗体"),
-                );
+                let response = fields::edit(ui, id, &mut self.command_query, |ui, value| {
+                    ui.add_sized(
+                        [ui.available_width(), 30.0],
+                        TextEdit::singleline(value)
+                            .id(id)
+                            .return_key(None)
+                            .hint_text("搜索命令，例如：全部保存、阅读、粗体"),
+                    )
+                });
                 crate::editor_buffer::set_accessible_label(ui.ctx(), id, "搜索命令");
                 let opening = std::mem::take(&mut self.command_focus_requested);
                 if opening {

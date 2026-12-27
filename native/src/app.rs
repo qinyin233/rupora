@@ -45,6 +45,7 @@ use std::{
 
 mod codecs;
 mod exporting;
+mod fields;
 mod find;
 mod library;
 mod links;
@@ -2322,6 +2323,7 @@ impl eframe::App for RuporaApp {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
         }
+        fields::begin_pass(ctx);
         self.handle_shortcuts(ctx);
         if self.ordered_input_pass.is_some() {
             return;

@@ -218,6 +218,7 @@ impl RuporaApp {
                     state
                         .sheet
                         .show(ui, &mut state.table, grid_height, palette, &mut apply);
+                let can_apply = !stale && !fields::busy(ui.ctx());
                 ui.add_space(1.);
                 ui.horizontal(|ui| {
                     if let Some(request) = state.closing {
@@ -230,7 +231,7 @@ impl RuporaApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if exit
                                 && ui
-                                    .add_enabled(!stale, Button::new("应用后退出"))
+                                    .add_enabled(can_apply, Button::new("应用后退出"))
                                     .command_clicked()
                             {
                                 apply = true;
@@ -273,7 +274,7 @@ impl RuporaApp {
                                 .fill(palette.accent)
                                 .min_size(Vec2::new(104., 32.));
                         if ui
-                            .add_enabled(!stale, apply_button)
+                            .add_enabled(can_apply, apply_button)
                             .on_hover_text("Ctrl / ⌘ + Enter")
                             .command_clicked()
                         {
@@ -291,7 +292,7 @@ impl RuporaApp {
         if copied {
             self.status = "已复制表格 Markdown".to_owned();
         }
-        if apply && !stale {
+        if apply && !stale && !fields::busy(root.ctx()) {
             self.apply_table_editor();
         } else if discard {
             self.table_editor = None;

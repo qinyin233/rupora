@@ -3,6 +3,8 @@
 mod codec_tests;
 #[path = "app/export_tests.rs"]
 mod export_tests;
+#[path = "app/field_tests.rs"]
+mod field_tests;
 #[path = "app/focus_tests.rs"]
 mod focus_tests;
 #[path = "app/image_tests.rs"]

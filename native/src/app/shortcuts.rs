@@ -248,11 +248,15 @@ impl RuporaApp {
                                     Layout::left_to_right(Align::Center),
                                     |ui| ui.label(label),
                                 );
-                                let edit = TextEdit::singleline(value)
-                                    .char_limit(40)
-                                    .margin(Margin::symmetric(8, 5))
-                                    .background_color(palette.code_bg);
-                                let response = ui.add_sized([270.0, 30.0], edit).reveal_on_focus();
+                                let id = settings_id().with(label);
+                                let response = fields::edit(ui, id, value, |ui, value| {
+                                    let edit = TextEdit::singleline(value)
+                                        .id(id)
+                                        .char_limit(40)
+                                        .margin(Margin::symmetric(8, 5))
+                                        .background_color(palette.code_bg);
+                                    ui.add_sized([270.0, 30.0], edit).reveal_on_focus()
+                                });
                                 crate::editor_buffer::set_accessible_label(
                                     ui.ctx(),
                                     response.id,
@@ -274,7 +278,7 @@ impl RuporaApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add_enabled(
-                                error.is_none(),
+                                error.is_none() && !fields::busy(ui.ctx()),
                                 Button::new("应用").fill(palette.accent_soft),
                             )
                             .command_clicked()

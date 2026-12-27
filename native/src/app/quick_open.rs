@@ -176,14 +176,16 @@ impl RuporaApp {
                     ui.memory_mut(|memory| memory.request_focus(id));
                 }
                 let navigation = palette::Navigation::take(ui, id);
-                let response = ui.add_sized(
-                    [ui.available_width(), 32.0],
-                    TextEdit::singleline(&mut self.command_query)
-                        .id(id)
-                        .char_limit(1024)
-                        .return_key(None)
-                        .hint_text("输入文件名或目录，空格分隔关键词"),
-                );
+                let response = fields::edit(ui, id, &mut self.command_query, |ui, value| {
+                    ui.add_sized(
+                        [ui.available_width(), 32.0],
+                        TextEdit::singleline(value)
+                            .id(id)
+                            .char_limit(1024)
+                            .return_key(None)
+                            .hint_text("输入文件名或目录，空格分隔关键词"),
+                    )
+                });
                 crate::editor_buffer::set_accessible_label(ui.ctx(), id, "搜索文稿和文件");
                 if opening {
                     // An egui window can start with an invisible sizing pass.
