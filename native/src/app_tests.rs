@@ -3064,14 +3064,12 @@ fn workspace_keeps_one_document_identity_and_one_switch_per_view() {
                 .count(),
             1
         );
-        let descriptions = buttons
-            .iter()
-            .filter(|node| node.label() == Some("README.md"))
-            .filter_map(|node| node.description())
-            .collect::<Vec<_>>();
-        assert_eq!(descriptions.len(), recent.len());
-        for file in recent {
-            assert!(descriptions.contains(&file.to_string_lossy().as_ref()));
+        for (folder, file) in ["甲", "乙"].into_iter().zip(recent) {
+            let recent_file = button(&format!("README.md · {folder}"));
+            assert_eq!(
+                recent_file.description(),
+                Some(file.to_string_lossy().as_ref())
+            );
         }
         let active = button(&format!("{title}，未保存")).bounds().unwrap();
         let close = button(&format!("关闭 {}", path.display()))

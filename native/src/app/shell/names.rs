@@ -1,46 +1,83 @@
-//! Distinguish same-named open documents without repeating full paths.
+//! Distinguish same-named open and recent documents with short folder hints.
 use super::*;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
+#[derive(Default)]
+pub(super) struct ShelfNames {
+    pub(super) open: Vec<DocumentTabLabel>,
+    pub(super) recent: Vec<(PathBuf, DocumentTabLabel)>,
+}
+
 #[derive(Clone, Default)]
 struct CachedNames {
     documents: Vec<(u64, Option<PathBuf>)>,
-    names: Arc<[DocumentTabLabel]>,
+    history: Vec<PathBuf>,
+    names: Arc<ShelfNames>,
 }
 
-pub(super) fn document_names(ui: &Ui, docs: &[Document]) -> Arc<[DocumentTabLabel]> {
-    // Typing, switching tabs and repainting do not change a tab's name.
-    // Recompute on membership changes, reordering and Save As.
+pub(super) fn document_names(ui: &Ui, docs: &[Document], history: &[PathBuf]) -> Arc<ShelfNames> {
+    // Typing and repainting do not change names. Invalidate on open, close,
+    // reorder, Save As or an update to the recent list.
     ui.data_mut(|data| {
         let cache =
             data.get_temp_mut_or_default::<CachedNames>(egui::Id::new("open-document-labels"));
-        if !cache
-            .documents
-            .iter()
-            .map(|(id, path)| (*id, path.as_ref()))
-            .eq(docs.iter().map(|doc| (doc.id(), doc.path.as_ref())))
+        if cache.history != history
+            || !cache
+                .documents
+                .iter()
+                .map(|(id, path)| (*id, path.as_ref()))
+                .eq(docs.iter().map(|doc| (doc.id(), doc.path.as_ref())))
         {
             cache.documents = docs
                 .iter()
                 .map(|doc| (doc.id(), doc.path.clone()))
                 .collect();
-            cache.names = labels(docs).into();
+            cache.history = history.to_vec();
+            let open = labels(docs);
+            let recent = recent_labels(docs, history);
+            cache.names = Arc::new(ShelfNames { open, recent });
         }
         cache.names.clone()
     })
 }
 
-fn folders(doc: &Document) -> impl Iterator<Item = std::path::Component<'_>> {
-    doc.path
-        .as_deref()
-        .and_then(Path::parent)
+fn recent_labels(docs: &[Document], history: &[PathBuf]) -> Vec<(PathBuf, DocumentTabLabel)> {
+    let recent: Vec<_> = history
+        .iter()
+        .filter(|path| !docs.iter().any(|doc| doc.path.as_ref() == Some(*path)))
+        .take(6)
+        .map(PathBuf::as_path)
+        .collect();
+    if recent.is_empty() {
+        return Vec::new();
+    }
+    // Keep recent rows distinct even if their namesake is already open.
+    // Closing the last duplicate tab should still simplify the open tab.
+    let open = docs
+        .iter()
+        .filter_map(|doc| doc.path.as_deref())
+        .filter(|path| recent.iter().any(|r| r.file_name() == path.file_name()));
+    let paths = recent.iter().copied().chain(open);
+    let names = labels_for_paths(paths.map(|path| {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        (name.to_string_lossy().into_owned(), Some(path))
+    }));
+    recent
+        .into_iter()
+        .map(Path::to_path_buf)
+        .zip(names)
+        .collect()
+}
+
+fn folders(path: Option<&Path>) -> impl Iterator<Item = std::path::Component<'_>> {
+    path.and_then(Path::parent)
         .into_iter()
         .flat_map(|parent| parent.components().rev())
 }
 
-fn folder_hint(doc: &Document, depth: usize) -> String {
-    let Some(parent) = doc.path.as_deref().and_then(Path::parent) else {
+fn folder_hint(path: Option<&Path>, depth: usize) -> String {
+    let Some(parent) = path.and_then(Path::parent) else {
         return "尚未保存到磁盘".to_owned();
     };
     let Some(base) = parent.ancestors().nth(depth) else {
@@ -55,23 +92,29 @@ fn folder_hint(doc: &Document, depth: usize) -> String {
 }
 
 fn labels(docs: &[Document]) -> Vec<DocumentTabLabel> {
-    let titles: Vec<_> = docs.iter().map(Document::title).collect();
-    let mut order: Vec<_> = (0..docs.len()).collect();
+    labels_for_paths(docs.iter().map(|doc| (doc.title(), doc.path.as_deref())))
+}
+
+fn labels_for_paths<'a>(
+    entries: impl Iterator<Item = (String, Option<&'a Path>)>,
+) -> Vec<DocumentTabLabel> {
+    let (titles, paths): (Vec<_>, Vec<_>) = entries.unzip();
+    let mut order: Vec<_> = (0..paths.len()).collect();
     // In reverse directory order, the longest common suffix for any
     // document is shared with one of its two immediate neighbors.
     order.sort_unstable_by(|&a, &b| {
         titles[a]
             .cmp(&titles[b])
-            .then_with(|| folders(&docs[a]).cmp(folders(&docs[b])))
+            .then_with(|| folders(paths[a]).cmp(folders(paths[b])))
     });
-    let mut depths = vec![0; docs.len()];
+    let mut depths = vec![0; paths.len()];
     for pair in order.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if titles[a] != titles[b] {
             continue;
         }
-        let common = folders(&docs[a])
-            .zip(folders(&docs[b]))
+        let common = folders(paths[a])
+            .zip(folders(paths[b]))
             .take_while(|(x, y)| x == y)
             .count();
         depths[a] = depths[a].max(common + 1);
@@ -82,7 +125,7 @@ fn labels(docs: &[Document]) -> Vec<DocumentTabLabel> {
         .enumerate()
         .map(|(i, title)| DocumentTabLabel {
             title,
-            folder: (depths[i] > 0).then(|| folder_hint(&docs[i], depths[i])),
+            folder: (depths[i] > 0).then(|| folder_hint(paths[i], depths[i])),
             shared_prefix: 0,
         })
         .collect();
@@ -131,17 +174,53 @@ mod tests {
         docs[1].path = Some("乙/记录.md".into());
         let ctx = Context::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let before = document_names(ui, &docs);
-            assert_eq!(before[0].full_name(), "记录.md · 甲");
+            let before = document_names(ui, &docs, &[]);
+            assert_eq!(before.open[0].full_name(), "记录.md · 甲");
             docs[0].content.push('字');
             docs[0].update_after_edit();
-            assert!(Arc::ptr_eq(&before, &document_names(ui, &docs)));
+            assert!(Arc::ptr_eq(&before, &document_names(ui, &docs, &[])));
             docs[1].path = Some("乙/日记.md".into());
-            let after = document_names(ui, &docs);
-            assert_eq!(after[0].full_name(), "记录.md");
-            assert_eq!(after[1].full_name(), "日记.md");
+            let after = document_names(ui, &docs, &[]);
+            assert_eq!(after.open[0].full_name(), "记录.md");
+            assert_eq!(after.open[1].full_name(), "日记.md");
             docs.swap(0, 1);
-            assert_eq!(document_names(ui, &docs)[0].full_name(), "日记.md");
+            assert_eq!(
+                document_names(ui, &docs, &[]).open[0].full_name(),
+                "日记.md"
+            );
+        });
+    }
+
+    #[test]
+    fn recent_list_skips_open_paths_and_reacts_to_reordering_without_edits() {
+        let mut doc = Document::untitled(1);
+        doc.path = Some("南区/记录/README.md".into());
+        let mut history: Vec<PathBuf> = [
+            "南区/记录/README.md",
+            "北区/记录/README.md",
+            "日志.md",
+            "1.md",
+            "2.md",
+            "3.md",
+            "4.md",
+            "5.md",
+        ]
+        .map(Into::into)
+        .into();
+        let ctx = Context::default();
+        let docs = [doc];
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let first = document_names(ui, &docs, &history);
+            assert_eq!(first.open[0].full_name(), "README.md");
+            assert_eq!(first.recent.len(), 6);
+            assert_eq!(first.recent[0].1.full_name(), "README.md · 北区 / 记录");
+            assert_eq!(first.recent[5].0, history[6]);
+            history.swap(1, 7);
+            let next = document_names(ui, &docs, &history);
+            assert_eq!(next.recent[0].0, history[1]);
+            assert_eq!(next.recent[0].1.full_name(), "5.md");
+            assert!(Arc::ptr_eq(&next, &document_names(ui, &docs, &history)));
+            history.swap(1, 7);
         });
     }
 

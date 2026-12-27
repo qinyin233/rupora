@@ -413,16 +413,14 @@ pub(crate) fn app_action_button(
     paint_action_button(ui, response, icon, label, selected, palette)
 }
 
-pub(crate) fn paint_action_button(
+fn paint_action_surface(
     ui: &Ui,
-    response: egui::Response,
+    response: &egui::Response,
     icon: AppIcon,
-    label: &str,
     selected: bool,
     palette: AppPalette,
-) -> egui::Response {
+) -> Color32 {
     let rect = response.rect;
-    let width = rect.width();
     let enabled = ui.is_enabled();
     let fill = if enabled && (selected || response.is_pointer_button_down_on()) {
         palette.accent_soft
@@ -456,6 +454,41 @@ pub(crate) fn paint_action_button(
         icon,
         color,
     );
+    color
+}
+
+pub(crate) fn recent_file_button(
+    ui: &mut Ui,
+    name: &DocumentTabLabel,
+    palette: AppPalette,
+) -> egui::Response {
+    let width = ui.available_width();
+    if name.folder.is_none() {
+        return app_action_button(ui, AppIcon::File, &name.title, false, palette, width);
+    }
+    let (mut rect, response) = ui.allocate_exact_size(Vec2::new(width, 38.), egui::Sense::click());
+    paint_action_surface(ui, &response, AppIcon::File, false, palette);
+    rect.min.x += 32.;
+    rect.max.x -= 4.;
+    paint_document_label(ui, rect, &name.title, name, false, palette);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name.full_name())
+    });
+    response
+}
+
+pub(crate) fn paint_action_button(
+    ui: &Ui,
+    response: egui::Response,
+    icon: AppIcon,
+    label: &str,
+    selected: bool,
+    palette: AppPalette,
+) -> egui::Response {
+    let rect = response.rect;
+    let width = rect.width();
+    let enabled = ui.is_enabled();
+    let color = paint_action_surface(ui, &response, icon, selected, palette);
     let mut job = egui::text::LayoutJob::simple_singleline(
         label.to_owned(),
         FontId::proportional(13.0),

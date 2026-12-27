@@ -269,8 +269,22 @@ fn keyboard_selects_the_correct_same_named_document_in_a_scrolled_menu() {
     click(&mut app, &ctx, button(&tree, "所有文稿"));
     move_to(&mut app, &ctx, Key::End, "README.md    北区 / 记录，未保存");
     move_to(&mut app, &ctx, Key::ArrowUp, "README.md    南区 / 记录");
-    let tree = send(&mut app, &ctx, vec![]);
-    button(&tree, "README.md    南区 / 记录");
+    let output = editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820., 560.));
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let focused = button(&tree, "README.md    南区 / 记录");
+    let current = button(&tree, "README.md    北区 / 记录，未保存");
+    // Popups fade in, so the accent's alpha can change between frames.
+    let outlined = |pos| {
+        output.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r)
+                if r.rect.contains(pos)
+                && r.rect.height() <= 36.0
+                && r.stroke.color.a() != 0
+                && r.stroke.width >= 1.0)
+        })
+    };
+    assert!(outlined(focused));
+    assert!(!outlined(current));
     send(&mut app, &ctx, vec![pressed(Key::Enter)]);
     send(&mut app, &ctx, vec![]);
     assert!(!egui::Popup::is_any_open(&ctx));
@@ -418,5 +432,55 @@ fn parked_pointer_does_not_reopen_or_replace_keyboard_submenus() {
                 .any(|(_, n)| n.label().is_some_and(|s| s.starts_with("快速插入链接")))
         );
         assert_eq!(app.session[0].content, "山水");
+    }
+}
+
+#[test]
+fn recent_documents_distinguish_siblings_and_keep_their_paths_when_opened() {
+    use egui::accesskit::Action;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["南区", "北区"].map(|area| {
+        let path = dir.path().join(area).join("记录").join("README.md");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, area).unwrap();
+        path
+    });
+    for dark in [false, true] {
+        let mut app = isolated_app(dir.path());
+        app.state.show_sidebar = true;
+        app.state.dark = dark;
+        app.state.recent_files = paths.to_vec();
+        let ctx = context();
+        apply_theme(&ctx, dark);
+        send(&mut app, &ctx, vec![]);
+        let tree = send(&mut app, &ctx, vec![]);
+        let south = "README.md · 南区 / 记录";
+        let north = "README.md · 北区 / 记录";
+        for (name, path) in [south, north].into_iter().zip(&paths) {
+            let id = panel_input::node(&tree, name);
+            let row = tree.nodes.iter().find(|(key, _)| *key == id).unwrap();
+            assert_eq!(row.1.description(), Some(path.to_string_lossy().as_ref()));
+        }
+        let focused = send(
+            &mut app,
+            &ctx,
+            vec![panel_input::target(&tree, north, Action::Focus)],
+        );
+        assert_eq!(focused.focus, panel_input::node(&tree, north));
+        send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+        let tree = send(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.active().unwrap().content, "北区");
+        // The remaining recent entry must still be distinct from the open one.
+        let tree = click(&mut app, &ctx, button(&tree, south));
+        assert_eq!(app.session.active().unwrap().content, "南区");
+        for name in [north, south] {
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .filter(|(_, n)| n.label() == Some(name))
+                    .count(),
+                1
+            );
+        }
     }
 }

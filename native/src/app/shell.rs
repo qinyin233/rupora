@@ -55,11 +55,15 @@ impl RuporaApp {
                         }
                         if let Some(index) = self.session.active_index() {
                             let document = &self.session[index];
-                            let labels = document_names(ui, self.session.documents());
+                            let labels = document_names(
+                                ui,
+                                self.session.documents(),
+                                &self.state.recent_files,
+                            );
                             let size = (width * 0.24).clamp(116.0, 210.0);
                             let tab = document_tab(
                                 ui,
-                                &labels[index],
+                                &labels.open[index],
                                 document.path.as_deref(),
                                 document.dirty,
                                 true,
@@ -434,7 +438,7 @@ impl RuporaApp {
                     Vec2::new(ui.available_width(), 18.0),
                     egui::Sense::hover(),
                 );
-                let labels = document_names(ui, self.session.documents());
+                let labels = document_names(ui, self.session.documents(), &self.state.recent_files);
                 let mut active_clipped = false;
                 let mut activate = None;
                 let mut close = None;
@@ -463,7 +467,7 @@ impl RuporaApp {
                                     .push_id(doc.id(), |ui| {
                                         document_tab(
                                             ui,
-                                            &labels[index],
+                                            &labels.open[index],
                                             doc.path.as_deref(),
                                             doc.dirty,
                                             selected,
@@ -492,35 +496,13 @@ impl RuporaApp {
                             ui.add_space(22.0);
                         }
                         workspace_action = self.workspace_section(ui, palette);
-                        let mut recent = self
-                            .state
-                            .recent_files
-                            .iter()
-                            .filter(|path| {
-                                !self
-                                    .session
-                                    .documents()
-                                    .iter()
-                                    .any(|open| open.path.as_ref() == Some(*path))
-                            })
-                            .take(6)
-                            .peekable();
-                        if recent.peek().is_some() {
+                        if !labels.recent.is_empty() {
                             ui.add_space(22.0);
                             library_section(ui, "最近打开", palette);
-                            for path in recent {
-                                let name = path
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy())
-                                    .unwrap_or_else(|| path.as_os_str().to_string_lossy());
-                                let recent_file = app_action_button(
-                                    ui,
-                                    AppIcon::File,
-                                    &name,
-                                    false,
-                                    palette,
-                                    ui.available_width(),
-                                );
+                            for (path, name) in &labels.recent {
+                                let recent_file = ui
+                                    .push_id(path, |ui| recent_file_button(ui, name, palette))
+                                    .inner;
                                 ui.ctx().accesskit_node_builder(recent_file.id, |node| {
                                     node.set_description(path.display().to_string());
                                 });
@@ -542,7 +524,7 @@ impl RuporaApp {
                     } else {
                         "正在编辑"
                     };
-                    let name = &labels[index];
+                    let name = &labels.open[index];
                     let label = if let Some(folder) = &name.folder {
                         format!("{state} · {folder} · {}", name.title)
                     } else {
@@ -579,10 +561,10 @@ impl RuporaApp {
         let mut activate = None;
         egui::Popup::menu(&response).width(248.0).show(|ui| {
             Self::compact_menu_contents(ui, "document-menu-scroll", |ui| {
-                let labels = document_names(ui, self.session.documents());
+                let labels = document_names(ui, self.session.documents(), &self.state.recent_files);
                 for (index, document) in self.session.documents().iter().enumerate() {
                     let selected = self.session.active_id() == Some(document.id());
-                    let name = &labels[index];
+                    let name = &labels.open[index];
                     let path = document.path.as_deref();
                     let button = if let Some(folder) = &name.folder {
                         let response = ui.add_sized(
@@ -594,7 +576,14 @@ impl RuporaApp {
                         } else {
                             name.title.clone()
                         };
-                        paint_document_label(ui, response.rect, &title, name, selected, palette);
+                        paint_document_label(
+                            ui,
+                            response.rect.shrink2(Vec2::new(4., 0.)),
+                            &title,
+                            name,
+                            selected,
+                            palette,
+                        );
                         ui.ctx().accesskit_node_builder(response.id, |node| {
                             let status = if document.dirty { "，未保存" } else { "" };
                             node.set_label(format!("{}    {folder}{status}", name.title));
@@ -613,6 +602,16 @@ impl RuporaApp {
                         ui.add(Button::selectable(selected, label))
                     };
                     let item = self.menu_keys.row(button);
+                    // Selection identifies the open document. A separate
+                    // outline shows where Enter will go during navigation.
+                    if item.has_focus() {
+                        ui.painter().rect_stroke(
+                            item.rect.shrink(1.0),
+                            4.0,
+                            egui::Stroke::new(1.5, palette.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     if item.command_clicked() {
                         activate = Some(index);
                         ui.close();
