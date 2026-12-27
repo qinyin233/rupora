@@ -417,6 +417,27 @@ pub(crate) struct HybridPointerRegion {
 }
 
 impl HybridPointerRegion {
+    /// A caret sits to the right of hidden Markdown delimiters. The far
+    /// edge of a selection instead belongs to the last visible character.
+    pub(crate) fn local_drag_range(
+        &self,
+        source: &str,
+        from: usize,
+        to: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        let block = source.get(self.source_range.clone())?;
+        let base = source[..self.source_range.start].chars().count();
+        let local = from.min(to).checked_sub(base)?..from.max(to).checked_sub(base)?;
+        let projection = match &self.mapping {
+            NativePointerMapping::Text(text) => &text.projection,
+            NativePointerMapping::Table(table) => table.cell_projection(block, &local)?,
+            _ => return None,
+        };
+        let visual = projection.visual_char_range(block, local);
+        let range = projection.source_char_range(block, visual);
+        Some(base + range.start..base + range.end)
+    }
+
     fn source_char_at_position(&self, source: &str, position: egui::Pos2) -> Option<usize> {
         let block_source = source.get(self.source_range.clone())?;
         let local_byte = self

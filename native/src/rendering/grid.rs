@@ -432,6 +432,16 @@ impl TablePreview {
             .then_some(item.index % self.model.columns.len())
     }
 
+    pub(super) fn cell_projection(
+        &self,
+        source: &str,
+        selection: &Range<usize>,
+    ) -> Option<&VisualProjection> {
+        let bytes = char_to_byte(source, selection.start)..char_to_byte(source, selection.end);
+        self.model.active_cell_index(source, bytes, None)?;
+        Some(&self.model.projection)
+    }
+
     pub(super) fn source_byte(&self, position: Pos2) -> usize {
         let Some(item) = self.nearest(position) else {
             return 0;

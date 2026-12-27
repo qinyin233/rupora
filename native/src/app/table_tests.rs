@@ -1,6 +1,7 @@
 //! Table layout must keep interactive positions anchored in the original Markdown.
+use super::panel_input::{at, mouse};
 use super::*;
-use egui::{Modifiers, Pos2};
+use egui::Modifiers;
 
 fn document(app: &mut RuporaApp, source: &str, mode: ViewMode) -> Context {
     app.new_document();
@@ -13,37 +14,6 @@ fn document(app: &mut RuporaApp, source: &str, mode: ViewMode) -> Context {
     install_fonts(&ctx);
     apply_theme(&ctx, false);
     ctx
-}
-
-fn at(output: &egui::FullOutput, label: &str, character: usize) -> Pos2 {
-    output
-        .shapes
-        .iter()
-        .find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.job.text == label => {
-                let point = text.pos
-                    + text
-                        .galley
-                        .pos_from_cursor(CCursor::new(character))
-                        .center()
-                        .to_vec2();
-                shape.clip_rect.contains(point).then_some(point)
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing visible text {label:?} at character {character}"))
-}
-
-fn mouse(point: Pos2, pressed: bool) -> Vec<egui::Event> {
-    vec![
-        egui::Event::PointerMoved(point),
-        egui::Event::PointerButton {
-            pos: point,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        },
-    ]
 }
 
 #[test]

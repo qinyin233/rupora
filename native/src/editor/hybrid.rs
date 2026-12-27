@@ -790,6 +790,7 @@ impl EditorSurface {
         let mut cursor_adjusted = false;
         let mut page_rect = None;
         let mut active_editor_rect = None;
+        let mut inline_editor_rect = None;
         let mut first_line = None;
         let mut pointer_regions = Vec::<HybridPointerRegion>::new();
         let mut copied_code_block = false;
@@ -980,6 +981,7 @@ impl EditorSurface {
                                                 let highlights;
                                                 let mut output = if let Some(cell) = &active_cell {
                                                     let inline = cell.show(ui, editor_id, &mut visual_content);
+                                                    inline_editor_rect = Some(inline.editor.response.rect);
                                                     highlights = inline.background;
                                                     if let Some(marks) = marks && !had_ime_session && !inline.editor.response.changed() {
                                                         inline.table.paint_find(ui, edit_range.start, marks, Some(cell_offset));
@@ -1775,12 +1777,11 @@ impl EditorSurface {
             effects.destination = Some(destination);
         }
 
-        let pointer = ui.input(|input| {
+        let (pressed, released, dragging, origin, current) = ui.input(|input| {
             (
                 input.pointer.primary_pressed(),
                 input.pointer.primary_released(),
-                input.pointer.primary_down(),
-                input.pointer.is_decidedly_dragging(),
+                input.pointer.primary_down() && input.pointer.is_decidedly_dragging(),
                 input.pointer.press_origin(),
                 input.pointer.interact_pos(),
             )
@@ -1791,9 +1792,9 @@ impl EditorSurface {
         if resizing.claimed {
             self.hybrid_pointer_anchor = None;
             self.hybrid_cross_selection = None;
-        } else if pointer.0
+        } else if pressed
             && over_page
-            && let Some(origin) = pointer.4
+            && let Some(origin) = origin
             && let Some((block_id, source_char)) =
                 hybrid_pointer_hit(source, &pointer_regions, origin)
         {
@@ -1801,50 +1802,71 @@ impl EditorSurface {
                 document_id,
                 block_id,
                 source_char,
+                preview: Some(block_id) != active_id
+                    || inline_editor_rect.is_some_and(|rect| !rect.contains(origin)),
+                local: None,
             });
             self.hybrid_cross_selection = None;
         }
-        if pointer.2
-            && pointer.3
-            && let (Some(anchor), Some(position)) = (self.hybrid_pointer_anchor, pointer.5)
+        if let (Some(anchor), Some(position)) = (self.hybrid_pointer_anchor.as_mut(), current)
             && anchor.document_id == document_id
+            && (dragging
+                || released && (anchor.local.is_some() || self.hybrid_cross_selection.is_some()))
             && let Some((current_block, current_char)) =
                 hybrid_pointer_hit(source, &pointer_regions, position)
         {
-            if current_block != anchor.block_id {
-                let cursor = snap_atomic_cross_block_selection(
+            anchor.local = None;
+            let cross = if current_block != anchor.block_id {
+                Some(snap_atomic_cross_block_selection(
                     source,
                     blocks,
                     anchor.block_id,
                     anchor.source_char,
                     current_block,
                     current_char,
-                );
-                self.hybrid_cross_selection = Some(HybridCrossSelection {
-                    document_id,
-                    cursor,
-                });
-                next_global_cursor = Some(cursor);
-            } else if Some(current_block) != active_id
-                && anchor.source_char != current_char
-                && let Some(atomic) = pointer_regions
+                ))
+            } else if anchor.preview
+                && let Some(region) = pointer_regions
                     .iter()
                     .find(|region| region.block_id == current_block)
-                    .and_then(|region| region.atomic_range.clone())
             {
-                let start = source[..atomic.start].chars().count();
-                let end = source[..atomic.end].chars().count();
-                let cursor = CCursorRange::two(CCursor::new(start), CCursor::new(end));
-                self.hybrid_cross_selection = Some(HybridCrossSelection {
-                    document_id,
-                    cursor,
-                });
-                next_global_cursor = Some(cursor);
+                if let Some(atomic) = &region.atomic_range {
+                    (anchor.source_char != current_char).then(|| {
+                        let start = source[..atomic.start].chars().count();
+                        let end = source[..atomic.end].chars().count();
+                        directed_cursor(start..end, anchor.source_char > current_char)
+                    })
+                } else {
+                    anchor.local = region
+                        .local_drag_range(source, anchor.source_char, current_char)
+                        .map(|range| directed_cursor(range, anchor.source_char > current_char));
+                    None
+                }
             } else {
-                self.hybrid_cross_selection = None;
+                None
+            };
+            self.hybrid_cross_selection = cross.map(|cursor| HybridCrossSelection {
+                document_id,
+                cursor,
+            });
+        }
+        // Keep the preview and its hit map stable while the pointer moves.
+        // Hand the selection to TextEdit on release so the next keystroke
+        // goes to the new editor even when both arrive in the same frame.
+        if let Some(cursor) = self
+            .hybrid_pointer_anchor
+            .filter(|anchor| anchor.document_id == document_id)
+            .and_then(|anchor| anchor.local)
+        {
+            paint_hybrid_cross_selection(ui, source, &pointer_regions, cursor);
+            if released && pending_edit.is_none() {
+                ime_session = None;
+                next_global_cursor = Some(cursor);
+                self.select_cursor(cursor);
+                ui.ctx().request_repaint();
             }
         }
-        if pointer.1 {
+        if released {
             self.hybrid_pointer_anchor = None;
         }
         if let Some(selection) = self

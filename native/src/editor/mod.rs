@@ -141,6 +141,8 @@ struct HybridPointerAnchor {
     document_id: u64,
     block_id: BlockId,
     source_char: usize,
+    preview: bool,
+    local: Option<CCursorRange>,
 }
 
 #[derive(Clone, Copy, Debug)]
