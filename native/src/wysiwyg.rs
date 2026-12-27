@@ -435,8 +435,18 @@ impl VisualProjection {
                             format.strikethrough = format.strikethrough.saturating_sub(1);
                         }
                         TagEnd::TableCell => {
+                            // Every position in the padding of a blank final cell
+                            // belongs to that cell, before the next row's newline.
+                            let padded_blank = table_cell_start == Some(builder.char_count())
+                                && !range.is_empty()
+                                && source[range.clone()]
+                                    .bytes()
+                                    .all(|b| matches!(b, b' ' | b'\t'));
+                            if padded_blank {
+                                builder.set_current_boundary(range.end);
+                            }
                             if let Some(table) = table.as_deref_mut() {
-                                table.finish_cell(&builder);
+                                table.finish_cell(&builder, padded_blank);
                             }
                         }
                         TagEnd::Table => format.table = format.table.saturating_sub(1),
@@ -4684,6 +4694,27 @@ mod tests {
             "before 文档 after"
         );
         assert_eq!(VisualProjection::from_markdown(image).text(), "▧ 截图");
+    }
+
+    #[test]
+    fn every_padding_caret_in_a_blank_final_cell_stays_before_the_row_break() {
+        for (prefix, suffix) in [
+            ("| 湖🙂 |", "|\r\n| --- | --- |\r\n| 河 | 口 |"),
+            ("| 左 | 右 |\n| --- | --- |\n| 湖🙂 |", "|\n| 河 | 口 |"),
+        ] {
+            let source = format!("{prefix} \t  {suffix}");
+            let first = prefix.chars().count();
+            let ordinary = VisualProjection::from_markdown(&source);
+            let start = ordinary.text().find("湖🙂  │  ").unwrap();
+            let edge = ordinary.text()[..start].chars().count() + "湖🙂  │  ".chars().count();
+            for caret in first..=first + 4 {
+                let at = caret..caret;
+                let active =
+                    VisualProjection::from_markdown_with_selection(&source, Some(at.clone()));
+                assert_eq!(active.visual_char_range(&source, at.clone()), edge..edge);
+                assert_eq!(active.source_char_range(&source, edge..edge), at);
+            }
+        }
     }
 
     #[test]

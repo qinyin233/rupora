@@ -6,6 +6,7 @@ use egui::{TextBuffer, TextEdit, UiBuilder, text_edit::TextEditOutput};
 pub(crate) struct ActiveCell<'a> {
     grid: &'a Table,
     index: usize,
+    caret: Option<usize>,
     owner: (u64, BlockId),
     palette: AppPalette,
 }
@@ -32,12 +33,14 @@ impl<'a> ActiveCell<'a> {
         owner: (u64, BlockId),
         palette: AppPalette,
     ) -> Option<Self> {
+        let caret = bytes.is_empty().then_some(bytes.start);
         let index = grid
             .model
             .active_cell_index(source, bytes, omitted_column)?;
         Some(Self {
             grid,
             index,
+            caret,
             owner,
             palette,
         })
@@ -47,8 +50,8 @@ impl<'a> ActiveCell<'a> {
         &self.grid.model.cells[self.index]
     }
 
-    pub(crate) fn omitted(&self) -> bool {
-        self.cell().omitted
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cell().visual.is_empty()
     }
 
     pub(crate) fn visual_range(&self, source: &str, selection: Range<usize>) -> Range<usize> {
@@ -66,7 +69,9 @@ impl<'a> ActiveCell<'a> {
         edited: &str,
         selection: Range<usize>,
     ) -> Option<crate::wysiwyg::VisualSourceEdit> {
-        self.grid.model.edit(self.index, source, edited, selection)
+        self.grid
+            .model
+            .edit(self.index, source, self.caret, edited, selection)
     }
 
     pub(crate) fn reveal(

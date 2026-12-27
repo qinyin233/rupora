@@ -1558,7 +1558,7 @@ impl EditorSurface {
                                                 } else if !boundary_input_handled
                                                     && let Some(selection) = visual_selection_after
                                                 {
-                                                    let source_selection = if active_cell.as_ref().is_some_and(|cell| cell.omitted()) {
+                                                    let source_selection = if active_cell.as_ref().is_some_and(|cell| cell.is_empty()) {
                                                         local_source_selection_before.clone().unwrap_or_default()
                                                     } else {
                                                         source_selection_after_visual_input(

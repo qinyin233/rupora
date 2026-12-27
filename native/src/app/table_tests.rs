@@ -141,6 +141,92 @@ fn inserting_a_table_at_an_existing_newline_keeps_both_adjacent_paragraphs_outsi
 }
 
 #[test]
+fn blank_cells_distinguish_source_carets_from_tab_navigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = "湖🙂\n\n| 一 | 二 |\n| --- | --- |\n| 甲 |";
+    let source = format!("{prefix}    |\n| 乙 | 丙 |");
+    let start = prefix.chars().count();
+    for offset in [None, Some(0), Some(1), Some(3), Some(4)] {
+        let mut app = isolated_app(dir.path());
+        let ctx = document(&mut app, &source, ViewMode::Split);
+        let draw = |app: &mut RuporaApp, events| {
+            shortcut_editor_frame(app, &ctx, events);
+            drain_ordered_input(app, &ctx);
+        };
+        let at = offset.map_or(start - 2, |n| start + n);
+        app.queue_editor_selection(at..at);
+        draw(&mut app, vec![]);
+        app.execute(AppCommand::SetView(ViewMode::Hybrid));
+        draw(&mut app, vec![]);
+        if offset.is_none() {
+            draw(&mut app, vec![key(Key::Tab, Modifiers::NONE)]);
+        }
+        draw(&mut app, vec![]);
+        let mut expected = source.clone();
+        expected.insert_str(prefix.len() + offset.unwrap_or(2), "新\\|🙂");
+        draw(&mut app, vec![egui::Event::Text("新|🙂".into())]);
+        assert_eq!(app.session[0].content, expected, "{offset:?}");
+        app.undo_active();
+        assert_eq!(app.session[0].content, source);
+        app.redo_active();
+        assert_eq!(app.session[0].content, expected);
+    }
+}
+
+#[test]
+fn retyping_a_cleared_cell_preserves_its_original_markdown_padding() {
+    let dir = tempfile::tempdir().unwrap();
+    for table in [
+        "| 6   | 7   |\n| --- | --- |\n| 甲 | 乙 |",
+        "| 甲 | 乙 |\n| --- | --- |\n| 6   | 7   |",
+        "| 甲 | 乙 |\n| --- | --- |\n| 7  |    6 |",
+        "| 甲 | 乙 |\n| --- | --- |\n| 7  |\t6   |\n| 8 | 9 |",
+        "| 甲 | 乙 |\n| --- | --- |\n|6   | 7 |",
+        "| 甲 | 乙 |\n| --- | --- |\n| 7 |   6|",
+    ] {
+        let source = format!("湖岸🙂\n\n{table}\n\n下文");
+        let empty = source.replace('6', "");
+        let mut app = isolated_app(dir.path());
+        let ctx = document(&mut app, &source, ViewMode::Hybrid);
+        let draw = |app: &mut RuporaApp, events| {
+            shortcut_editor_frame(app, &ctx, events);
+            drain_ordered_input(app, &ctx);
+        };
+        let at = source[..source.find('6').unwrap()].chars().count();
+        app.queue_editor_selection(at + 1..at + 1);
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![key(Key::Backspace, Modifiers::NONE)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.session[0].content, empty, "{table:?}");
+        assert_eq!(app.active_selection(0), at..at, "{table:?}");
+        // Simulate a pause between deletion and choosing the candidate.
+        app.session[0].finish_typing_group();
+        draw(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "xin".into(),
+                active_range_chars: Some(0..3),
+            })],
+        );
+        assert_eq!(app.session[0].content, empty);
+        draw(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("新".into()))],
+        );
+        let updated = source.replace('6', "新");
+        assert_eq!(app.session[0].content, updated, "{table:?}");
+        app.undo_active();
+        assert_eq!(app.session[0].content, empty);
+        app.redo_active();
+        assert_eq!(app.session[0].content, updated);
+        app.execute(AppCommand::SetView(ViewMode::Split));
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![egui::Event::Text("9".into())]);
+        assert_eq!(app.session[0].content, source.replace('6', "新9"));
+    }
+}
+
+#[test]
 fn row_edges_can_navigate_and_keep_paragraphs_outside_the_grid() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = isolated_app(dir.path());
@@ -783,6 +869,7 @@ fn typing_in_a_blank_inline_cell_never_replaces_an_adjacent_value_or_pipe() {
             vec!["旧", "新"]
         };
         assert_eq!(parsed.rows, vec![expected], "{result:?}");
+        assert_eq!(*result, source.replace("|  |", "| 新 |"));
         app.undo_active();
         assert_eq!(app.session[0].content, source);
     }

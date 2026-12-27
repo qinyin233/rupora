@@ -18,6 +18,7 @@ pub(crate) struct ProjectedCell {
     pub(crate) visual: Range<usize>,
     pub(crate) bytes: Range<usize>,
     pub(crate) omitted: bool,
+    padded_blank: bool,
 }
 
 #[derive(Default)]
@@ -35,13 +36,15 @@ impl TableCapture {
             visual: visual..visual,
             bytes: byte..byte,
             omitted: false,
+            padded_blank: false,
         });
     }
 
-    pub(super) fn finish_cell(&mut self, builder: &ProjectionBuilder) {
+    pub(super) fn finish_cell(&mut self, builder: &ProjectionBuilder, padded_blank: bool) {
         if let Some(cell) = self.cells.last_mut() {
             cell.visual.end = builder.char_count();
             cell.bytes.end = builder.text.len();
+            cell.padded_blank = padded_blank;
         }
     }
 }
@@ -172,6 +175,7 @@ impl ProjectedTable {
         &self,
         index: usize,
         source: &str,
+        caret: Option<usize>,
         edited: &str,
         selection: Range<usize>,
     ) -> Option<VisualSourceEdit> {
@@ -196,7 +200,15 @@ impl ProjectedTable {
                 prefix.push(' ');
                 at
             } else {
-                cell.source.start + original.floor_char_boundary(original.len() / 2)
+                // An empty cell has only one visual position. Keep the exact byte
+                // left by deletion or chosen in source, including asymmetric padding.
+                caret
+                    .filter(|&at| {
+                        cell.source.start <= at
+                            && at <= cell.source.end
+                            && source.is_char_boundary(at)
+                    })
+                    .unwrap_or_else(|| self.source_byte(cell, 0))
             };
             let offset = source[..at].chars().count() + prefix.len();
             let mut replacement = prefix;
@@ -244,6 +256,11 @@ impl ProjectedTable {
     }
 
     pub(crate) fn source_byte(&self, cell: &ProjectedCell, character: usize) -> usize {
+        // Click and keyboard navigation share a default position. The shared
+        // projection still maps every separator to its original source pipe.
+        if cell.padded_blank {
+            return cell.source.start + cell.source.len() / 2;
+        }
         let index = cell.visual.start + character.min(cell.visual.len());
         self.projection.source_boundaries[index].clamp(cell.source.start, cell.source.end)
     }
@@ -391,7 +408,7 @@ mod tests {
                         let mut visual = model.projection.text().to_owned();
                         visual.insert_str(cell.bytes.end, inserted);
                         let at = cell.visual.end + inserted.chars().count();
-                        let Some(result) = model.edit(i, &source, &visual, at..at) else {
+                        let Some(result) = model.edit(i, &source, None, &visual, at..at) else {
                             failures.push(format!("ignored {row:?} {i} {inserted:?}"));
                             continue;
                         };
