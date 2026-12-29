@@ -247,6 +247,111 @@ fn escaping_the_more_menu_returns_the_keyboard_to_the_selected_text() {
     assert_eq!(app.session[0].content, "夏");
 }
 
+fn about(app: &mut RuporaApp, ctx: &Context, tree: &TreeUpdate) -> TreeUpdate {
+    let group = click(app, ctx, button(tree, "帮助"));
+    let dialog = click(app, ctx, button(&group, "关于 RUPORA"));
+    assert!(app.about_open);
+    assert!(!egui::Popup::is_any_open(ctx));
+    dialog
+}
+
+#[test]
+fn about_blocks_document_commands_and_restores_the_selection() {
+    for pointer in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx, tree) = menu(dir.path(), pointer);
+        let dialog = about(&mut app, &ctx, &tree);
+        send(
+            &mut app,
+            &ctx,
+            vec![
+                command_key(Key::N),
+                Event::Text("误".into()),
+                Event::Ime(egui::ImeEvent::Commit("误".into())),
+                command_key(Key::Z),
+            ],
+        );
+        assert!(app.about_open);
+        assert_eq!(app.session.documents().len(), 1);
+        assert_eq!(app.session[0].content, "山水");
+        assert!(!app.session[0].can_redo());
+        if pointer {
+            click(&mut app, &ctx, button(&dialog, "关闭"));
+            send(&mut app, &ctx, vec![Event::Text("夏".into())]);
+        } else {
+            send(
+                &mut app,
+                &ctx,
+                vec![pressed(Key::Escape), Event::Text("夏".into())],
+            );
+        }
+        assert!(!app.about_open);
+        assert_eq!(app.session[0].content, "夏");
+        send(&mut app, &ctx, vec![command_key(Key::Z)]);
+        assert_eq!(app.session[0].content, "山水");
+    }
+}
+
+#[test]
+fn about_from_the_palette_accepts_enter_without_leaking_input_to_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx, _) = menu(dir.path(), true);
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    app.open_command_palette();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![Event::Text("关于".into()), pressed(Key::Enter)],
+    );
+    // Holding the key that picked the command must not immediately dismiss it.
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert!(app.about_open && !app.command_palette_open);
+    let mut release = pressed(Key::Enter);
+    if let Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    send(&mut app, &ctx, vec![release]);
+    send(&mut app, &ctx, vec![Event::Text("误".into())]);
+    assert_eq!(app.session[0].content, "山水");
+    send(
+        &mut app,
+        &ctx,
+        vec![pressed(Key::Enter), Event::Text("冬".into())],
+    );
+    assert!(!app.about_open);
+    assert_eq!(app.session[0].content, "冬");
+}
+
+#[test]
+fn about_returns_the_next_character_to_the_original_find_caret() {
+    for field in [FindField::Query, FindField::Replacement] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx, _) = menu(dir.path(), false);
+        send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+        app.find_query = "原".into();
+        app.open_find(field);
+        send(&mut app, &ctx, vec![]);
+        send(&mut app, &ctx, vec![Event::Text("春风".into())]);
+        let tree = send(&mut app, &ctx, vec![pressed(Key::ArrowLeft)]);
+        let popup = click(&mut app, &ctx, button(&tree, "更多操作"));
+        about(&mut app, &ctx, &popup);
+        send(
+            &mut app,
+            &ctx,
+            vec![pressed(Key::Escape), Event::Text("和".into())],
+        );
+        assert!(!app.about_open);
+        assert!(app.find_open && ctx.memory(|m| m.has_focus(field.id())));
+        let value = match field {
+            FindField::Query => &app.find_query,
+            FindField::Replacement => &app.replace_query,
+        };
+        assert_eq!(value, "春和风");
+        assert_eq!(app.session[0].content, "山水");
+    }
+}
+
 #[test]
 fn appearance_menu_returns_pointer_and_keyboard_choices_to_the_selection() {
     for (setting, key) in [

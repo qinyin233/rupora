@@ -821,7 +821,7 @@ impl RuporaApp {
         if self.resume_ordered_input(ctx) {
             return;
         }
-        if self.reviews.active() || self.codecs.active() {
+        if self.reviews.active() || self.codecs.active() || self.about_open {
             // Holding a button's activation key must not also click the next
             // action that appears in the same place on a new page.
             ctx.input_mut(|input| {
@@ -962,7 +962,11 @@ impl RuporaApp {
         document_editing: bool,
     ) -> Option<InputShortcut> {
         // Modal keyboard input must not target the underlying tab.
-        if self.link_editor.is_some() || self.codecs.active() || self.reviews.active() {
+        if self.link_editor.is_some()
+            || self.codecs.active()
+            || self.reviews.active()
+            || self.about_open
+        {
             return None;
         }
         if let egui::Event::PointerButton {
@@ -1348,7 +1352,10 @@ impl RuporaApp {
             AppCommand::ReloadExtensions => self.reload_extensions(),
             AppCommand::RunExtension(index) => self.start_extension(index),
             AppCommand::OpenReleasePage(page) => self.open_release_page(page),
-            AppCommand::About => self.about_open = true,
+            AppCommand::About => {
+                self.editor_surface.cancel_focus_request();
+                self.about_open = true;
+            }
             AppCommand::Format(MarkdownCommand::Link) => self.start_link(true),
             AppCommand::Format(command) => self.apply_format(command),
             AppCommand::SetView(mode) => {
@@ -1772,6 +1779,7 @@ impl RuporaApp {
             || self.editor_surface.composing()
             || self.codecs.active()
             || self.reviews.active()
+            || self.about_open
             || self.shortcut_draft.is_some()
             || fields::busy(ctx)
             || egui::Popup::is_any_open(ctx)
@@ -1966,7 +1974,7 @@ impl RuporaApp {
                 .color(ui.visuals().hyperlink_color),
         );
         if let Some(line) = update.notes.trim().lines().next() {
-            ui.label(line.trim_start_matches('#').trim_start());
+            ui.add(egui::Label::new(line.trim_start_matches('#').trim_start()).truncate());
         }
         ui.label(format!(
             "已验证更新清单签名 · {} 个安装包",
@@ -1976,34 +1984,51 @@ impl RuporaApp {
         ui.button("打开新版本发布页").command_clicked()
     }
 
+    fn about_layer() -> egui::LayerId {
+        egui::LayerId::new(egui::Order::Foreground, egui::Id::new("about-rupora"))
+    }
+
     fn about_window(&mut self, root: &mut Ui) {
         if !self.about_open {
             return;
         }
-        let mut open = self.about_open;
-        egui::Window::new("关于 RUPORA")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
+        let layer = Self::about_layer();
+        let opening = root.memory(|m| m.top_modal_layer() != Some(layer));
+        let modal = egui::Modal::new(layer.id)
+            .frame(egui::Frame::window(root.style()))
             .show(root.ctx(), |ui| {
-                ui.heading("RUPORA");
-                ui.label(format!("版本 {}", env!("CARGO_PKG_VERSION")));
-                ui.add_space(6.0);
-                ui.label("使用 Rust 与 egui 实现的原生 Markdown 编辑器。");
-                ui.label("编辑、解析、数学公式、Mermaid 与 PDF 导出均不依赖浏览器内核。");
-                ui.add_space(8.0);
-                if let Some(update) = self.background.available_update()
-                    && Self::update_details(ui, update)
-                {
-                    self.open_release_page(ReleasePage::Update);
-                }
+                ui.set_width(392.0);
+                ui.heading("关于 RUPORA");
                 ui.label(format!(
-                    "平台：{} / {}",
+                    "版本 {} · {} / {}",
+                    env!("CARGO_PKG_VERSION"),
                     std::env::consts::OS,
                     std::env::consts::ARCH
                 ));
+                ui.separator();
+                ui.label("使用 Rust 与 egui 实现的原生 Markdown 编辑器。");
+                ui.label("编辑、解析、数学公式、Mermaid 与 PDF 导出均不依赖浏览器内核。");
+                if let Some(update) = self.background.available_update() {
+                    ui.add_space(8.0);
+                    if Self::update_details(ui, update) {
+                        self.open_release_page(ReleasePage::Update);
+                    }
+                }
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = ui.button("关闭");
+                    if opening {
+                        close.request_focus();
+                    }
+                    if close.command_clicked() {
+                        ui.close();
+                    }
+                    ui.weak("Esc");
+                });
             });
-        self.about_open = open;
+        if modal.should_close() {
+            self.about_open = false;
+        }
     }
 
     fn editor(&mut self, root: &mut Ui) {
@@ -2551,6 +2576,7 @@ impl eframe::App for RuporaApp {
         self.top_bar(ui);
         self.find_bar(ui);
         self.command_palette(ui);
+        let about_open = self.about_open;
         self.about_window(ui);
         let settings_open = self.shortcut_draft.is_some();
         self.shortcut_settings(ui);
@@ -2576,24 +2602,33 @@ impl eframe::App for RuporaApp {
         // A closing egui modal still blocks its underlying widgets for a
         // pass. Queue the cursor after drawing the disabled editor, and
         // hold subsequent keyboard input until it can accept focus again.
+        let modal = ui.memory(|m| m.top_modal_layer());
+        let closing_about = about_open || modal == Some(Self::about_layer());
         if self.shortcut_draft.is_none()
+            && !self.about_open
             && self.link_editor.is_none()
             && !self.codecs.active()
             && !self.reviews.active()
-            && (review_open
+            && (closing_about
+                || review_open
                 || codec_open
                 || settings_open
                 || link_open
-                || ui.memory(|m| {
-                    m.top_modal_layer().is_some_and(|layer| {
-                        layer == shortcuts::settings_layer()
-                            || layer == links::modal_layer()
-                            || layer == codecs::modal_layer()
-                            || layer == review::modal_layer()
-                    })
+                || modal.is_some_and(|layer| {
+                    layer == shortcuts::settings_layer()
+                        || layer == links::modal_layer()
+                        || layer == codecs::modal_layer()
+                        || layer == review::modal_layer()
                 }))
         {
-            self.refocus_editor();
+            if closing_about {
+                // Keep the find caret until the last pass with a disabled bar.
+                if !about_open {
+                    self.restore_popup_focus();
+                }
+            } else {
+                self.refocus_editor();
+            }
             self.ordered_shell_pending = true;
             ui.ctx()
                 .request_discard("restore editor after closing a modal");

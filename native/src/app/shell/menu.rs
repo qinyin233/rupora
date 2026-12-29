@@ -29,7 +29,7 @@ impl RuporaApp {
         self.restore_popup_focus();
     }
 
-    fn restore_popup_focus(&mut self) {
+    pub(in crate::app) fn restore_popup_focus(&mut self) {
         if self.dialog_open() {
             return;
         }
@@ -91,6 +91,9 @@ impl RuporaApp {
         {
             ui.close();
             self.execute(command);
+            if matches!(command, AppCommand::CheckUpdates) {
+                self.restore_popup_focus();
+            }
         }
     }
 
