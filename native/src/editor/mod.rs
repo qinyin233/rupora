@@ -80,6 +80,16 @@ pub(crate) struct EditorOutput {
     pub commands: Vec<EditorCommand>,
 }
 
+fn edit_notice(document: &Document) -> &'static str {
+    if document.dirty {
+        "已修改"
+    } else if document.path.is_none() {
+        "空白文稿"
+    } else {
+        "与上次保存一致"
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EditorBookmark {
     pub cursor: Option<CCursorRange>,

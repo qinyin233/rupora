@@ -1926,7 +1926,7 @@ impl EditorSurface {
                 effects.notice = if kind == EditKind::TaskList {
                     "已更新任务列表"
                 } else {
-                    "已修改"
+                    edit_notice(document)
                 }
                 .to_owned();
             }

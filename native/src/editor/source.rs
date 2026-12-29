@@ -400,7 +400,7 @@ impl EditorSurface {
                                 kind,
                             )
                         {
-                            effects.notice = "已修改".to_owned();
+                            effects.notice = edit_notice(document).to_owned();
                         }
                         if cursor_adjusted && after.range.is_some() {
                             self.restore_selection(after);

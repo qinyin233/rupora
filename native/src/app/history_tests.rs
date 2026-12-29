@@ -13,6 +13,34 @@ fn history_editor(root: &Path, mode: ViewMode) -> (RuporaApp, Context) {
 }
 
 #[test]
+fn editing_back_to_the_original_content_clears_the_modified_notice() {
+    for mode in [ViewMode::Edit, ViewMode::Split, ViewMode::Hybrid] {
+        for (initial, clean) in [("", "空白文稿"), ("甲", "与上次保存一致")] {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut app, ctx) = history_editor(directory.path(), mode);
+            if !initial.is_empty() {
+                let path = directory.path().join("观察.md");
+                fs::write(&path, initial).unwrap();
+                app.open_paths([path]);
+                app.state.view_mode = mode;
+                app.queue_editor_selection(1..1);
+            }
+            shortcut_editor_frame(&mut app, &ctx, vec![]);
+            shortcut_editor_frame(&mut app, &ctx, vec![Text("新".into())]);
+            drain_ordered_input(&mut app, &ctx);
+            assert!(app.session.active().unwrap().dirty);
+            assert_eq!(app.status, "已修改", "{mode:?}");
+            shortcut_editor_frame(&mut app, &ctx, vec![panel_input::pressed(Key::Backspace)]);
+            drain_ordered_input(&mut app, &ctx);
+            let doc = app.session.active().unwrap();
+            assert_eq!(doc.content, initial);
+            assert!(!doc.dirty && doc.can_undo());
+            assert_eq!(app.status, clean, "{mode:?}");
+        }
+    }
+}
+
+#[test]
 fn typing_deleting_and_pasting_have_distinct_undo_steps_even_in_one_batch() {
     let key = |key| egui::Event::Key {
         key,
