@@ -304,13 +304,18 @@ fn escaping_the_more_menu_returns_the_keyboard_to_the_selected_text() {
 fn find_with_caret(root: &Path, dark: bool, field: FindField) -> (RuporaApp, Context, TreeUpdate) {
     let (mut app, ctx, _) = menu(root, dark);
     send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    let tree = place_find_caret(&mut app, &ctx, field);
+    (app, ctx, tree)
+}
+
+fn place_find_caret(app: &mut RuporaApp, ctx: &Context, field: FindField) -> TreeUpdate {
     app.find_query = "原".into();
     app.open_find(field);
-    send(&mut app, &ctx, vec![]);
-    send(&mut app, &ctx, vec![Event::Text("春风".into())]);
-    let tree = send(&mut app, &ctx, vec![pressed(Key::ArrowLeft)]);
+    send(app, ctx, vec![]);
+    send(app, ctx, vec![Event::Text("春风".into())]);
+    let tree = send(app, ctx, vec![pressed(Key::ArrowLeft)]);
     assert!(ctx.memory(|m| m.has_focus(field.id())));
-    (app, ctx, tree)
+    tree
 }
 
 #[track_caller]
@@ -595,6 +600,83 @@ fn starting_a_menu_paste_preserves_typing_before_the_png_is_ready() {
     app.cancel_image();
     app.undo_active();
     assert_eq!(app.session[0].content, "山水");
+}
+
+#[test]
+fn closing_a_menu_with_its_button_keeps_the_previous_caret() {
+    for field in [FindField::Query, FindField::Replacement] {
+        for label in ["更多操作", "标题级别", "所有文稿"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, ctx, _) = menu(dir.path(), label == "所有文稿");
+            send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+            if label == "所有文稿" {
+                app.new_document();
+                app.activate_document(0);
+                send(&mut app, &ctx, vec![]);
+            }
+            let tree = place_find_caret(&mut app, &ctx, field);
+            let popup = click(&mut app, &ctx, button(&tree, label));
+            assert!(egui::Popup::is_any_open(&ctx));
+            click(&mut app, &ctx, button(&popup, label));
+            assert!(!egui::Popup::is_any_open(&ctx));
+            assert_eq!(app.session.active_index(), Some(0));
+            assert!(ctx.memory(|m| m.has_focus(field.id())), "after {label}");
+            send(&mut app, &ctx, vec![Event::Text("和".into())]);
+            assert_find_edit(&app, field);
+        }
+    }
+}
+
+#[test]
+fn dismissing_the_menu_on_window_blur_preserves_the_editor_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx, _) = menu(dir.path(), false);
+    shortcut_raw_frame(
+        &mut app,
+        &ctx,
+        egui::RawInput {
+            focused: false,
+            ..Default::default()
+        },
+        false,
+    );
+    send(
+        &mut app,
+        &ctx,
+        vec![Event::WindowFocused(true), Event::Text("夏".into())],
+    );
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert_eq!(app.session[0].content, "夏");
+}
+
+#[test]
+fn switching_windows_with_a_menu_open_returns_to_the_find_caret() {
+    for visible in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let field = FindField::Replacement;
+        let (mut app, ctx, tree) = find_with_caret(dir.path(), false, field);
+        let popup = click(&mut app, &ctx, button(&tree, "更多操作"));
+        click(&mut app, &ctx, button(&popup, "帮助 ⏵"));
+        move_to(&mut app, &ctx, Key::Home, "检查更新");
+        shortcut_raw_frame(
+            &mut app,
+            &ctx,
+            egui::RawInput {
+                focused: false,
+                events: vec![Event::WindowFocused(false)],
+                ..Default::default()
+            },
+            visible,
+        );
+        send(
+            &mut app,
+            &ctx,
+            vec![Event::WindowFocused(true), Event::Text("和".into())],
+        );
+        assert!(!egui::Popup::is_any_open(&ctx), "visible={visible}");
+        assert!(ctx.memory(|m| m.has_focus(field.id())), "visible={visible}");
+        assert_find_edit(&app, field);
+    }
 }
 
 #[test]

@@ -2519,7 +2519,10 @@ impl eframe::App for RuporaApp {
         // When hidden there is no UI pass to drain the queue. Keep accepted
         // writes moving without dispatching any of the queued input.
         let waiting_for_ui = self.ordered_shell_pending || self.resume_ordered_input(ctx);
-        let visible = ctx.input(|input| input.viewport().visible().unwrap_or(true));
+        let (visible, focused) = ctx.input(|i| (i.viewport().visible().unwrap_or(true), i.focused));
+        if !visible || !focused {
+            self.dismiss_inactive_menu(ctx);
+        }
         if waiting_for_ui && visible {
             return;
         }

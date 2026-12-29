@@ -43,10 +43,20 @@ impl RuporaApp {
         }
     }
 
+    // Closing a menu by clicking its trigger again does not dispatch a
+    // command or an Escape key. Keep the text selection in that case too.
+    pub(super) fn toolbar_popup(&mut self, trigger: &egui::Response) -> egui::Popup<'static> {
+        let popup = egui::Popup::menu(trigger);
+        if trigger.clicked() && popup.is_open() {
+            self.restore_text_focus();
+        }
+        popup
+    }
+
     pub(super) fn more_menu(&mut self, ui: &mut Ui) {
         let palette = app_palette(self.state.dark);
         let response = app_icon_button(ui, AppIcon::More, false, "更多操作与设置", palette);
-        egui::Popup::menu(&response).width(248.0).show(|ui| {
+        self.toolbar_popup(&response).width(248.0).show(|ui| {
             Self::compact_menu_contents(ui, "more-menu-scroll", |ui| {
                 self.menu_command(ui, "新建文稿", AppCommand::New);
                 self.menu_command(ui, "打开文件…", AppCommand::Open);

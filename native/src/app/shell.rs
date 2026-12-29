@@ -262,7 +262,7 @@ impl RuporaApp {
         // minimum desktop width, including with the document shelf closed.
         if ui.available_width() >= 178.0 {
             let header = app_icon_button(ui, AppIcon::Heading, false, "标题级别", palette);
-            egui::Popup::menu(&header).show(|ui| {
+            self.toolbar_popup(&header).show(|ui| {
                 for level in 1..=6 {
                     if self
                         .menu_keys
@@ -626,7 +626,7 @@ impl RuporaApp {
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_label("所有文稿"));
         let mut activate = None;
-        egui::Popup::menu(&response).width(248.0).show(|ui| {
+        self.toolbar_popup(&response).width(248.0).show(|ui| {
             Self::compact_menu_contents(ui, "document-menu-scroll", |ui| {
                 let labels = document_names(ui, self.session.documents(), &self.state.recent_files);
                 for (index, document) in self.session.documents().iter().enumerate() {
