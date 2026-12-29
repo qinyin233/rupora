@@ -364,6 +364,54 @@ fn move_to(app: &mut RuporaApp, ctx: &Context, key: Key, label: &str) {
 }
 
 #[test]
+fn collapsed_menu_keeps_long_titles_readable_and_selects_the_right_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.state.show_sidebar = false;
+    let paths = ["南岸", "北岸"].map(|area| {
+        let path = dir.path().join(format!(
+            "湖岸记录·春季候鸟栖息地调查与周边环境变化·{area}·跟踪笔记.md"
+        ));
+        fs::write(&path, area).unwrap();
+        path
+    });
+    app.open_paths_now(paths);
+    app.session[1].dirty = true;
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    let tree = send(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, button(&tree, "所有文稿"));
+    let title = app.session[0].title();
+    move_to(&mut app, &ctx, Key::Home, &title);
+    let output = editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820., 560.));
+    let tree = output.platform_output.accesskit_update.unwrap();
+    for (i, area) in ["南岸", "北岸"].into_iter().enumerate() {
+        let pos = button(&tree, &format!("{}    ", app.session[i].title()));
+        assert!(
+            output.shapes.iter().any(|s| {
+                let egui::Shape::Text(text) = &s.shape else {
+                    return false;
+                };
+                (text.visual_bounding_rect().center().y - pos.y).abs() < 4.
+                    && text.galley.rows.iter().any(|r| {
+                        r.glyphs
+                            .iter()
+                            .map(|g| g.chr)
+                            .collect::<String>()
+                            .contains(area)
+                    })
+            }),
+            "{area}"
+        );
+    }
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    send(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.active_index(), Some(0));
+    assert_eq!(app.session[0].content, "南岸");
+    assert!(app.session[1].dirty);
+}
+
+#[test]
 fn keyboard_selects_the_correct_same_named_document_in_a_scrolled_menu() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = isolated_app(dir.path());

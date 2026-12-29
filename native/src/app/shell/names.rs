@@ -1,4 +1,4 @@
-//! Distinguish same-named open and recent documents with short folder hints.
+//! Keep open and recent documents distinguishable when space is limited.
 use super::*;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -34,12 +34,54 @@ pub(super) fn document_names(ui: &Ui, docs: &[Document], history: &[PathBuf]) ->
                 .map(|doc| (doc.id(), doc.path.clone()))
                 .collect();
             cache.history = history.to_vec();
-            let open = labels(docs);
-            let recent = recent_labels(docs, history);
+            let mut open = labels(docs);
+            let mut recent = recent_labels(docs, history);
+            mark_title_prefixes(
+                open.iter_mut()
+                    .chain(recent.iter_mut().map(|(_, name)| name)),
+            );
             cache.names = Arc::new(ShelfNames { open, recent });
         }
         cache.names.clone()
     })
+}
+
+fn common_prefix(left: &str, right: &str) -> usize {
+    left.graphemes(true)
+        .zip(right.graphemes(true))
+        .take_while(|(x, y)| x == y)
+        .map(|(g, _)| g.len())
+        .sum()
+}
+
+fn break_before_difference(text: &str, shared: usize) -> usize {
+    if shared == text.len() {
+        text.grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(byte, _)| byte)
+    } else {
+        shared
+    }
+}
+
+// Compare neighboring distinct names once per cache rebuild. Every copy of
+// an identical filename needs the same break, regardless of its folder hint.
+fn mark_title_prefixes<'a>(names: impl Iterator<Item = &'a mut DocumentTabLabel>) {
+    let mut sorted: Vec<_> = names.collect();
+    sorted.sort_unstable_by(|a, b| a.title.cmp(&b.title));
+    let mut groups = sorted.chunk_by_mut(|a, b| a.title == b.title).peekable();
+    let mut previous = 0;
+    while let Some(group) = groups.next() {
+        let title = &group[0].title;
+        let next = groups
+            .peek()
+            .map_or(0, |g| common_prefix(title, &g[0].title));
+        let at = break_before_difference(title, previous.max(next));
+        for name in group {
+            name.title_prefix = at;
+        }
+        previous = next;
+    }
 }
 
 fn recent_labels(docs: &[Document], history: &[PathBuf]) -> Vec<(PathBuf, DocumentTabLabel)> {
@@ -126,7 +168,8 @@ fn labels_for_paths<'a>(
         .map(|(i, title)| DocumentTabLabel {
             title,
             folder: (depths[i] > 0).then(|| folder_hint(paths[i], depths[i])),
-            shared_prefix: 0,
+            title_prefix: 0,
+            folder_prefix: 0,
         })
         .collect();
 
@@ -141,22 +184,11 @@ fn labels_for_paths<'a>(
         }
         let left = labels[a].folder.as_deref().unwrap_or_default();
         let right = labels[b].folder.as_deref().unwrap_or_default();
-        let shared = left
-            .graphemes(true)
-            .zip(right.graphemes(true))
-            .take_while(|(x, y)| x == y)
-            .map(|(g, _)| g.len())
-            .sum::<usize>();
+        let shared = common_prefix(left, right);
         for i in [a, b] {
             if let Some(path) = labels[i].folder.as_deref() {
-                let at = if shared == path.len() {
-                    path.grapheme_indices(true)
-                        .next_back()
-                        .map_or(0, |(byte, _)| byte)
-                } else {
-                    shared
-                };
-                labels[i].shared_prefix = labels[i].shared_prefix.max(at);
+                let at = break_before_difference(path, shared);
+                labels[i].folder_prefix = labels[i].folder_prefix.max(at);
             }
         }
     }
@@ -234,9 +266,170 @@ mod tests {
                 doc
             });
             for (name, distinct) in labels(&docs).iter().zip(pair) {
-                let suffix = &name.folder.as_ref().unwrap()[name.shared_prefix..];
+                let suffix = &name.folder.as_ref().unwrap()[name.folder_prefix..];
                 assert_eq!(suffix, format!("{distinct}区 / 记录"));
             }
+        }
+    }
+
+    #[test]
+    fn name_breaks_span_open_and_recent_files_without_splitting_graphemes() {
+        for pair in [["e\u{301}", "e\u{302}"], ["👩‍🔬", "👩‍💻"], ["南", "北"]] {
+            let paths = pair.map(|g| PathBuf::from(format!("甲/共享后缀前的长标题{g}区.md")));
+            let mut doc = Document::untitled(1);
+            doc.path = Some(paths[0].clone());
+            let mut copy = Document::untitled(2);
+            copy.path = Some(Path::new("乙").join(paths[0].file_name().unwrap()));
+            let docs = [doc, copy];
+            let ctx = Context::default();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let names = document_names(ui, &docs, &paths);
+                for name in &names.open {
+                    assert!(name.folder.is_some());
+                    assert_eq!(
+                        &name.title[name.title_prefix..],
+                        format!("{}区.md", pair[0])
+                    );
+                }
+                let name = &names.recent[0].1;
+                assert_eq!(
+                    &name.title[name.title_prefix..],
+                    format!("{}区.md", pair[1])
+                );
+                let alone = document_names(ui, &docs, &[]);
+                assert!(alone.open.iter().all(|n| n.title_prefix == 0));
+            });
+        }
+    }
+
+    fn shown_text(out: &egui::FullOutput) -> String {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(
+                    t.galley
+                        .rows
+                        .iter()
+                        .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect::<String>()
+    }
+
+    fn shore_paths() -> [PathBuf; 2] {
+        ["南岸", "北岸"].map(|area| {
+            format!("资料/湖岸记录·春季候鸟栖息地调查与周边环境变化·{area}·跟踪笔记.md").into()
+        })
+    }
+
+    #[test]
+    fn long_titles_keep_the_different_grapheme_on_the_shelf_and_collapsed_toolbar() {
+        let docs = shore_paths().map(|path| {
+            let mut doc = Document::untitled(1);
+            doc.path = Some(path);
+            doc
+        });
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut names = labels(&docs);
+        mark_title_prefixes(names.iter_mut());
+        for (i, name) in names.iter().enumerate() {
+            for width in [116., 174., 216.] {
+                for dark in [false, true] {
+                    for selected in [false, true] {
+                        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                            let tab = document_tab(
+                                ui,
+                                name,
+                                docs[i].path.as_deref(),
+                                true,
+                                selected,
+                                app_palette(dark),
+                                width,
+                            );
+                            assert!(tab.response.rect.width() <= width + 1.);
+                        });
+                        let shown = shown_text(&out);
+                        assert!(shown.contains(["南", "北"][i]), "{width} {shown}");
+                        let label = format!("{}，未保存", name.title);
+                        let tree = out.platform_output.accesskit_update.unwrap();
+                        assert!(
+                            tree.nodes
+                                .iter()
+                                .any(|(_, n)| n.label() == Some(label.as_str()))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_rows_keep_whole_titles_including_a_name_that_is_a_prefix_of_another() {
+        let paths: [PathBuf; 2] = ["一份笔记.md", "一份笔记.md.bak"].map(Into::into);
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let names = document_names(ui, &[], &paths);
+            for (_, name) in &names.recent {
+                assert!(
+                    name.title.is_char_boundary(name.title_prefix)
+                        && name.title_prefix < name.title.len()
+                );
+                recent_file_button(ui, name, app_palette(false));
+            }
+        });
+        assert_eq!(shown_text(&out), "一份笔记.md一份笔记.md.bak");
+    }
+
+    #[test]
+    fn numbered_series_keep_their_group_and_number_when_there_is_room() {
+        let groups = ["南岸01", "北岸01", "南岸02", "北岸02"];
+        let docs = groups.map(|group| {
+            let mut doc = Document::untitled(1);
+            doc.path = Some(format!("湖岸记录·春季候鸟栖息地调查与周边环境变化·{group}.md").into());
+            doc
+        });
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        for (i, group) in groups.iter().enumerate() {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let names = document_names(ui, &docs, &[]);
+                document_tab(
+                    ui,
+                    &names.open[i],
+                    docs[i].path.as_deref(),
+                    false,
+                    false,
+                    app_palette(false),
+                    216.,
+                );
+            });
+            let shown = shown_text(&out);
+            assert!(
+                shown.contains(group) && shown.contains("湖岸"),
+                "{group} {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn recent_files_do_not_show_the_same_truncated_title() {
+        let paths = shore_paths();
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let mut recent = recent_labels(&[], &paths);
+        mark_title_prefixes(recent.iter_mut().map(|(_, name)| name));
+        for (i, (_, name)) in recent.into_iter().enumerate() {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(216.);
+                recent_file_button(ui, &name, app_palette(true));
+            });
+            let shown = shown_text(&out);
+            assert!(shown.contains(["南岸", "北岸"][i]), "{shown}");
         }
     }
 
@@ -262,20 +455,7 @@ mod tests {
                     116.,
                 );
             });
-            let shown = out
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(t) => Some(
-                        t.galley
-                            .rows
-                            .iter()
-                            .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
-                            .collect::<String>(),
-                    ),
-                    _ => None,
-                })
-                .collect::<String>();
+            let shown = shown_text(&out);
             assert!(
                 shown.contains(if name.full_name().contains('南') {
                     '南'

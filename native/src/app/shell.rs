@@ -562,16 +562,39 @@ impl RuporaApp {
                         "正在编辑"
                     };
                     let name = &labels.open[index];
-                    let label = if let Some(folder) = &name.folder {
-                        format!("{state} · {folder} · {}", name.title)
+                    let (text, prefix) = if let Some(folder) = &name.folder {
+                        (format!("{folder} · {}", name.title), name.folder_prefix)
                     } else {
-                        format!("{state} · {}", name.title)
+                        (name.title.clone(), name.title_prefix)
                     };
-                    let text = RichText::new(label).size(12.0).color(palette.accent);
+                    let lead = format!("{state} · ");
+                    let width = ui
+                        .painter()
+                        .layout_no_wrap(
+                            lead.clone(),
+                            egui::FontId::proportional(12.),
+                            palette.accent,
+                        )
+                        .size()
+                        .x;
+                    let line = document_line(
+                        ui,
+                        &text,
+                        prefix,
+                        caption.width() - width,
+                        12.,
+                        palette.accent,
+                    );
+                    let shown = RichText::new(format!("{lead}{}", line.job.text))
+                        .size(12.)
+                        .color(palette.accent);
                     let response = ui.place(
                         caption,
-                        egui::Label::new(text).truncate().halign(Align::Min),
+                        egui::Label::new(shown).truncate().halign(Align::Min),
                     );
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_value(format!("{lead}{text}"))
+                    });
                     if let Some(path) = &doc.path {
                         response.on_hover_text(path.display().to_string());
                     }
@@ -603,41 +626,41 @@ impl RuporaApp {
                     let selected = self.session.active_id() == Some(document.id());
                     let name = &labels.open[index];
                     let path = document.path.as_deref();
-                    let button = if let Some(folder) = &name.folder {
-                        let response = ui.add_sized(
-                            [ui.available_width(), 36.0],
-                            Button::selectable(selected, ""),
+                    let mut label = name.title.clone();
+                    let parent = path.and_then(Path::parent).and_then(Path::file_name);
+                    if let Some(folder) = &name.folder {
+                        label.push_str("    ");
+                        label.push_str(folder);
+                    } else if let Some(parent) = parent {
+                        label.push_str("    ");
+                        label.push_str(&parent.to_string_lossy());
+                    }
+                    let height = if name.folder.is_some() { 36. } else { 28. };
+                    let button = ui.add_sized(
+                        [ui.available_width(), height],
+                        Button::selectable(selected, ""),
+                    );
+                    let mut rect = button.rect.shrink2(Vec2::new(4., 0.));
+                    if document.dirty {
+                        ui.painter().circle_filled(
+                            egui::pos2(rect.left() + 6., rect.center().y),
+                            3.,
+                            palette.accent,
                         );
-                        let title = if document.dirty {
-                            format!("•  {}", name.title)
-                        } else {
-                            name.title.clone()
-                        };
-                        paint_document_label(
-                            ui,
-                            response.rect.shrink2(Vec2::new(4., 0.)),
-                            &title,
-                            name,
-                            selected,
-                            palette,
-                        );
-                        ui.ctx().accesskit_node_builder(response.id, |node| {
-                            let status = if document.dirty { "，未保存" } else { "" };
-                            node.set_label(format!("{}    {folder}{status}", name.title));
-                        });
-                        response
+                        rect.min.x += 12.;
+                    }
+                    let title = if name.folder.is_some() {
+                        &name.title
                     } else {
-                        let mut label = name.title.clone();
-                        if document.dirty {
-                            label.push_str("  •");
-                        }
-                        if let Some(folder) = path.and_then(Path::parent).and_then(Path::file_name)
-                        {
-                            label.push_str("    ");
-                            label.push_str(&folder.to_string_lossy());
-                        }
-                        ui.add(Button::selectable(selected, label))
+                        &label
                     };
+                    paint_document_label(ui, rect, title, name, selected, palette);
+                    ui.ctx().accesskit_node_builder(button.id, |node| {
+                        if document.dirty {
+                            label.push_str("，未保存");
+                        }
+                        node.set_label(label);
+                    });
                     let item = self.menu_keys.row(button);
                     // Selection identifies the open document. A separate
                     // outline shows where Enter will go during navigation.

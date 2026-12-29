@@ -9,6 +9,7 @@ use eframe::egui::{
     self, Align, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Layout, Margin,
     RichText, Stroke, TextStyle, Ui, Vec2, text::TextFormat,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{export, markdown::Heading, wysiwyg::VisualStyle};
 
@@ -463,10 +464,9 @@ pub(crate) fn recent_file_button(
     palette: AppPalette,
 ) -> egui::Response {
     let width = ui.available_width();
-    if name.folder.is_none() {
-        return app_action_button(ui, AppIcon::File, &name.title, false, palette, width);
-    }
-    let (mut rect, response) = ui.allocate_exact_size(Vec2::new(width, 38.), egui::Sense::click());
+    let height = if name.folder.is_some() { 38. } else { 34. };
+    let (mut rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
     paint_action_surface(ui, &response, AppIcon::File, false, palette);
     rect.min.x += 32.;
     rect.max.x -= 4.;
@@ -519,7 +519,9 @@ pub(crate) fn paint_action_button(
 pub(crate) struct DocumentTabLabel {
     pub(crate) title: String,
     pub(crate) folder: Option<String>,
-    pub(crate) shared_prefix: usize,
+    // UTF-8 byte offsets on grapheme boundaries. Zero keeps ordinary end elision.
+    pub(crate) title_prefix: usize,
+    pub(crate) folder_prefix: usize,
 }
 
 impl DocumentTabLabel {
@@ -531,8 +533,79 @@ impl DocumentTabLabel {
     }
 }
 
-/// Elide each line separately so a long filename never pushes the
-/// distinguishing folder out of view. Preserve both full strings for AT.
+// Keep the familiar beginning when space allows. Only switch to an
+// excerpt if egui actually clipped the distinguishing grapheme.
+pub(crate) fn document_line(
+    ui: &Ui,
+    text: &str,
+    prefix: usize,
+    width: f32,
+    size: f32,
+    color: Color32,
+) -> Arc<egui::Galley> {
+    let layout = |value: String| {
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(value, FontId::proportional(size), color);
+        job.wrap.max_width = width.max(1.);
+        job.wrap.max_rows = 1;
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let shows = |line: &egui::Galley, end| {
+        !line.elided
+            || line.rows.first().is_some_and(|row| {
+                // The last glyph is the overflow marker, not part of the filename.
+                row.glyphs
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .map(|g| g.chr.len_utf8())
+                    .sum::<usize>()
+                    >= end
+            })
+    };
+    let full = layout(text.to_owned());
+    if prefix == 0 || !full.elided {
+        return full;
+    }
+    let tail = &text[prefix..];
+    let distinct = tail.graphemes(true).next().map_or(0, str::len);
+    if shows(&full, prefix + distinct) {
+        return full;
+    }
+    // Try to retain the group as well as the sequence number in names
+    // such as “…南岸01” and “…北岸01”. Never cut inside a grapheme cluster.
+    let before = &text[..prefix];
+    let head = before
+        .grapheme_indices(true)
+        .nth(4)
+        .map_or("", |(end, _)| &before[..end]);
+    let start = before
+        .grapheme_indices(true)
+        .rev()
+        .take(4)
+        .take_while(|(_, g)| !matches!(*g, "·" | "/" | "_" | "-" | "."))
+        .last()
+        .map_or(prefix, |(byte, _)| byte);
+    if start < prefix && start > head.len() {
+        let nearby = layout(format!("{head}…{}", &text[start..]));
+        if shows(
+            &nearby,
+            head.len() + "…".len() + (prefix - start) + distinct,
+        ) {
+            return nearby;
+        }
+    }
+    if !head.is_empty() {
+        let excerpt = layout(format!("{head}…{tail}"));
+        if shows(&excerpt, head.len() + "…".len() + distinct) {
+            return excerpt;
+        }
+    }
+    layout(format!("…{tail}"))
+}
+
+/// Elide each line separately. Keep the full title and path in the
+/// widget's accessible name, description and hover text.
 pub(crate) fn paint_document_label(
     ui: &Ui,
     rect: egui::Rect,
@@ -545,32 +618,28 @@ pub(crate) fn paint_document_label(
         return;
     }
     let rect = rect.shrink2(Vec2::new(3.0, 0.0));
-    let paint = |text: &str, size, y, color, shared_prefix| {
-        let layout = |value: String| {
-            let mut job =
-                egui::text::LayoutJob::simple_singleline(value, FontId::proportional(size), color);
-            job.wrap.max_width = rect.width().max(1.);
-            job.wrap.max_rows = 1;
-            ui.fonts_mut(|fonts| fonts.layout_job(job))
-        };
-        let mut galley = layout(text.to_owned());
-        if galley.elided && shared_prefix > 0 {
-            galley = layout(format!("…{}", &text[shared_prefix..]));
-        }
+    let paint = |text: &str, size, y, color, prefix| {
+        let galley = document_line(ui, text, prefix, rect.width(), size, color);
         ui.painter().galley(
             egui::pos2(rect.left(), rect.center().y + y - galley.size().y * 0.5),
             galley,
             color,
         );
     };
-    paint(title, 13., -7.5, palette.text, 0);
+    let offset = if name.folder.is_some() { -7.5 } else { 0. };
+    let size = if selected && name.folder.is_none() {
+        14.
+    } else {
+        13.
+    };
+    paint(title, size, offset, palette.text, name.title_prefix);
     if let Some(folder) = &name.folder {
         let color = if selected {
             palette.accent
         } else {
             palette.secondary
         };
-        paint(folder, 11.5, 7.5, color, name.shared_prefix);
+        paint(folder, 11.5, 7.5, color, name.folder_prefix);
     }
 }
 
@@ -623,25 +692,13 @@ pub(crate) fn document_tab(
                     );
                 }
                 let text_width = (width - 66.0).max(40.0);
-                let response = if label.folder.is_some() {
-                    let response =
-                        ui.add_sized([text_width, 30.0], egui::Button::new("").frame(false));
-                    paint_document_label(ui, response.rect, title, label, selected, palette);
-                    response
-                } else {
-                    ui.add_sized(
-                        [text_width, 28.0],
-                        egui::Button::new("")
-                            .left_text(if selected {
-                                RichText::new(title).size(14.0).strong().color(palette.text)
-                            } else {
-                                RichText::new(title).size(13.0).color(palette.secondary)
-                            })
-                            .frame(false)
-                            .truncate(),
-                    )
+                let response = ui.add_sized([text_width, 30.0], egui::Button::new("").frame(false));
+                let mut colors = palette;
+                if !selected && label.folder.is_none() {
+                    colors.text = palette.secondary;
                 }
-                .on_hover_ui(|ui| {
+                paint_document_label(ui, response.rect, title, label, selected, colors);
+                let response = response.on_hover_ui(|ui| {
                     if let Some(path) = path {
                         ui.label(path.display().to_string());
                     } else {
@@ -1265,7 +1322,7 @@ mod tests {
                     };
                     let _ = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                         ui.horizontal(|ui| {
-                            let tab = document_tab(ui, &DocumentTabLabel {title: "An extremely long document title that must never hide the close control.md".to_owned(), folder: None, shared_prefix:0 }, None, dirty, selected, app_palette(false), 160.0);
+                            let tab = document_tab(ui, &DocumentTabLabel {title: "An extremely long document title that must never hide the close control.md".to_owned(), folder: None, title_prefix:0, folder_prefix:0 }, None, dirty, selected, app_palette(false), 160.0);
                             tab_rect = tab.response.rect;
                             assert!(tab_rect.width() <= 161.0, "tab grew to {}", tab_rect.width());
                             assert_eq!(tab.close, phase == 2);
