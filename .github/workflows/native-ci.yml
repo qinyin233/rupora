@@ -72,20 +72,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Read current zbus advisories
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          repository: RustSec/advisory-db
-          ref: main
-          path: target/rustsec
-          sparse-checkout: crates/zbus
-          persist-credentials: false
-
-      - name: Verify Linux accessibility backport against the original crate
-        run: |
-          curl -fsSL --retry 3 https://static.crates.io/crates/zbus/zbus-5.18.0.crate -o target/zbus-5.18.0.crate
-          python3 scripts/check_zbus_backport.py target/zbus-5.18.0.crate target/rustsec/crates/zbus
-
       - name: Test release publication guard
         run: python3 scripts/test_release_guard.py -v
 
@@ -105,6 +91,15 @@ jobs:
 
       - name: Check RustSec advisories, licenses, bans and dependency sources
         uses: EmbarkStudios/cargo-deny-action@b66acf5e9fe20f8aba065be86778a8a4c846f902 # v2
+        with:
+          arguments: --locked --all-features
+
+      - name: Check RustSec advisories and sources for the separate fuzz lockfile
+        uses: EmbarkStudios/cargo-deny-action@b66acf5e9fe20f8aba065be86778a8a4c846f902 # v2
+        with:
+          manifest-path: fuzz/Cargo.toml
+          arguments: --locked --all-features
+          command-arguments: advisories sources
 
   fuzz-build:
     name: Run fuzz targets

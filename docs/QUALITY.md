@@ -14,7 +14,8 @@ cargo fmt --all -- --check
 cargo test --all-targets --locked
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo run --release --locked --example perf_guard
-cargo deny check --hide-inclusion-graph
+cargo deny --locked check --hide-inclusion-graph
+cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories sources
 cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 ```
 
@@ -127,5 +128,11 @@ Unix 回归 `closing_document_releases_lock_while_a_duplicate_handle_survives` �
 `deny.toml` 检查 RustSec 公告、许可证、来源和重复依赖。重复版本保持警告级别，因为图形、
 字体和窗口上游有时必须并存不同主版本；漏洞、未知来源或未允许许可证会阻断 CI。
 
-Linux 辅助功能暂时使用带修复的本地 zbus。CI 按[来源和移除条件](../vendor/README.md)检查
-原始归档、保留文件、四处差异、两份锁文件与公告。另在 Linux 运行 `cargo test --locked --test linux_dbus`。
+Linux 辅助功能通过 AccessKit 和 AT-SPI 使用 crates.io 的 `zbus 5.19.1`。
+[上游的 5.x 修复](https://github.com/z-galaxy/zbus/pull/2267)已列入
+[RUSTSEC-2026-0724 的修复范围](https://rustsec.org/advisories/RUSTSEC-2026-0724.html)。
+应用与 fuzz 工作区独立锁定依赖，CI 分别检查两者的公告和来源。更新后分别执行
+`cargo tree --locked --target x86_64-unknown-linux-gnu -e normal -i zbus`
+以及附带 `--manifest-path fuzz/Cargo.toml` 的同一命令。
+再将目标改为 `aarch64-unknown-linux-gnu`，确认两个架构的辅助功能适配器都使用修复版。
+Linux 上的 `cargo test --locked --test linux_dbus` 覆盖两种字节序、扩展字段和标志位。

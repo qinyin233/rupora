@@ -34,7 +34,3 @@ bench = false
 
 [workspace]
 members = ["."]
-
-# The fuzz workspace resolves its own copy of the Linux accessibility stack.
-[patch.crates-io]
-zbus = { path = "../vendor/zbus" }
