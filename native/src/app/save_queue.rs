@@ -306,7 +306,10 @@ impl RuporaApp {
         });
         button.command_clicked();
         let width = (ui.ctx().content_rect().width() - 64.).clamp(170., 380.);
+        // Docking the shelf changes auto-generated widget IDs. Keep the
+        // retry and conversion actions attached to this failed document.
         egui::Popup::from_toggle_button_response(&button)
+            .id(egui::Id::new(("save-failure-menu", id)))
             .layout(Layout::top_down(Align::Min))
             .width(width)
             .show(|ui| {

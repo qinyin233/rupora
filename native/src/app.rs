@@ -360,6 +360,7 @@ pub struct RuporaApp {
     find_match_case: bool,
     find_focus_requested: Option<FindFocus>,
     prior_find_field: Option<FindField>,
+    compact_navigation: bool,
     menu_keys: shell::MenuKeys,
     workspace: Option<Workspace>,
     library: library::Library,
@@ -491,6 +492,7 @@ impl RuporaApp {
             find_match_case: false,
             find_focus_requested: None,
             prior_find_field: None,
+            compact_navigation: false,
             menu_keys: shell::MenuKeys::default(),
             workspace,
             library: library::Library::default(),
@@ -2055,7 +2057,11 @@ impl RuporaApp {
     fn editor(&mut self, root: &mut Ui) {
         let palette = app_palette(self.state.dark);
         // Keep editor scroll areas out of the adjacent panels' resize handles.
-        let grab = root.style().interaction.resize_grab_radius_side.ceil() as i8;
+        let grab = if self.compact_navigation {
+            0
+        } else {
+            root.style().interaction.resize_grab_radius_side.ceil() as i8
+        };
         let edges = Margin {
             left: if self.state.show_sidebar { grab } else { 0 },
             right: if self.state.show_outline { grab } else { 0 },
@@ -2596,8 +2602,7 @@ impl eframe::App for RuporaApp {
         if let Some(id) = self.resume_focus.take() {
             ui.ctx().memory_mut(|memory| memory.request_focus(id));
         }
-        self.sidebar(ui);
-        self.top_bar(ui);
+        self.navigation_and_toolbar(ui);
         self.find_bar(ui);
         self.command_palette(ui);
         let about_open = self.about_open;
@@ -2615,7 +2620,9 @@ impl eframe::App for RuporaApp {
         self.review_window(ui);
         let codec_open = self.codecs.active();
         self.codec_window(ui);
-        self.outline(ui);
+        if !self.compact_navigation {
+            self.outline(ui);
+        }
         self.editor(ui);
         self.launch_open(ui.ctx());
         if completing_shell_barrier {

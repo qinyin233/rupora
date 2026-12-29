@@ -155,7 +155,9 @@ impl RuporaApp {
     // Restore the text target before that happens, without asking the OS
     // to activate the window or affecting unrelated status popups.
     pub(in crate::app) fn dismiss_inactive_menu(&mut self, ctx: &Context) {
-        if !self.menu_keys.rows.is_empty() && egui::Popup::is_any_open(ctx) {
+        if egui::Popup::is_any_open(ctx)
+            && (!self.menu_keys.rows.is_empty() || Navigation::active(ctx).is_some())
+        {
             egui::Popup::close_all(ctx);
             self.resume_focus = None;
             self.restore_text_focus();

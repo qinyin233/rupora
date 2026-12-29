@@ -122,6 +122,7 @@ impl Exports {
             detail.command_clicked();
             let width = (ui.ctx().content_rect().width() - 64.).clamp(150., 380.);
             egui::Popup::from_toggle_button_response(&detail)
+                .id(egui::Id::new(("export-error-details", notice.since)))
                 .layout(Layout::top_down(Align::Min))
                 .width(width)
                 .show(|ui| {

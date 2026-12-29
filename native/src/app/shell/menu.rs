@@ -219,18 +219,20 @@ impl RuporaApp {
         if theme {
             self.state.dark = !self.state.dark;
             apply_theme(ui.ctx(), self.state.dark);
-        }
-        let outline = self
-            .menu_keys
-            .row(ui.checkbox(&mut self.state.show_outline, "大纲"))
-            .command_clicked();
-        let sidebar = self
-            .menu_keys
-            .row(ui.checkbox(&mut self.state.show_sidebar, "文稿架"))
-            .command_clicked();
-        if theme || outline || sidebar {
             ui.close();
             self.restore_text_focus();
+        }
+        for (panel, label) in [(Navigation::Outline, "大纲"), (Navigation::Shelf, "文稿架")] {
+            let action = if self.compact_navigation {
+                ui.button(label)
+            } else {
+                let mut visible = panel.visible(self, ui.ctx());
+                ui.checkbox(&mut visible, label)
+            };
+            if self.menu_keys.row(action).command_clicked() {
+                ui.close();
+                panel.toggle(self, ui.ctx());
+            }
         }
         ui.separator();
         self.menu_command(ui, "快捷键设置…", AppCommand::ShortcutSettings);

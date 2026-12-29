@@ -3,9 +3,11 @@
 mod keyboard;
 mod menu;
 mod names;
+mod navigation;
 pub(super) use keyboard::MenuKeys;
 pub(super) use names::FileNotice;
 use names::document_names;
+use navigation::Navigation;
 
 use super::*;
 
@@ -13,6 +15,7 @@ use super::*;
 // their usable minimums even at the smallest supported desktop size.
 pub(super) const SPLIT_WIDTH: f32 = 500.0;
 pub(super) const OUTLINE_MIN: f32 = 160.0;
+const SHELF_MIN: f32 = 192.0;
 
 /// egui persists the clamped panel size even when only the window shrank.
 /// Remember the chosen width until a real resize overrides it, without
@@ -56,12 +59,12 @@ impl RuporaApp {
                 let width = ui.available_width();
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let expanded = self.state.show_sidebar;
-                    if app_icon_button(ui, AppIcon::Sidebar, expanded, "显示或隐藏文稿架", palette)
+                    let expanded = !self.compact_navigation && self.state.show_sidebar;
+                    let shelf = Navigation::Shelf.visible(self, ui.ctx());
+                    if app_icon_button(ui, AppIcon::Sidebar, shelf, "显示或隐藏文稿架", palette)
                         .command_clicked()
                     {
-                        self.state.show_sidebar = !expanded;
-                        self.restore_text_focus();
+                        Navigation::Shelf.toggle(self, ui.ctx());
                     }
                     // Keep the pair in a fixed place, even at the beginning
                     // of a session. Smaller windows use the navigation menu.
@@ -104,7 +107,7 @@ impl RuporaApp {
                                 size,
                             );
                             if tab.activate {
-                                self.state.show_sidebar = true;
+                                Navigation::Shelf.toggle(self, ui.ctx());
                             }
                             if tab.close {
                                 self.close_document(index);
@@ -123,14 +126,13 @@ impl RuporaApp {
                             && app_icon_button(
                                 ui,
                                 AppIcon::Outline,
-                                self.state.show_outline,
+                                Navigation::Outline.visible(self, ui.ctx()),
                                 "文档大纲",
                                 palette,
                             )
                             .command_clicked()
                         {
-                            self.state.show_outline = !self.state.show_outline;
-                            self.restore_text_focus();
+                            Navigation::Outline.toggle(self, ui.ctx());
                         }
                         if width >= 335.0
                             && app_icon_button(
@@ -381,38 +383,61 @@ impl RuporaApp {
         }
     }
 
+    fn theme_button(&mut self, ui: &mut Ui, palette: AppPalette) {
+        let (icon, label) = if self.state.dark {
+            (AppIcon::Sun, "切换浅色主题")
+        } else {
+            (AppIcon::Moon, "切换深色主题")
+        };
+        if app_icon_button(ui, icon, false, label, palette).command_clicked() {
+            self.state.dark = !self.state.dark;
+            apply_theme(ui.ctx(), self.state.dark);
+            if self.compact_navigation {
+                ui.close();
+            }
+            self.restore_text_focus();
+        }
+    }
+
     pub(super) fn sidebar(&mut self, root: &mut Ui) {
         let reveal_key = root.id().with("visible-document");
-        if !self.state.show_sidebar {
+        if !self.compact_navigation && !self.state.show_sidebar {
             root.data_mut(|data| data.remove::<(Option<u64>, usize, u32)>(reveal_key));
             return;
         }
         let palette = library_palette(self.state.dark);
-        let editor_width = if self.state.view_mode == ViewMode::Split {
-            SPLIT_WIDTH
-        } else {
-            380.0
-        };
-        let outline_width = if self.state.show_outline {
-            OUTLINE_MIN
-        } else {
-            0.0
-        };
-        let maximum_width =
-            (root.available_width() - editor_width - outline_width).clamp(192.0, 320.0);
         let mut open_path = None;
         let mut workspace_action = None;
-        let id = egui::Id::new("documents");
-        let default = if root.available_width() < 960.0 {
-            208.0
+        let panel = if self.compact_navigation {
+            Panel::left("floating-shelf")
+                .exact_size(root.available_width())
+                .resizable(false)
         } else {
-            248.0
+            let editor_width = if self.state.view_mode == ViewMode::Split {
+                SPLIT_WIDTH
+            } else {
+                380.0
+            };
+            let outline_width = if self.state.show_outline {
+                OUTLINE_MIN
+            } else {
+                0.0
+            };
+            let reserved = (editor_width + outline_width).max(find::BAR_MIN);
+            let maximum_width = (root.available_width() - reserved).clamp(SHELF_MIN, 320.0);
+            let id = egui::Id::new("documents");
+            let default = if root.available_width() < 960.0 {
+                208.0
+            } else {
+                248.0
+            };
+            Panel::left(id)
+                .default_size(panel_width(root, id, default, maximum_width))
+                .size_range(SHELF_MIN..=maximum_width)
+                .resizable(maximum_width > SHELF_MIN)
         };
-        Panel::left(id)
-            .default_size(panel_width(root, id, default, maximum_width))
+        panel
             .show_separator_line(false)
-            .size_range(192.0..=maximum_width)
-            .resizable(maximum_width > 192.0)
             .frame(
                 egui::Frame::new()
                     .fill(palette.sidebar)
@@ -426,31 +451,26 @@ impl RuporaApp {
                 visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
                 visuals.selection.bg_fill = palette.accent_soft;
                 visuals.selection.stroke.color = palette.accent;
-                ui.horizontal(|ui| {
-                    ui.set_height(42.0);
-                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
-                    paint_app_icon(ui.painter(), mark, AppIcon::Brand, palette.accent);
-                    ui.label(
-                        RichText::new("Rupora")
-                            .font(egui::FontId::new(23.0, display_family(ui)))
-                            .color(palette.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (icon, label) = if self.state.dark {
-                            (AppIcon::Sun, "切换浅色主题")
-                        } else {
-                            (AppIcon::Moon, "切换深色主题")
-                        };
-                        if app_icon_button(ui, icon, false, label, palette).command_clicked() {
-                            self.state.dark = !self.state.dark;
-                            apply_theme(ui.ctx(), self.state.dark);
-                            self.restore_text_focus();
-                        }
+                if !self.compact_navigation {
+                    ui.horizontal(|ui| {
+                        ui.set_height(42.0);
+                        let (mark, _) =
+                            ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
+                        paint_app_icon(ui.painter(), mark, AppIcon::Brand, palette.accent);
+                        ui.label(
+                            RichText::new("Rupora")
+                                .font(egui::FontId::new(23.0, display_family(ui)))
+                                .color(palette.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.theme_button(ui, palette);
+                        });
                     });
-                });
-                ui.add_space(12.0);
+                    ui.add_space(12.0);
+                }
                 ui.horizontal(|ui| {
-                    let width = ui.available_width() - 40.0;
+                    let width =
+                        ui.available_width() - if self.compact_navigation { 80.0 } else { 40.0 };
                     if app_action_button(ui, AppIcon::New, "新建文稿", true, palette, width)
                         .on_hover_text(shortcuts::display_shortcut(
                             ui,
@@ -473,6 +493,9 @@ impl RuporaApp {
                     .command_clicked()
                     {
                         self.execute(AppCommand::Open);
+                    }
+                    if self.compact_navigation {
+                        self.theme_button(ui, palette);
                     }
                 });
                 let (caption, _) = ui.allocate_exact_size(
@@ -607,6 +630,12 @@ impl RuporaApp {
                     }
                 }
                 if let Some(index) = activate {
+                    if self.compact_navigation {
+                        ui.close();
+                        if self.session.active_index() == Some(index) {
+                            self.restore_text_focus();
+                        }
+                    }
                     self.visit_document(index);
                 }
                 if let Some(index) = close {

@@ -280,6 +280,8 @@ fn a_failed_worker_reports_the_error_and_preserves_document_and_selection() {
     };
     assert!(label.contains("未插入") && detail.contains("assets"));
     click_narrow(&mut app, &ctx, "查看图片详情");
+    app.state.show_sidebar = true;
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
     click_narrow(&mut app, &ctx, "复制详情");
     click_narrow(&mut app, &ctx, "关闭图片提示");
     assert!(matches!(app.paste, Paste::Idle));

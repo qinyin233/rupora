@@ -5,6 +5,11 @@ pub(super) use crate::editing::find::FindIndex;
 use crate::editing::find::MAX_LIVE_QUERY;
 use std::task::Poll;
 
+const SIDE_MARGIN: i8 = 20;
+const FIELD_MIN: f32 = 110.0;
+const ACTIONS_WIDTH: f32 = 278.0;
+pub(super) const BAR_MIN: f32 = 2.0 * SIDE_MARGIN as f32 + FIELD_MIN + ACTIONS_WIDTH;
+
 pub(super) struct PendingFind {
     selection: Option<std::ops::Range<usize>>,
     forward: bool,
@@ -327,10 +332,10 @@ impl RuporaApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette.canvas)
-                    .inner_margin(Margin::symmetric(20, 10)),
+                    .inner_margin(Margin::symmetric(SIDE_MARGIN, 10)),
             )
             .show(root, |ui| {
-                let field_width = (ui.available_width() - 278.0).clamp(110.0, 360.0);
+                let field_width = (ui.available_width() - ACTIONS_WIDTH).clamp(FIELD_MIN, 360.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("查找").size(13.0));
                     let query = self.find_field(ui, FindField::Query, field_width);

@@ -5,7 +5,7 @@ use crate::{document::SnapshotToken, editor::OutlinePosition, markdown::Heading}
 #[derive(Default)]
 pub(super) struct OutlineState {
     cached_line: Option<(SnapshotToken, usize, usize)>,
-    last_active: Option<(u64, usize)>,
+    last_active: Option<(u64, usize, bool)>,
 }
 
 impl OutlineState {
@@ -42,7 +42,7 @@ impl OutlineState {
 
 impl RuporaApp {
     pub(super) fn outline(&mut self, root: &mut Ui) {
-        if !self.state.show_outline {
+        if !self.compact_navigation && !self.state.show_outline {
             self.outline_state.last_active = None;
             return;
         }
@@ -57,29 +57,37 @@ impl RuporaApp {
                 self.editor_surface.outline_position(self.state.view_mode),
             )
         });
-        let active = current.map(|index| (document_id, index));
+        // The pinned and floating outlines have independent scroll positions.
+        let active = current.map(|index| (document_id, index, self.compact_navigation));
         let reveal = active != self.outline_state.last_active;
         self.outline_state.last_active = active;
         let mut jump = None;
         let palette = app_palette(self.state.dark);
-        let editor_width = if self.state.view_mode == ViewMode::Split {
-            shell::SPLIT_WIDTH
+        let panel = if self.compact_navigation {
+            Panel::right("floating-outline")
+                .exact_size(root.available_width())
+                .resizable(false)
         } else {
-            340.0
+            let editor_width = if self.state.view_mode == ViewMode::Split {
+                shell::SPLIT_WIDTH
+            } else {
+                340.0
+            };
+            let maximum_width =
+                (root.available_width() - editor_width).clamp(shell::OUTLINE_MIN, 300.0);
+            let id = egui::Id::new("outline");
+            let default = if root.available_width() < 768.0 {
+                168.0
+            } else {
+                208.0
+            };
+            Panel::right(id)
+                .default_size(shell::panel_width(root, id, default, maximum_width))
+                .size_range(shell::OUTLINE_MIN..=maximum_width)
+                .resizable(maximum_width > shell::OUTLINE_MIN)
         };
-        let maximum_width =
-            (root.available_width() - editor_width).clamp(shell::OUTLINE_MIN, 300.0);
-        let id = egui::Id::new("outline");
-        let default = if root.available_width() < 768.0 {
-            168.0
-        } else {
-            208.0
-        };
-        Panel::right(id)
+        panel
             .show_separator_line(false)
-            .default_size(shell::panel_width(root, id, default, maximum_width))
-            .size_range(shell::OUTLINE_MIN..=maximum_width)
-            .resizable(maximum_width > shell::OUTLINE_MIN)
             .frame(
                 egui::Frame::new()
                     .fill(palette.surface)
@@ -132,6 +140,9 @@ impl RuporaApp {
                 }
             });
         if let Some(index) = jump {
+            if self.compact_navigation {
+                root.close();
+            }
             self.activate_heading(index);
         }
     }

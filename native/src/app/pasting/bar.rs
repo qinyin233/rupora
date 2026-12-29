@@ -224,6 +224,7 @@ fn notice_controls(ui: &mut Ui, label: &str, detail: &str) -> bool {
     });
     let width = (ui.ctx().content_rect().width() - 64.).clamp(150., 380.);
     egui::Popup::from_toggle_button_response(&more)
+        .id(egui::Id::new("image-paste-details"))
         .layout(Layout::top_down(Align::Min))
         .width(width)
         .show(|ui| {

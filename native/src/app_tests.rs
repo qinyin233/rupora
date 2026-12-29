@@ -23,6 +23,8 @@ mod location_tests;
 mod marks_tests;
 #[path = "app/menu_tests.rs"]
 mod menu_tests;
+#[path = "app/navigation_tests.rs"]
+mod navigation_tests;
 #[path = "app/opening_tests.rs"]
 mod opening_tests;
 #[path = "app/outline_tests.rs"]

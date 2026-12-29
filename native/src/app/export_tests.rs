@@ -237,6 +237,9 @@ fn export_error_details_can_be_opened_copied_and_closed_from_the_keyboard() {
         out.platform_output
     };
     activate(&mut app, "查看导出失败原因");
+    // The details should stay open when a wider window docks the shelf.
+    app.state.show_sidebar = true;
+    shortcut_editor_frame(&mut app, &ctx, vec![]);
     let copy = activate(&mut app, "复制失败原因");
     assert!(
         copy.commands
