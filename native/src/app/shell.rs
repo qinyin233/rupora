@@ -61,6 +61,7 @@ impl RuporaApp {
                         .command_clicked()
                     {
                         self.state.show_sidebar = !expanded;
+                        self.restore_text_focus();
                     }
                     // Keep the pair in a fixed place, even at the beginning
                     // of a session. Smaller windows use the navigation menu.
@@ -129,6 +130,7 @@ impl RuporaApp {
                             .command_clicked()
                         {
                             self.state.show_outline = !self.state.show_outline;
+                            self.restore_text_focus();
                         }
                         if width >= 335.0
                             && app_icon_button(
@@ -442,6 +444,7 @@ impl RuporaApp {
                         if app_icon_button(ui, icon, false, label, palette).command_clicked() {
                             self.state.dark = !self.state.dark;
                             apply_theme(ui.ctx(), self.state.dark);
+                            self.restore_text_focus();
                         }
                     });
                 });

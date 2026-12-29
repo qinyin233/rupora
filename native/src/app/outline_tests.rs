@@ -166,6 +166,30 @@ fn jumps_preserve_each_view_and_never_type_the_activation_key() {
 }
 
 #[test]
+fn heading_renames_update_the_existing_accessibility_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    load(&mut app, "# 北岸\n\n## 记录".into());
+    let ctx = context();
+    let before = panel(&mut app, &ctx, vec![]);
+    let title = node(&before, "北岸");
+    let next = node(&before, "记录");
+    app.session[0].edit(EditKind::Typing, None, |text| {
+        text.insert(2, '南');
+        None
+    });
+    app.session[0].refresh_derived_state();
+    let after = panel(&mut app, &ctx, vec![]);
+    assert_eq!(node(&after, "南北岸"), title);
+    assert_eq!(node(&after, "记录"), next);
+    assert!(!after.nodes.iter().any(|(_, n)| n.label() == Some("北岸")));
+    app.new_document();
+    app.session[1].content = "# 南北岸".into();
+    app.session[1].update_after_edit();
+    assert_ne!(node(&panel(&mut app, &ctx, vec![]), "南北岸"), title);
+}
+
+#[test]
 fn stale_heading_rows_resolve_against_current_text_or_cancel() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = isolated_app(dir.path());

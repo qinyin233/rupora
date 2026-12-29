@@ -247,6 +247,28 @@ fn escaping_the_more_menu_returns_the_keyboard_to_the_selected_text() {
     assert_eq!(app.session[0].content, "夏");
 }
 
+fn find_with_caret(root: &Path, dark: bool, field: FindField) -> (RuporaApp, Context, TreeUpdate) {
+    let (mut app, ctx, _) = menu(root, dark);
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    app.find_query = "原".into();
+    app.open_find(field);
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![Event::Text("春风".into())]);
+    let tree = send(&mut app, &ctx, vec![pressed(Key::ArrowLeft)]);
+    assert!(ctx.memory(|m| m.has_focus(field.id())));
+    (app, ctx, tree)
+}
+
+#[track_caller]
+fn assert_find_edit(app: &RuporaApp, field: FindField) {
+    let value = match field {
+        FindField::Query => &app.find_query,
+        FindField::Replacement => &app.replace_query,
+    };
+    assert_eq!(value, "春和风");
+    assert_eq!(app.session[0].content, "山水");
+}
+
 fn about(app: &mut RuporaApp, ctx: &Context, tree: &TreeUpdate) -> TreeUpdate {
     let group = click(app, ctx, button(tree, "帮助"));
     let dialog = click(app, ctx, button(&group, "关于 RUPORA"));
@@ -327,13 +349,7 @@ fn about_from_the_palette_accepts_enter_without_leaking_input_to_the_page() {
 fn about_returns_the_next_character_to_the_original_find_caret() {
     for field in [FindField::Query, FindField::Replacement] {
         let dir = tempfile::tempdir().unwrap();
-        let (mut app, ctx, _) = menu(dir.path(), false);
-        send(&mut app, &ctx, vec![pressed(Key::Escape)]);
-        app.find_query = "原".into();
-        app.open_find(field);
-        send(&mut app, &ctx, vec![]);
-        send(&mut app, &ctx, vec![Event::Text("春风".into())]);
-        let tree = send(&mut app, &ctx, vec![pressed(Key::ArrowLeft)]);
+        let (mut app, ctx, tree) = find_with_caret(dir.path(), false, field);
         let popup = click(&mut app, &ctx, button(&tree, "更多操作"));
         about(&mut app, &ctx, &popup);
         send(
@@ -343,12 +359,7 @@ fn about_returns_the_next_character_to_the_original_find_caret() {
         );
         assert!(!app.about_open);
         assert!(app.find_open && ctx.memory(|m| m.has_focus(field.id())));
-        let value = match field {
-            FindField::Query => &app.find_query,
-            FindField::Replacement => &app.replace_query,
-        };
-        assert_eq!(value, "春和风");
-        assert_eq!(app.session[0].content, "山水");
+        assert_find_edit(&app, field);
     }
 }
 
@@ -403,14 +414,7 @@ fn appearance_menu_returns_pointer_and_keyboard_choices_to_the_selection() {
 fn appearance_menu_keeps_the_find_field_and_its_caret() {
     for field in [FindField::Query, FindField::Replacement] {
         let dir = tempfile::tempdir().unwrap();
-        let (mut app, ctx, _) = menu(dir.path(), true);
-        send(&mut app, &ctx, vec![pressed(Key::Escape)]);
-        app.find_query = "原".into();
-        app.open_find(field);
-        send(&mut app, &ctx, vec![]);
-        send(&mut app, &ctx, vec![Event::Text("春风".into())]);
-        let tree = send(&mut app, &ctx, vec![pressed(Key::ArrowLeft)]);
-        assert!(ctx.memory(|m| m.has_focus(field.id())));
+        let (mut app, ctx, tree) = find_with_caret(dir.path(), true, field);
         let popup = click(&mut app, &ctx, button(&tree, "更多操作"));
         let group = click(&mut app, &ctx, button(&popup, "外观与导航"));
         click(&mut app, &ctx, button(&group, "浅色"));
@@ -418,12 +422,34 @@ fn appearance_menu_keeps_the_find_field_and_its_caret() {
         assert!(!app.state.dark);
         assert!(ctx.memory(|m| m.has_focus(field.id())));
         send(&mut app, &ctx, vec![Event::Text("和".into())]);
-        let value = match field {
-            FindField::Query => &app.find_query,
-            FindField::Replacement => &app.replace_query,
-        };
-        assert_eq!(value, "春和风");
-        assert_eq!(app.session[0].content, "山水");
+        assert_find_edit(&app, field);
+    }
+}
+
+#[test]
+fn appearance_buttons_keep_the_same_find_or_replace_caret() {
+    for field in [FindField::Query, FindField::Replacement] {
+        for (i, label) in ["切换深色主题", "文档大纲", "文稿架"]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, ctx, tree) = find_with_caret(dir.path(), false, field);
+            let settings = |app: &RuporaApp| {
+                [
+                    app.state.dark,
+                    app.state.show_outline,
+                    app.state.show_sidebar,
+                ]
+            };
+            let mut expected = settings(&app);
+            expected[i] = !expected[i];
+            click(&mut app, &ctx, button(&tree, label));
+            assert_eq!(settings(&app), expected, "{label}");
+            assert!(ctx.memory(|m| m.has_focus(field.id())), "{label}");
+            send(&mut app, &ctx, vec![Event::Text("和".into())]);
+            assert_find_edit(&app, field);
+        }
     }
 }
 
@@ -457,14 +483,7 @@ fn escape_closes_the_popup_before_find_and_returns_to_the_same_field() {
     for field in [FindField::Query, FindField::Replacement] {
         for heading in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let (mut app, ctx, _) = menu(dir.path(), false);
-            send(&mut app, &ctx, vec![pressed(Key::Escape)]);
-            app.find_query = "原".into();
-            app.open_find(field);
-            send(&mut app, &ctx, vec![]);
-            send(&mut app, &ctx, vec![Event::Text("春风".into())]);
-            let tree = send(&mut app, &ctx, vec![pressed(Key::ArrowLeft)]);
-            assert!(ctx.memory(|m| m.has_focus(field.id())));
+            let (mut app, ctx, tree) = find_with_caret(dir.path(), false, field);
             let item = if heading {
                 "标题级别"
             } else {
@@ -480,12 +499,7 @@ fn escape_closes_the_popup_before_find_and_returns_to_the_same_field() {
             assert!(app.find_open, "{item}");
             assert!(ctx.memory(|m| m.has_focus(field.id())), "{item}");
             send(&mut app, &ctx, vec![Event::Text("和".into())]);
-            let value = match field {
-                FindField::Query => &app.find_query,
-                FindField::Replacement => &app.replace_query,
-            };
-            assert_eq!(value, "春和风");
-            assert_eq!(app.session[0].content, "山水");
+            assert_find_edit(&app, field);
             send(&mut app, &ctx, vec![pressed(Key::Escape)]);
             assert!(!app.find_open);
             assert_eq!(app.active_selection(0), 0..2);

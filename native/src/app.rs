@@ -358,7 +358,7 @@ pub struct RuporaApp {
     replace_query: String,
     find_match_case: bool,
     find_focus_requested: Option<FindFocus>,
-    popup_find_focus: Option<FindField>,
+    prior_find_field: Option<FindField>,
     menu_keys: shell::MenuKeys,
     workspace: Option<Workspace>,
     library: library::Library,
@@ -488,7 +488,7 @@ impl RuporaApp {
             replace_query: String::new(),
             find_match_case: false,
             find_focus_requested: None,
-            popup_find_focus: None,
+            prior_find_field: None,
             menu_keys: shell::MenuKeys::default(),
             workspace,
             library: library::Library::default(),
@@ -2624,7 +2624,7 @@ impl eframe::App for RuporaApp {
             if closing_about {
                 // Keep the find caret until the last pass with a disabled bar.
                 if !about_open {
-                    self.restore_popup_focus();
+                    self.restore_text_focus();
                 }
             } else {
                 self.refocus_editor();

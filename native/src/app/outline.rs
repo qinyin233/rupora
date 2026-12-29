@@ -194,8 +194,9 @@ fn heading_list(
     };
     let row_id = |i: usize| {
         let heading = &headings[i];
-        let title = &heading.text[..heading.text.floor_char_boundary(512)];
-        ui.make_persistent_id(("heading", document_id, heading.line, title))
+        // Renaming a heading updates its accessible name in place. Replacing
+        // the option on each edit can leave UI Automation reading the old row.
+        ui.make_persistent_id(("heading", document_id, i, heading.line, heading.level))
     };
     ui.ctx().accesskit_node_builder(ui.id(), |node| {
         node.set_role(egui::accesskit::Role::ListBox);

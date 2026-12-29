@@ -7,7 +7,7 @@ impl RuporaApp {
         let open = egui::Popup::is_any_open(ctx);
         self.menu_keys.guard_activation(ctx, open);
         if !open {
-            self.popup_find_focus = self
+            self.prior_find_field = self
                 .find_open
                 .then(|| {
                     ctx.memory(|m| {
@@ -26,14 +26,16 @@ impl RuporaApp {
             return;
         }
         egui::Popup::close_all(ctx);
-        self.restore_popup_focus();
+        self.restore_text_focus();
     }
 
-    pub(in crate::app) fn restore_popup_focus(&mut self) {
+    // Menu commands and direct appearance controls both move focus away
+    // from the active text field when the user clicks a button.
+    pub(in crate::app) fn restore_text_focus(&mut self) {
         if self.dialog_open() {
             return;
         }
-        if let Some(field) = self.popup_find_focus.take().filter(|_| self.find_open) {
+        if let Some(field) = self.prior_find_field.take().filter(|_| self.find_open) {
             // Reopening the bar would select all and discard the find caret.
             self.find_focus_requested = Some(FindFocus::Restore(field));
         } else {
@@ -92,7 +94,7 @@ impl RuporaApp {
             ui.close();
             self.execute(command);
             if matches!(command, AppCommand::CheckUpdates) {
-                self.restore_popup_focus();
+                self.restore_text_focus();
             }
         }
     }
@@ -202,7 +204,7 @@ impl RuporaApp {
             .command_clicked();
         if theme || outline || sidebar {
             ui.close();
-            self.restore_popup_focus();
+            self.restore_text_focus();
         }
         ui.separator();
         self.menu_command(ui, "快捷键设置…", AppCommand::ShortcutSettings);
