@@ -1,7 +1,6 @@
 //! Keep open and recent documents distinguishable when space is limited.
 use super::*;
 use std::sync::Arc;
-use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
 pub(super) struct ShelfNames {
@@ -46,42 +45,8 @@ pub(super) fn document_names(ui: &Ui, docs: &[Document], history: &[PathBuf]) ->
     })
 }
 
-fn common_prefix(left: &str, right: &str) -> usize {
-    left.graphemes(true)
-        .zip(right.graphemes(true))
-        .take_while(|(x, y)| x == y)
-        .map(|(g, _)| g.len())
-        .sum()
-}
-
-fn break_before_difference(text: &str, shared: usize) -> usize {
-    if shared == text.len() {
-        text.grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(byte, _)| byte)
-    } else {
-        shared
-    }
-}
-
-// Compare neighboring distinct names once per cache rebuild. Every copy of
-// an identical filename needs the same break, regardless of its folder hint.
 fn mark_title_prefixes<'a>(names: impl Iterator<Item = &'a mut DocumentTabLabel>) {
-    let mut sorted: Vec<_> = names.collect();
-    sorted.sort_unstable_by(|a, b| a.title.cmp(&b.title));
-    let mut groups = sorted.chunk_by_mut(|a, b| a.title == b.title).peekable();
-    let mut previous = 0;
-    while let Some(group) = groups.next() {
-        let title = &group[0].title;
-        let next = groups
-            .peek()
-            .map_or(0, |g| common_prefix(title, &g[0].title));
-        let at = break_before_difference(title, previous.max(next));
-        for name in group {
-            name.title_prefix = at;
-        }
-        previous = next;
-    }
+    mark_label_prefixes(names.map(|name| (name.title.as_str(), &mut name.title_prefix)));
 }
 
 fn recent_labels(docs: &[Document], history: &[PathBuf]) -> Vec<(PathBuf, DocumentTabLabel)> {
@@ -198,6 +163,7 @@ fn labels_for_paths<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::shown_text;
 
     #[test]
     fn cached_names_notice_save_as_but_ignore_content_changes() {
@@ -300,22 +266,6 @@ mod tests {
                 assert!(alone.open.iter().all(|n| n.title_prefix == 0));
             });
         }
-    }
-
-    fn shown_text(out: &egui::FullOutput) -> String {
-        out.shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) => Some(
-                    t.galley
-                        .rows
-                        .iter()
-                        .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
-                        .collect::<String>(),
-                ),
-                _ => None,
-            })
-            .collect::<String>()
     }
 
     fn shore_paths() -> [PathBuf; 2] {

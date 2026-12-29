@@ -9,7 +9,6 @@ use eframe::egui::{
     self, Align, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Layout, Margin,
     RichText, Stroke, TextStyle, Ui, Vec2, text::TextFormat,
 };
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{export, markdown::Heading, wysiwyg::VisualStyle};
 
@@ -411,7 +410,7 @@ pub(crate) fn app_action_button(
     width: f32,
 ) -> egui::Response {
     let (_, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
-    paint_action_button(ui, response, icon, label, selected, palette)
+    paint_action_button(ui, response, icon, label, 0, selected, palette)
 }
 
 fn paint_action_surface(
@@ -482,6 +481,7 @@ pub(crate) fn paint_action_button(
     response: egui::Response,
     icon: AppIcon,
     label: &str,
+    prefix: usize,
     selected: bool,
     palette: AppPalette,
 ) -> egui::Response {
@@ -489,14 +489,7 @@ pub(crate) fn paint_action_button(
     let width = rect.width();
     let enabled = ui.is_enabled();
     let color = paint_action_surface(ui, &response, icon, selected, palette);
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        label.to_owned(),
-        FontId::proportional(13.0),
-        color,
-    );
-    job.wrap.max_width = (width - 42.0).max(1.0);
-    job.wrap.max_rows = 1;
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let galley = document_line(ui, label, prefix, width - 42.0, 13.0, color);
     ui.painter().galley(
         egui::pos2(rect.left() + 35.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -514,132 +507,6 @@ pub(crate) fn paint_action_button(
         }
     });
     response
-}
-
-pub(crate) struct DocumentTabLabel {
-    pub(crate) title: String,
-    pub(crate) folder: Option<String>,
-    // UTF-8 byte offsets on grapheme boundaries. Zero keeps ordinary end elision.
-    pub(crate) title_prefix: usize,
-    pub(crate) folder_prefix: usize,
-}
-
-impl DocumentTabLabel {
-    pub(crate) fn full_name(&self) -> String {
-        match &self.folder {
-            Some(folder) => format!("{} · {folder}", self.title),
-            None => self.title.clone(),
-        }
-    }
-}
-
-// Keep the familiar beginning when space allows. Only switch to an
-// excerpt if egui actually clipped the distinguishing grapheme.
-pub(crate) fn document_line(
-    ui: &Ui,
-    text: &str,
-    prefix: usize,
-    width: f32,
-    size: f32,
-    color: Color32,
-) -> Arc<egui::Galley> {
-    let layout = |value: String| {
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(value, FontId::proportional(size), color);
-        job.wrap.max_width = width.max(1.);
-        job.wrap.max_rows = 1;
-        ui.fonts_mut(|fonts| fonts.layout_job(job))
-    };
-    let shows = |line: &egui::Galley, end| {
-        !line.elided
-            || line.rows.first().is_some_and(|row| {
-                // The last glyph is the overflow marker, not part of the filename.
-                row.glyphs
-                    .iter()
-                    .rev()
-                    .skip(1)
-                    .map(|g| g.chr.len_utf8())
-                    .sum::<usize>()
-                    >= end
-            })
-    };
-    let full = layout(text.to_owned());
-    if prefix == 0 || !full.elided {
-        return full;
-    }
-    let tail = &text[prefix..];
-    let distinct = tail.graphemes(true).next().map_or(0, str::len);
-    if shows(&full, prefix + distinct) {
-        return full;
-    }
-    // Try to retain the group as well as the sequence number in names
-    // such as “…南岸01” and “…北岸01”. Never cut inside a grapheme cluster.
-    let before = &text[..prefix];
-    // Budget for both ellipses and a short distinguishing word. Verify
-    // the result with the actual glyph layout below (including fallback fonts).
-    let keep = ((width / size) as usize).saturating_sub(4).min(4);
-    let head = before
-        .grapheme_indices(true)
-        .nth(keep)
-        .map_or("", |(end, _)| &before[..end]);
-    let start = before
-        .grapheme_indices(true)
-        .rev()
-        .take(4)
-        .take_while(|(_, g)| !matches!(*g, "·" | "/" | "_" | "-" | "."))
-        .last()
-        .map_or(prefix, |(byte, _)| byte);
-    if start < prefix && start > head.len() {
-        let nearby = layout(format!("{head}…{}", &text[start..]));
-        if shows(
-            &nearby,
-            head.len() + "…".len() + (prefix - start) + distinct,
-        ) {
-            return nearby;
-        }
-    }
-    if !head.is_empty() {
-        let excerpt = layout(format!("{head}…{tail}"));
-        if shows(&excerpt, head.len() + "…".len() + distinct) {
-            return excerpt;
-        }
-    }
-    layout(format!("…{tail}"))
-}
-
-/// Elide each line separately. Keep the full title and path in the
-/// widget's accessible name, description and hover text.
-pub(crate) fn paint_document_label(
-    ui: &Ui,
-    rect: egui::Rect,
-    title: &str,
-    name: &DocumentTabLabel,
-    selected: bool,
-    palette: AppPalette,
-) {
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let rect = rect.shrink2(Vec2::new(3.0, 0.0));
-    let paint = |text: &str, size, y, color, prefix| {
-        let galley = document_line(ui, text, prefix, rect.width(), size, color);
-        ui.painter().galley(
-            egui::pos2(rect.left(), rect.center().y + y - galley.size().y * 0.5),
-            galley,
-            color,
-        );
-    };
-    let offset = if name.folder.is_some() { -7.5 } else { 0. };
-    // Changing tabs must not move the distinguishing part of a title.
-    paint(title, 13., offset, palette.text, name.title_prefix);
-    if let Some(folder) = &name.folder {
-        let color = if selected {
-            palette.accent
-        } else {
-            palette.secondary
-        };
-        paint(folder, 11.5, 7.5, color, name.folder_prefix);
-    }
 }
 
 pub(crate) struct DocumentTabResponse {
@@ -762,7 +629,12 @@ pub(crate) fn document_tab(
 }
 
 mod icons;
+mod labels;
 pub(crate) use icons::paint_app_icon;
+pub(crate) use labels::{
+    DocumentTabLabel, break_before_difference, common_prefix, document_line, mark_label_prefixes,
+    paint_document_label,
+};
 
 pub(crate) fn library_section(ui: &mut Ui, label: &str, palette: AppPalette) {
     ui.horizontal(|ui| {

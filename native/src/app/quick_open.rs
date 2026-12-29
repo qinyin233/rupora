@@ -15,10 +15,43 @@ enum Target {
     File(PathBuf),
 }
 
+// Computed once per result set. The original text remains available for
+// accessibility, links and tooltips regardless of the width of a row.
+pub(super) struct TargetLabel {
+    pub title: String,
+    pub subtitle: String,
+    title_prefix: usize,
+    subtitle_prefix: usize,
+}
+
+impl TargetLabel {
+    pub fn new(title: String, subtitle: String) -> Self {
+        Self {
+            title,
+            subtitle,
+            title_prefix: 0,
+            subtitle_prefix: 0,
+        }
+    }
+
+    pub fn prepare<'a>(labels: impl Iterator<Item = &'a mut Self>) {
+        let mut labels: Vec<_> = labels.collect();
+        mark_label_prefixes(
+            labels
+                .iter_mut()
+                .map(|label| (label.title.as_str(), &mut label.title_prefix)),
+        );
+        mark_label_prefixes(
+            labels
+                .into_iter()
+                .map(|label| (label.subtitle.as_str(), &mut label.subtitle_prefix)),
+        );
+    }
+}
+
 struct Item {
     target: Target,
-    title: String,
-    folder: String,
+    label: TargetLabel,
     detail: String,
     badge: &'static str,
 }
@@ -42,8 +75,7 @@ impl Item {
         };
         Self {
             target: Target::File(path.to_owned()),
-            title,
-            folder,
+            label: TargetLabel::new(title, folder),
             detail: path.display().to_string(),
             badge,
         }
@@ -106,8 +138,7 @@ impl QuickOpen {
                     query.rank(&title),
                     Item {
                         detail: title.clone(),
-                        title,
-                        folder: "尚未保存到磁盘".into(),
+                        label: TargetLabel::new(title, "尚未保存到磁盘".into()),
                         target: Target::Document(doc.id()),
                         badge,
                     },
@@ -138,6 +169,7 @@ impl QuickOpen {
             .take(LIMIT)
             .map(|(_, item)| item)
             .collect();
+        TargetLabel::prepare(self.items.iter_mut().map(|item| &mut item.label));
     }
 }
 
@@ -285,8 +317,7 @@ fn item_row(ui: &mut Ui, item: &Item, active: bool, palette: AppPalette) -> egui
         ui,
         id,
         TargetRow {
-            title: &item.title,
-            subtitle: &item.folder,
+            label: &item.label,
             detail: &item.detail,
             badge: item.badge,
             icon: AppIcon::File,
@@ -299,8 +330,7 @@ fn item_row(ui: &mut Ui, item: &Item, active: bool, palette: AppPalette) -> egui
 pub(super) const ROW_HEIGHT: f32 = 46.;
 
 pub(super) struct TargetRow<'a> {
-    pub title: &'a str,
-    pub subtitle: &'a str,
+    pub label: &'a TargetLabel,
     pub detail: &'a str,
     pub badge: &'a str,
     pub icon: AppIcon,
@@ -355,18 +385,19 @@ pub(super) fn target_row(
             palette.secondary,
         );
         let x = rect.left() + 36.;
-        for (label, y, size, ink) in [
-            (item.title, 13., 14., color),
-            (item.subtitle, 32., 12., palette.secondary),
+        let name = item.label;
+        let width = badge.left() - x - 10.;
+        for (label, prefix, y, size, ink) in [
+            (&name.title, name.title_prefix, 13., 14., color),
+            (
+                &name.subtitle,
+                name.subtitle_prefix,
+                32.,
+                12.,
+                palette.secondary,
+            ),
         ] {
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                label.to_owned(),
-                egui::FontId::proportional(size),
-                ink,
-            );
-            job.wrap.max_width = (badge.left() - x - 10.).max(1.);
-            job.wrap.max_rows = 1;
-            let text = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            let text = document_line(ui, label, prefix, width, size, ink);
             painter.galley(
                 egui::pos2(x, rect.top() + y - text.size().y * 0.5),
                 text,
@@ -376,7 +407,7 @@ pub(super) fn target_row(
     }
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(egui::accesskit::Role::ListBoxOption);
-        node.set_label(item.title);
+        node.set_label(item.label.title.as_str());
         node.set_description(format!("{} · {}", item.badge, item.detail));
         node.set_selected(active);
     });

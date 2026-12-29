@@ -1,6 +1,7 @@
 //! Quick Open searches names and relative paths only. Build normalized search
 //! keys alongside directory enumeration so typing never reads the filesystem.
 use super::{Workspace, WorkspaceEntry};
+use indexmap::IndexMap;
 use std::{
     borrow::Cow,
     collections::HashSet,
@@ -9,7 +10,8 @@ use std::{
 
 #[derive(Debug, Default)]
 pub(crate) struct FileIndex {
-    files: Vec<(PathBuf, String)>,
+    // Keys remain exact filesystem paths, in scan order. Only the search text is folded.
+    files: IndexMap<PathBuf, FileKey>,
     roots: Option<(PathBuf, PathBuf)>,
 }
 
@@ -49,7 +51,7 @@ impl FileIndex {
     }
 
     pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.files.iter().map(|(path, _)| path.as_path())
+        self.files.keys().map(PathBuf::as_path)
     }
 
     /// The root may itself be an alias. No entry below it was a symlink
@@ -66,8 +68,10 @@ impl FileIndex {
                 self.add(root, &entry.children);
             } else {
                 let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path);
-                self.files
-                    .push((entry.path.clone(), normalize(&relative.to_string_lossy())));
+                self.files.insert(
+                    entry.path.clone(),
+                    FileKey::new(&relative.to_string_lossy()),
+                );
             }
         }
     }
@@ -80,37 +84,86 @@ impl FileIndex {
         exclude: &HashSet<Cow<'_, Path>>,
         limit: usize,
     ) -> (usize, Vec<(u8, &'a Path)>) {
-        let mut matches = Vec::new();
-        for (i, (path, key)) in self.files.iter().enumerate() {
-            if let Some(score) = query.score(key)
-                && !exclude.contains(path.as_path())
-            {
-                matches.push((score, i));
+        // Resolve the few open or recent paths once, instead of hashing every match.
+        let mut skipped: Vec<_> = exclude
+            .iter()
+            .filter_map(|p| self.files.get_index_of(p.as_ref()))
+            .collect();
+        skipped.sort_unstable_by(|a, b| b.cmp(a));
+        let count = self.files.len() - skipped.len();
+        let candidates = self.files.iter().enumerate().filter_map(|(i, file)| {
+            if skipped.last() == Some(&i) {
+                skipped.pop();
+                None
+            } else {
+                Some(file)
+            }
+        });
+        if query.text.is_empty() {
+            return (
+                count,
+                candidates
+                    .take(limit)
+                    .map(|(path, _)| (0, path.as_path()))
+                    .collect(),
+            );
+        }
+        let mut total = 0;
+        // One bounded bucket per score, in stable directory order. A better match
+        // can still appear at the end of a 20,000-entry workspace.
+        let mut best: [Vec<&Path>; 6] = Default::default();
+        for (path, key) in candidates {
+            if let Some(score) = query.score(key) {
+                total += 1;
+                let bucket = &mut best[score as usize];
+                if bucket.len() < limit {
+                    bucket.push(path);
+                }
             }
         }
-        let total = matches.len();
-        if matches.len() > limit {
-            matches.select_nth_unstable(limit);
-            matches.truncate(limit);
-        }
-        matches.sort_unstable();
-        (
-            total,
-            matches
-                .into_iter()
-                .map(|(score, i)| (score, self.files[i].0.as_path()))
-                .collect(),
-        )
+        let hits = (0u8..)
+            .zip(best)
+            .flat_map(|(rank, paths)| paths.into_iter().map(move |p| (rank, p)))
+            .take(limit)
+            .collect();
+        (total, hits)
     }
 }
 
+// Compose canonically equivalent names after lowercasing without changing
+// the paths used to open files, including case-sensitive siblings.
 fn normalize(text: &str) -> String {
-    text.replace('\\', "/").to_lowercase()
+    use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+    let lower = if text.contains('\\') {
+        text.replace('\\', "/").to_lowercase()
+    } else {
+        text.to_lowercase()
+    };
+    if is_nfc_quick(lower.chars()) == IsNormalized::Yes {
+        lower
+    } else {
+        lower.nfc().collect()
+    }
+}
+
+#[derive(Debug)]
+struct FileKey {
+    text: String,
+    name_start: usize,
+}
+
+impl FileKey {
+    fn new(path: &str) -> Self {
+        let text = normalize(path);
+        let name_start = text.rfind('/').map_or(0, |n| n + 1);
+        Self { text, name_start }
+    }
 }
 
 pub(crate) struct FileQuery {
     text: String,
     words: Vec<String>,
+    includes_separator: bool,
 }
 
 impl FileQuery {
@@ -119,19 +172,30 @@ impl FileQuery {
         let mut words: Vec<_> = text.split_whitespace().map(str::to_owned).collect();
         words.sort_unstable();
         words.dedup();
-        Self { text, words }
+        let includes_separator = text.contains('/');
+        Self {
+            text,
+            words,
+            includes_separator,
+        }
     }
 
     pub fn rank(&self, text: &str) -> Option<u8> {
-        self.score(&normalize(text))
-    }
-
-    fn score(&self, key: &str) -> Option<u8> {
         if self.text.is_empty() {
             return Some(0);
         }
-        let name = key.rsplit('/').next().unwrap_or(key);
-        if self.text == key || self.text == name {
+        self.score(&FileKey::new(text))
+    }
+
+    fn score(&self, key: &FileKey) -> Option<u8> {
+        let (dir, name) = key.text.split_at(key.name_start);
+        // A term without a separator cannot straddle a directory boundary.
+        let path = if self.includes_separator {
+            key.text.as_str()
+        } else {
+            dir
+        };
+        if self.text == key.text || self.text == name {
             Some(0)
         } else if name
             .rsplit_once('.')
@@ -142,10 +206,10 @@ impl FileQuery {
             Some(2)
         } else if name.contains(&self.text) {
             Some(3)
-        } else if key.contains(&self.text) {
+        } else if path.contains(&self.text) {
             Some(4)
         } else if self.words.first().is_some_and(|first| *first != self.text)
-            && self.words.iter().all(|part| key.contains(part))
+            && self.words.iter().all(|part| key.text.contains(part))
         {
             Some(5)
         } else {
@@ -157,6 +221,84 @@ impl FileQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn virtual_index(names: impl IntoIterator<Item = String>) -> FileIndex {
+        let root = Path::new("workspace");
+        let entries = names
+            .into_iter()
+            .map(|name| WorkspaceEntry {
+                path: root.join(&name),
+                name,
+                children: vec![],
+                is_dir: false,
+            })
+            .collect();
+        FileIndex::new(&Workspace {
+            root: root.to_owned(),
+            entries,
+            truncated: false,
+            skipped_directories: 0,
+        })
+    }
+
+    #[test]
+    fn canonically_equivalent_queries_retain_distinct_original_paths() {
+        let names = ["Café.md", "Cafe\u{301}.md", "cafe.md"];
+        let index = virtual_index(names.map(str::to_owned));
+        let paths: Vec<_> = index.paths().collect();
+        assert_eq!(paths.len(), names.len());
+        for text in ["CAFÉ", "cafe\u{301}"] {
+            let query = FileQuery::new(text);
+            assert_eq!(query.rank(names[0]), Some(1));
+            assert_eq!(query.rank(names[1]), Some(1));
+            assert_eq!(
+                index.search(&query, &HashSet::new(), 3),
+                (2, vec![(1, paths[0]), (1, paths[1])])
+            );
+            let exclude = HashSet::from([Cow::Borrowed(paths[1])]);
+            assert_eq!(index.search(&query, &exclude, 3), (1, vec![(1, paths[0])]));
+        }
+    }
+
+    #[test]
+    fn limited_search_preserves_total_rank_and_scan_order_after_exclusions() {
+        let index = virtual_index(
+            (0..600).map(|n| format!("春季/{n} 周报.md")).chain(
+                [
+                    "周报/目录.md",
+                    "周报.md",
+                    "夏季/周报.md",
+                    "无关.md",
+                    "周报2026.md",
+                ]
+                .map(str::to_owned),
+            ),
+        );
+        let skip: HashSet<_> = index
+            .paths()
+            .step_by(7)
+            .chain([Path::new("outside/周报.md")])
+            .map(Cow::Borrowed)
+            .collect();
+        for term in ["", "周报", "周报.md", "春季 30", "春季/20", "缺失"] {
+            let q = FileQuery::new(term);
+            let mut all: Vec<_> = index
+                .paths()
+                .filter(|path| !skip.contains(*path))
+                .filter_map(|path| {
+                    let relative = path.strip_prefix("workspace").unwrap();
+                    q.rank(&relative.to_string_lossy())
+                        .map(|score| (score, path))
+                })
+                .collect();
+            all.sort_by_key(|(score, _)| *score);
+            for limit in [0, 1, 2, 50, 800, usize::MAX] {
+                let (count, hits) = index.search(&q, &skip, limit);
+                assert_eq!(count, all.len(), "{term} {limit}");
+                assert_eq!(hits, &all[..limit.min(all.len())], "{term} {limit}");
+            }
+        }
+    }
 
     #[test]
     fn ranks_names_before_paths_ignores_case_and_does_not_read_file_contents() {

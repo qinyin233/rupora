@@ -195,10 +195,128 @@ fn expanded_folders_keep_their_identity_after_a_refresh_and_keyboard_navigation(
     );
 }
 
+#[test]
+fn nested_shelf_rows_follow_collapses_and_a_replaced_workspace() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("一");
+    let second = directory.path().join("二");
+    for (root, content) in [(&first, "first"), (&second, "second")] {
+        let dir = root.join("年鉴").join("春季");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("观察.md"), content).unwrap();
+        fs::write(root.join("索引.md"), "index").unwrap();
+    }
+    let mut app = isolated_app(directory.path());
+    let ctx = context();
+    let mut previous = None;
+    for root in [first, second] {
+        app.open_workspace(root);
+        finish_scan(&mut app);
+        let initial = shelf(&mut app, &ctx, vec![]);
+        assert!(
+            !initial
+                .nodes
+                .iter()
+                .any(|(_, row)| row.label() == Some("春季"))
+        );
+        shelf(
+            &mut app,
+            &ctx,
+            vec![target(&initial, "年鉴", Action::Focus)],
+        );
+        for (key, name) in [
+            (Key::ArrowRight, "年鉴"),
+            (Key::ArrowRight, "春季"),
+            (Key::ArrowRight, "春季"),
+            (Key::ArrowRight, "观察.md"),
+            (Key::ArrowLeft, "春季"),
+            (Key::ArrowLeft, "春季"),
+            (Key::ArrowDown, "索引.md"),
+            (Key::ArrowUp, "春季"),
+            (Key::ArrowLeft, "年鉴"),
+            (Key::ArrowLeft, "年鉴"),
+            (Key::ArrowDown, "索引.md"),
+            (Key::Home, "年鉴"),
+            (Key::ArrowRight, "年鉴"),
+            (Key::ArrowRight, "春季"),
+            (Key::ArrowRight, "春季"),
+            (Key::ArrowRight, "观察.md"),
+        ] {
+            shelf(&mut app, &ctx, vec![pressed(key)]);
+            let tree = shelf(&mut app, &ctx, vec![]);
+            assert_eq!(focused(&tree), name, "{key:?}");
+        }
+        let leaf = node(&shelf(&mut app, &ctx, vec![]), "观察.md");
+        assert_ne!(previous, Some(leaf));
+        previous = Some(leaf);
+    }
+    shelf(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert_eq!(app.session.active().unwrap().content, "second");
+}
+
 fn send(app: &mut RuporaApp, ctx: &Context, events: Vec<egui::Event>) -> TreeUpdate {
     let output = editor_frame_at_size(app, ctx, events, egui::vec2(820., 560.));
     drain_ordered_input(app, ctx);
     output.platform_output.accesskit_update.unwrap()
+}
+
+#[test]
+fn quick_open_paints_the_different_parts_of_long_titles_and_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.state.show_sidebar = false;
+    let common = "春季候鸟栖息地调查与周边环境变化记录".repeat(3);
+    for (branch, shore) in [("东区", "南岸"), ("西区", "北岸")] {
+        let folder = directory.path().join(format!("{common}·{branch}"));
+        app.state.recent_files.push(folder.join("周报.md"));
+        app.state
+            .recent_files
+            .push(folder.join(format!("{common}·{shore}.md")));
+    }
+    let ctx = context();
+    app.open_quick_open();
+    let frame =
+        |app: &mut RuporaApp| editor_frame_at_size(app, &ctx, vec![], egui::vec2(820., 560.));
+    frame(&mut app);
+    let out = frame(&mut app);
+    let list = out.platform_output.accesskit_update.as_ref().unwrap();
+    for path in &app.state.recent_files {
+        assert!(list.nodes.iter().any(|(_, n)| {
+            n.role() == egui::accesskit::Role::ListBoxOption
+                && n.label() == path.file_name().unwrap().to_str()
+                && n.description()
+                    .is_some_and(|desc| desc.ends_with(&path.display().to_string()))
+        }));
+    }
+    let visible = shown_text(&out);
+    for distinctive in ["南岸", "北岸", "东区", "西区"] {
+        assert!(visible.contains(distinctive), "{distinctive}: {visible}");
+    }
+}
+
+#[test]
+fn shelf_displays_distinct_sibling_names_without_shortening_their_accessible_labels() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    let names = ["南岸", "北岸"]
+        .map(|branch| format!("湖岸记录·春季候鸟栖息地调查与周边环境变化·{branch}.md"));
+    for name in &names {
+        fs::write(directory.path().join(name), "观察").unwrap();
+    }
+    app.open_workspace(directory.path().to_owned());
+    finish_scan(&mut app);
+    let ctx = context();
+    let out = editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820., 560.));
+    let list = out.platform_output.accesskit_update.as_ref().unwrap();
+    for name in &names {
+        node(list, name);
+    }
+    let visible = shown_text(&out);
+    assert!(
+        visible.contains("南岸") && visible.contains("北岸"),
+        "{visible}"
+    );
 }
 
 #[test]
@@ -215,6 +333,34 @@ fn quick_open_preserves_custom_shortcuts_and_rejects_duplicate_assignments() {
     assert!(shortcuts::shortcut_error(&mut bindings).is_some());
     let old: KeyBindings = serde_json::from_str(r#"{"save":"F8"}"#).unwrap();
     assert_eq!(old.quick_open, "Ctrl+P");
+}
+
+#[test]
+fn quick_open_finds_decomposed_names_without_rewriting_the_file_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let file = root.join("Cafe\u{301}.md");
+    fs::write(&file, "来自原路径🙂").unwrap();
+    let mut app = isolated_app(root);
+    app.new_document();
+    app.open_workspace(root.to_owned());
+    finish_scan(&mut app);
+
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![command_key(Key::P), egui::Event::Text("CAFÉ".into())],
+    );
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert!(app.quick_open.is_none());
+    let doc = app.session.active().unwrap();
+    assert_eq!(doc.content, "来自原路径🙂");
+    assert_eq!(
+        fs::canonicalize(doc.path.as_ref().unwrap()).unwrap(),
+        fs::canonicalize(&file).unwrap()
+    );
 }
 
 #[test]

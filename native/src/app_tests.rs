@@ -4835,6 +4835,24 @@ fn source_audit_programmatic_cross_block_selection_survives_rendering() {
     assert_eq!(app.session[0].content, "one\n\ntwo");
 }
 
+// Layout jobs retain the original text even after elision. Check the glyphs
+// that egui actually laid out, independently from the spoken label.
+pub(super) fn shown_text(out: &egui::FullOutput) -> String {
+    out.shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(
+                t.galley
+                    .rows
+                    .iter()
+                    .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect::<String>()
+}
+
 fn audit_painted_text(output: &egui::FullOutput) -> String {
     fn append(shape: &egui::Shape, text: &mut String) {
         match shape {

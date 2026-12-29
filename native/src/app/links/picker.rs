@@ -1,6 +1,7 @@
 //! Resolve an address from current headings or the workspace's existing
 //! filename index. Filtering and selecting rows never read the filesystem.
 use super::*;
+use crate::app::quick_open::TargetLabel;
 use crate::workspace::{FileIndex, FileQuery};
 use std::sync::Arc;
 
@@ -20,8 +21,7 @@ pub(super) enum Targets {
 }
 
 struct Choice {
-    label: String,
-    detail: String,
+    label: TargetLabel,
     badge: String,
     url: String,
 }
@@ -88,13 +88,15 @@ impl Picker {
                     let anchor = &headings[i];
                     let h = &anchor.heading;
                     self.items.push(Choice {
-                        label: if h.text.is_empty() {
-                            anchor.id.clone()
-                        } else {
-                            h.text.clone()
-                        },
+                        label: TargetLabel::new(
+                            if h.text.is_empty() {
+                                anchor.id.clone()
+                            } else {
+                                h.text.clone()
+                            },
+                            format!("第 {} 行 · #{}", h.line, anchor.id),
+                        ),
                         badge: format!("H{}", h.level),
-                        detail: format!("第 {} 行 · #{}", h.line, anchor.id),
                         url: fragment(&anchor.id),
                     });
                 }
@@ -118,16 +120,16 @@ impl Picker {
                         continue;
                     };
                     self.items.push(Choice {
-                        label: path
-                            .file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        detail: path
-                            .strip_prefix(root)
-                            .unwrap_or(path)
-                            .display()
-                            .to_string(),
+                        label: TargetLabel::new(
+                            path.file_stem()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                            path.strip_prefix(root)
+                                .unwrap_or(path)
+                                .display()
+                                .to_string(),
+                        ),
                         badge: path
                             .extension()
                             .unwrap_or_default()
@@ -138,6 +140,7 @@ impl Picker {
                 }
             }
         }
+        TargetLabel::prepare(self.items.iter_mut().map(|item| &mut item.label));
         self.selected = (!self.items.is_empty()).then_some(0);
     }
 
@@ -242,9 +245,8 @@ impl Picker {
                             ui,
                             row_id,
                             quick_open::TargetRow {
-                                title: &item.label,
-                                subtitle: &item.detail,
-                                detail: &item.detail,
+                                label: &item.label,
+                                detail: &item.label.subtitle,
                                 badge: &item.badge,
                                 icon,
                             },
@@ -276,7 +278,7 @@ impl Picker {
         if let Some(item) = pick.and_then(|i| self.items.get(i)) {
             draft.destination.clone_from(&item.url);
             if draft.label.is_empty() {
-                for ch in item.label.chars() {
+                for ch in item.label.title.chars() {
                     if ch.is_ascii_punctuation() {
                         draft.label.push('\\');
                     }

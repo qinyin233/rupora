@@ -457,6 +457,39 @@ fn heading_picker_handles_explicit_fragment_ids_and_escape_returns_to_fields() {
 }
 
 #[test]
+fn abbreviated_heading_choices_insert_the_full_label_and_chosen_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let common = "春季候鸟栖息地调查与周边环境变化记录".repeat(3);
+    let source = format!(
+        "{}## {common}·南岸 {{#south}}\n\n## {common}·北岸 {{#north}}\n",
+        "详情\n\n".repeat(40)
+    );
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, &source, 2..2);
+    app.open_heading_picker();
+    send(&mut app, &ctx, vec![]);
+    let frame = editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820., 560.));
+    let shown = shown_text(&frame);
+    assert!(shown.contains("南岸") && shown.contains("北岸"), "{shown}");
+    let list = frame.platform_output.accesskit_update.as_ref().unwrap();
+    node(list, &format!("{common}·北岸"));
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            pressed(Key::ArrowDown),
+            pressed(Key::Enter),
+            release_enter(),
+            pressed(Key::Enter),
+        ],
+    );
+    assert_eq!(
+        app.session[0].content,
+        source.replacen("详情", &format!("详情[{common}·北岸](#north)"), 1)
+    );
+}
+
+#[test]
 fn picker_links_to_the_chosen_workspace_file_with_literal_path_characters() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("湿地");
