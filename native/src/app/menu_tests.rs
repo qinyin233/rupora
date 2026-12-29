@@ -453,6 +453,71 @@ fn appearance_buttons_keep_the_same_find_or_replace_caret() {
     }
 }
 
+fn pending_save(app: &mut RuporaApp, path: &Path) {
+    // Give the document an empty on-disk baseline and a real pending edit.
+    app.session[0].undo().unwrap();
+    app.session[0].save_as(path.to_owned(), false).unwrap();
+    app.session[0].redo().unwrap();
+    assert!(app.session[0].dirty);
+}
+
+#[test]
+fn saving_preserves_the_active_find_or_replace_caret() {
+    for field in [FindField::Query, FindField::Replacement] {
+        // The shortcut follows a space in the submenu, unlike 保存与编码.
+        for entry in [None, Some("保存 "), Some("全部保存")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("春日.md");
+            let (mut app, ctx, tree) = find_with_caret(dir.path(), entry.is_some(), field);
+            pending_save(&mut app, &path);
+            if let Some(label) = entry {
+                let popup = click(&mut app, &ctx, button(&tree, "更多操作"));
+                let group = click(&mut app, &ctx, button(&popup, "保存与编码"));
+                click(&mut app, &ctx, button(&group, label));
+            } else {
+                click(&mut app, &ctx, button(&tree, "保存"));
+            }
+            assert!(!egui::Popup::is_any_open(&ctx), "{entry:?}");
+            app.finish_saves();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "山水");
+            assert!(!app.session[0].dirty);
+            send(&mut app, &ctx, vec![Event::Text("和".into())]);
+            assert_find_edit(&app, field);
+            assert!(ctx.memory(|m| m.has_focus(field.id())));
+        }
+    }
+}
+
+#[test]
+fn shelf_save_all_preserves_a_reversed_replace_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("春日.md");
+    let second = dir.path().join("夏夜.md");
+    let (mut app, ctx, _) = find_with_caret(dir.path(), false, FindField::Replacement);
+    pending_save(&mut app, &first);
+    let mut other = Document::untitled(2);
+    other.save_as(second.clone(), false).unwrap();
+    other.edit(EditKind::Typing, None, |text| {
+        text.push_str("星空");
+        None
+    });
+    app.session.insert_background(other);
+
+    let mut select = pressed(Key::ArrowLeft);
+    if let Event::Key { modifiers, .. } = &mut select {
+        modifiers.shift = true;
+    }
+    let tree = send(&mut app, &ctx, vec![select]);
+    click(&mut app, &ctx, button(&tree, "全部保存 · 2"));
+    send(&mut app, &ctx, vec![Event::Text("暖".into())]);
+    assert_eq!(app.replace_query, "暖风");
+    assert_eq!(app.find_query, "原");
+    assert_eq!(app.session.active_index(), Some(0));
+    assert!(app.session.dirty_ids().is_empty());
+    assert_eq!(fs::read_to_string(first).unwrap(), "山水");
+    assert_eq!(fs::read_to_string(second).unwrap(), "星空");
+}
+
 #[test]
 fn starting_a_menu_paste_preserves_typing_before_the_png_is_ready() {
     let dir = tempfile::tempdir().unwrap();

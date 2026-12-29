@@ -174,6 +174,8 @@ fn heading_renames_update_the_existing_accessibility_node() {
     let before = panel(&mut app, &ctx, vec![]);
     let title = node(&before, "北岸");
     let next = node(&before, "记录");
+    let focused = panel(&mut app, &ctx, vec![target(&before, "北岸", Action::Focus)]);
+    assert_eq!(focused.focus, title);
     app.session[0].edit(EditKind::Typing, None, |text| {
         text.insert(2, '南');
         None
@@ -181,6 +183,7 @@ fn heading_renames_update_the_existing_accessibility_node() {
     app.session[0].refresh_derived_state();
     let after = panel(&mut app, &ctx, vec![]);
     assert_eq!(node(&after, "南北岸"), title);
+    assert_eq!(after.focus, title);
     assert_eq!(node(&after, "记录"), next);
     assert!(!after.nodes.iter().any(|(_, n)| n.label() == Some("北岸")));
     app.new_document();

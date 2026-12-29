@@ -162,7 +162,7 @@ impl RuporaApp {
                             app_icon_button(ui, AppIcon::Save, false, &tooltip, palette)
                         };
                         if save.command_clicked() {
-                            self.execute(AppCommand::Save);
+                            self.execute_button_command(AppCommand::Save);
                         }
                         if self.state.view_mode == ViewMode::Preview {
                             return;
@@ -377,7 +377,7 @@ impl RuporaApp {
             &format!("保存全部 {dirty} 篇已修改的文稿"),
             palette,
         ) {
-            self.execute(AppCommand::SaveAll);
+            self.execute_button_command(AppCommand::SaveAll);
         }
     }
 

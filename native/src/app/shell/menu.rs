@@ -92,10 +92,26 @@ impl RuporaApp {
             .command_clicked()
         {
             ui.close();
-            self.execute(command);
-            if matches!(command, AppCommand::CheckUpdates) {
-                self.restore_text_focus();
-            }
+            self.execute_button_command(command);
+        }
+    }
+
+    pub(super) fn execute_button_command(&mut self, command: AppCommand) {
+        let active = self.session.active_id();
+        self.execute(command);
+        // A cancelled or failed Save All can select a different document.
+        // Never carry the previous tab's focus request across that switch.
+        if self.session.active_id() == active
+            && matches!(
+                command,
+                AppCommand::Save
+                    | AppCommand::SaveAs
+                    | AppCommand::SaveAsUtf8
+                    | AppCommand::SaveAll
+                    | AppCommand::CheckUpdates
+            )
+        {
+            self.restore_text_focus();
         }
     }
 

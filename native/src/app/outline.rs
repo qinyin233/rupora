@@ -194,8 +194,8 @@ fn heading_list(
     };
     let row_id = |i: usize| {
         let heading = &headings[i];
-        // Renaming a heading updates its accessible name in place. Replacing
-        // the option on each edit can leave UI Automation reading the old row.
+        // Keep the focused option and update its accessible name in place
+        // when the title changes at the same position in the same document.
         ui.make_persistent_id(("heading", document_id, i, heading.line, heading.level))
     };
     ui.ctx().accesskit_node_builder(ui.id(), |node| {
