@@ -56,13 +56,11 @@ pub enum UpdateStatus {
 #[derive(Deserialize)]
 struct GitHubAsset {
     name: String,
-    browser_download_url: String,
 }
 
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
-    html_url: String,
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
@@ -71,6 +69,39 @@ struct GitHubRelease {
     prerelease: bool,
     #[serde(default)]
     assets: Vec<GitHubAsset>,
+}
+
+impl GitHubRelease {
+    fn follows_channel(&self, current: &Version, version: &Version) -> bool {
+        !current.pre.is_empty() || (!self.prerelease && version.pre.is_empty())
+    }
+
+    fn manifest_url(&self, target: &str, version: &Version) -> Result<String, String> {
+        let name = manifest_asset_name(target);
+        if !self.assets.iter().any(|asset| asset.name == name) {
+            return Err(format!("release does not contain {name}"));
+        }
+        // Both links come from our repository and parsed tag. The API supplies
+        // the inventory, never a URL to open in a browser or fetch directly.
+        Ok(format!("{RELEASES_URL}/download/v{version}/{name}"))
+    }
+}
+
+fn latest_release(
+    current: &Version,
+    releases: Vec<GitHubRelease>,
+) -> Result<(Version, GitHubRelease), String> {
+    releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| {
+            let version = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
+            release
+                .follows_channel(current, &version)
+                .then_some((version, release))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp_precedence(right))
+        .ok_or_else(|| "no compatible releases were found".to_owned())
 }
 
 pub fn current_target() -> &'static str {
@@ -170,43 +201,76 @@ pub fn derive_verifying_key(signing_key: &[u8; 32]) -> [u8; 32] {
         .to_bytes()
 }
 
+fn http_failure(status: u16, headers: &ureq::http::HeaderMap, now: u64, what: &str) -> String {
+    let header = |name: &str| headers.get(name)?.to_str().ok();
+    let retry = header("retry-after");
+    if status == 429
+        || (status == 403 && (header("x-ratelimit-remaining") == Some("0") || retry.is_some()))
+    {
+        let seconds = retry
+            .and_then(|value| value.parse::<u64>().ok())
+            .or_else(|| {
+                header("x-ratelimit-reset")?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_sub(now)
+            });
+        let when = match seconds {
+            Some(s @ 1..=86_400) => format!("约 {} 分钟后重试", s.div_ceil(60)),
+            _ => "请稍后重试".to_owned(),
+        };
+        return format!("GitHub 请求次数已达上限，{when}。也可打开「帮助 → 所有版本与校验信息」。");
+    }
+    format!("无法获取{what}（HTTP {status}）")
+}
+
+fn fetch_json(agent: &ureq::Agent, url: &str, limit: u64, what: &str) -> Result<String, String> {
+    let mut request = agent
+        .get(url)
+        .header("User-Agent", concat!("RUPORA/", env!("CARGO_PKG_VERSION")));
+    if url == RELEASES_API {
+        request = request.header("Accept", "application/vnd.github+json");
+    }
+    let mut response = request.call().map_err(|error| match error {
+        ureq::Error::Timeout(_) => format!("获取{what}超时，请稍后重试"),
+        _ => format!("无法获取{what}，请检查网络连接（{error}）"),
+    })?;
+    if !response.status().is_success() {
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs();
+        return Err(http_failure(
+            response.status().as_u16(),
+            response.headers(),
+            now,
+            what,
+        ));
+    }
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(limit + 1)
+        .read_to_string()
+        .map_err(|error| format!("无法读取{what}（{error}）"))?;
+    if body.len() as u64 > limit {
+        return Err(format!("{what}超过大小限制"));
+    }
+    Ok(body)
+}
+
 pub fn check_for_update(current_version: &str) -> Result<UpdateStatus, String> {
     let current = parse_version(current_version)?;
     let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(12)))
         .build();
     let agent: ureq::Agent = config.into();
-    let mut response = agent
-        .get(RELEASES_API)
-        .header("User-Agent", concat!("RUPORA/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|error| format!("update request failed: {error}"))?;
-    let releases_json = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RELEASES_API_BYTES + 1)
-        .read_to_string()
-        .map_err(|error| format!("invalid update response: {error}"))?;
-    if releases_json.len() as u64 > MAX_RELEASES_API_BYTES {
-        return Err("update response exceeds the size limit".to_owned());
-    }
+    let releases_json = fetch_json(&agent, RELEASES_API, MAX_RELEASES_API_BYTES, "版本列表")?;
     let releases: Vec<GitHubRelease> = serde_json::from_str(&releases_json)
         .map_err(|error| format!("invalid update response: {error}"))?;
-    let follows_prereleases = !current.pre.is_empty();
-    let release = releases
-        .into_iter()
-        .filter(|release| !release.draft && (!release.prerelease || follows_prereleases))
-        .filter_map(|release| {
-            parse_version(&release.tag_name)
-                .ok()
-                .map(|version| (version, release))
-        })
-        .max_by(|(left, _), (right, _)| left.cmp(right))
-        .map(|(_, release)| release)
-        .ok_or_else(|| "no compatible releases were found".to_owned())?;
-    let latest = parse_version(&release.tag_name)?;
-    if latest <= current || (release.prerelease && current.pre.is_empty()) {
+    let (latest, release) = latest_release(&current, releases)?;
+    if !latest.cmp_precedence(&current).is_gt() {
         return Ok(UpdateStatus::Current { latest });
     }
 
@@ -214,23 +278,8 @@ pub fn check_for_update(current_version: &str) -> Result<UpdateStatus, String> {
         .ok_or_else(|| "update verification key is not configured in this build".to_owned())
         .and_then(decode_verifying_key)?;
     let target = current_target();
-    let manifest_name = manifest_asset_name(target);
-    let manifest_asset = release
-        .assets
-        .iter()
-        .find(|asset| asset.name == manifest_name)
-        .ok_or_else(|| format!("release does not contain {manifest_name}"))?;
-    let mut manifest_response = agent
-        .get(&manifest_asset.browser_download_url)
-        .header("User-Agent", concat!("RUPORA/", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|error| format!("update manifest request failed: {error}"))?;
-    let manifest_json = manifest_response
-        .body_mut()
-        .with_config()
-        .limit(MAX_MANIFEST_BYTES + 1)
-        .read_to_string()
-        .map_err(|error| format!("cannot read update manifest: {error}"))?;
+    let manifest_url = release.manifest_url(target, &latest)?;
+    let manifest_json = fetch_json(&agent, &manifest_url, MAX_MANIFEST_BYTES, "更新清单")?;
     let payload = verify_manifest(&manifest_json, &public_key, target, &latest)?;
     status_from_release(&current, release, Some(payload))
 }
@@ -244,12 +293,12 @@ fn status_from_release(
         return Err("latest release is still a draft".to_owned());
     }
     let latest = parse_version(&release.tag_name)?;
-    if latest > *current && (!release.prerelease || !current.pre.is_empty()) {
+    if latest.cmp_precedence(current).is_gt() && release.follows_channel(current, &latest) {
         let payload = verified_payload
             .ok_or_else(|| "new release has no verified update manifest".to_owned())?;
         Ok(UpdateStatus::Available(UpdateInfo {
+            page_url: format!("{RELEASES_URL}/tag/v{latest}"),
             version: latest,
-            page_url: release.html_url,
             notes: release
                 .body
                 .unwrap_or_default()
@@ -337,7 +386,6 @@ mod tests {
     fn release(tag: &str, prerelease: bool) -> GitHubRelease {
         GitHubRelease {
             tag_name: tag.to_owned(),
-            html_url: format!("{RELEASES_URL}/tag/{tag}"),
             body: Some("release notes".to_owned()),
             draft: false,
             prerelease,
@@ -485,6 +533,95 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("verified update manifest"));
+    }
+
+    #[test]
+    fn newest_compatible_release_skips_drafts_and_inconsistent_channels() {
+        let choices = || {
+            let mut draft = release("v3.0.0", false);
+            draft.draft = true;
+            vec![
+                draft,
+                release("v2.2.0-alpha.1", false),
+                release("v2.0.1", false),
+                release("v2.1.0", true),
+                release("misc", false),
+                release("v1.1.0", false),
+            ]
+        };
+        let (stable, _) = latest_release(&Version::new(2, 0, 0), choices()).unwrap();
+        assert_eq!(stable, Version::new(2, 0, 1));
+        let alpha = Version::parse("2.0.0-alpha.4").unwrap();
+        let (preview, _) = latest_release(&alpha, choices()).unwrap();
+        assert_eq!(preview.to_string(), "2.2.0-alpha.1");
+    }
+
+    #[test]
+    fn release_links_use_the_repository_and_exact_manifest_target() {
+        let current = Version::new(2, 0, 0);
+        let releases = serde_json::from_str(
+            r#"[{
+            "tag_name": "v2.1.0", "html_url": "https://example.test/",
+            "assets": [{
+                "name": "rupora-update-test-target.json",
+                "browser_download_url": "https://example.test/update.json"
+            }]
+        }]"#,
+        )
+        .unwrap();
+        let (latest, release) = latest_release(&current, releases).unwrap();
+        assert_eq!(
+            release.manifest_url("test-target", &latest).unwrap(),
+            format!("{RELEASES_URL}/download/v2.1.0/rupora-update-test-target.json")
+        );
+        assert!(release.manifest_url("another-target", &latest).is_err());
+        let UpdateStatus::Available(update) =
+            status_from_release(&current, release, Some(verified_payload("2.1.0"))).unwrap()
+        else {
+            panic!("expected an update");
+        };
+        assert_eq!(update.page_url, format!("{RELEASES_URL}/tag/v2.1.0"));
+    }
+
+    #[test]
+    fn github_rate_limits_show_when_to_retry_without_exposing_response_text() {
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("X-RateLimit-Remaining", "0".parse().unwrap());
+        headers.insert("X-RateLimit-Reset", "1397".parse().unwrap());
+        let error = http_failure(403, &headers, 1000, "版本列表");
+        assert!(error.contains("7 分钟后重试") && error.contains("所有版本与校验信息"));
+        headers.insert("Retry-After", "60".parse().unwrap());
+        assert!(http_failure(429, &headers, 1000, "更新清单").contains("1 分钟后重试"));
+        headers.insert("Retry-After", "invalid".parse().unwrap());
+        assert!(http_failure(403, &headers, 1500, "版本列表").contains("稍后重试"));
+        assert!(http_failure(429, &headers, 0, "版本列表").contains("24 分钟后重试"));
+    }
+
+    #[test]
+    fn ordinary_http_failures_do_not_claim_a_rate_limit() {
+        let headers = ureq::http::HeaderMap::new();
+        for code in [403, 404, 503] {
+            assert_eq!(
+                http_failure(code, &headers, 0, "更新清单"),
+                format!("无法获取更新清单（HTTP {code}）")
+            );
+        }
+        assert!(http_failure(429, &headers, 0, "版本列表").contains("稍后重试"));
+    }
+
+    #[test]
+    fn stable_channel_uses_semver_even_when_the_release_flag_is_wrong() {
+        let current = Version::new(2, 0, 0);
+        let beta = release("v2.1.0-beta.1", false);
+        let status = status_from_release(&current, beta, None).unwrap();
+        assert!(matches!(status, UpdateStatus::Current { .. }));
+    }
+
+    #[test]
+    fn build_metadata_alone_is_not_a_new_release() {
+        let current = Version::new(2, 0, 0);
+        let status = status_from_release(&current, release("v2.0.0+build2", false), None).unwrap();
+        assert!(matches!(status, UpdateStatus::Current { .. }));
     }
 
     #[test]

@@ -19,6 +19,10 @@ cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories sources
 cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 ```
 
+修改发布流程时另运行 `python3 scripts/test_release_guard.py -v` 和
+`python3 scripts/test_appimage_tools.py -v`。测试使用合成数据，需要 Python 3.11+ 和 PowerShell 7。
+发版前还应按[发布流程](RELEASE.md)核对实际的 AppImage 构建工具。
+
 `examples/perf_guard.rs` 使用宽松但明确的 CI 上限，防止算法意外退化：
 
 - 解析 2 万个 Markdown 段落不超过 8 秒。

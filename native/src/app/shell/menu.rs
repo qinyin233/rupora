@@ -224,9 +224,17 @@ impl RuporaApp {
     fn help_menu(&mut self, ui: &mut Ui) {
         self.menu_command(ui, "检查更新…", AppCommand::CheckUpdates);
         if self.background.available_update().is_some() {
-            self.menu_command(ui, "打开新版本发布页", AppCommand::OpenReleasePage);
+            self.menu_command(
+                ui,
+                "打开新版本发布页",
+                AppCommand::OpenReleasePage(ReleasePage::Update),
+            );
         }
-        self.menu_command(ui, "所有版本与校验信息", AppCommand::OpenReleasePage);
+        self.menu_command(
+            ui,
+            "所有版本与校验信息",
+            AppCommand::OpenReleasePage(ReleasePage::All),
+        );
         ui.separator();
         self.menu_command(ui, "打开诊断日志目录", AppCommand::OpenDiagnostics);
         self.menu_command(ui, "关于 RUPORA", AppCommand::About);

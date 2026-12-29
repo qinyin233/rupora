@@ -1,5 +1,20 @@
 # 发布、签名与回滚
 
+## 何时发布
+
+小改动在本地验证后直接推送到 `main`。完成重要的用户功能或大版本更新后发布新的
+[GitHub Release](https://github.com/qinyin233/rupora/releases)。开发中的版本按预发布版分发，保留原有的最新稳定版。
+
+1. 更新 `Cargo.toml`、两份 `Cargo.lock`、README 和 CHANGELOG。在
+   `docs/releases/<版本号>.md` 写明主要改动、下载选择和已知限制。工作流从标签对应的提交读取正文，文件缺失时使用 GitHub 自动说明，空文件会阻止发布。
+2. 按[质量门禁](QUALITY.md)做本地验证。运行 `python3 scripts/prepare_appimage.py`，
+   用已登录的 GitHub CLI 读取六个公开的校验值，用 curl 下载两种架构的工具并在临时目录中逐项校验。
+   此命令需要 Python 3.11 或更高版本，不执行工具，也不会改写仓库变量。遇到变化时先按下文核对来源。
+3. 候选提交推送到 `main` 后运行一次 Native Rust CI，确认全部任务通过且运行的提交与候选提交一致。
+   核对安装包和原生操作结果后，在该提交上创建与 Cargo 版本对应的新标签。不要移动已发布的标签。
+4. 跟进 [Native release](https://github.com/qinyin233/rupora/actions/workflows/native-release.yml)
+   到发布完成。核对标签提交、预发布状态、发布说明和所有架构的下载链接，按文末步骤验证校验和、签名清单及来源证明。
+
 ## 产物
 
 推送 `v*` 标签后，工作流首先读取 Cargo 元数据，并要求标签与 `Cargo.toml` 中的版本完全
@@ -30,7 +45,9 @@
 attestation 权限只存在于最终发布任务；更新签名私钥、Windows 证书与 Apple 凭据也只注入
 实际使用它们的步骤。失败后可以重新运行工作流；若上传阶段失败，未完成的内容保持为草稿。
 
-应用内更新检查只接受与当前 Rust target 完全匹配并通过内置公钥验证的清单。缺少公钥、
+应用内检查更新时，稳定版会排除 GitHub 标记为预发布或 SemVer 带预发布标识的版本。
+预发布版可以收到后续预发布和稳定版。只比较版本优先级，构建元数据变化不会触发升级。
+客户端用仓库地址和标签生成下载与发布页链接，只接受与当前 Rust target 完全匹配且通过内置公钥验证的清单。缺少公钥、
 缺少清单、签名无效、版本/架构不一致都会安全失败；应用仍只打开发布页，不在运行中覆盖
 可执行文件。用户可以先验证哈希和来源证明，再运行平台安装程序。这也保留了平台原生回滚
 路径：重新安装上一版本，文档和恢复数据不会被卸载器删除。
@@ -83,7 +100,7 @@ Linux AppImage 构建还需要六个 repository variables，用来固定 Cargo P
 - `APPIMAGE_APPRUN_AARCH64_SHA256`、`APPIMAGE_LINUXDEPLOY_AARCH64_SHA256`、
   `APPIMAGE_PLUGIN_AARCH64_SHA256`
 
-这些值分别对应该架构的 `AppRun`、`linuxdeploy` 和
+Linux runner 调用同一个脚本的 `--cache-target` 模式。校验值分别对应该架构的 `AppRun`、`linuxdeploy` 和
 `linuxdeploy-plugin-appimage` 下载文件。工作流先通过 HTTPS 下载到隔离缓存，逐项核对
 SHA-256 后才赋予执行权限并交给 Cargo Packager；变量缺失、格式错误或上游文件发生变化
 都会让发布安全失败，绝不执行未校验的下载文件。更新这些哈希前，应在隔离环境中核对上游

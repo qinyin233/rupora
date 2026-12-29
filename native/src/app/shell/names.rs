@@ -22,8 +22,11 @@ impl FileNotice {
 
 impl RuporaApp {
     pub(in crate::app) fn footer_message(&mut self, ui: &mut Ui, color: egui::Color32) {
-        let caption =
-            |text: &str| egui::Label::new(RichText::new(text).size(12.).color(color)).truncate();
+        let caption = |text: &str| {
+            egui::Label::new(RichText::new(text).size(12.).color(color))
+                .truncate()
+                .show_tooltip_when_elided(false)
+        };
         let Some((notice, i)) = self
             .file_notice
             .as_ref()
@@ -58,7 +61,7 @@ impl RuporaApp {
         };
         let status = ui.add(caption(&visible)).on_hover_text(&self.status);
         ui.ctx()
-            .accesskit_node_builder(status.id, |node| node.set_label(self.status.as_str()));
+            .accesskit_node_builder(status.id, |node| node.set_value(self.status.as_str()));
     }
 }
 

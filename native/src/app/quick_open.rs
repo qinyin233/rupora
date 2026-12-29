@@ -39,7 +39,9 @@ impl TargetLabel {
         // With no neighbour to distinguish, keep the actual search hit in view.
         if let [label] = labels.as_mut_slice() {
             label.title_prefix = query.matching_grapheme(&label.title).unwrap_or(0);
-            label.subtitle_prefix = query.matching_grapheme(&label.subtitle).unwrap_or(0);
+            if let Some(hit) = query.matching_grapheme(&label.subtitle) {
+                label.subtitle_prefix = hit;
+            }
             return;
         }
         mark_label_prefixes(
@@ -79,9 +81,15 @@ impl Item {
             Some(relative) => relative.display().to_string(),
             None => parent.display().to_string(),
         };
+        // If a filename alone matched, show its enclosing folder instead of
+        // just the beginning of an absolute path. A hit or sibling takes priority.
+        let mut label = TargetLabel::new(title, folder);
+        if let Some(at) = label.subtitle.rfind(std::path::is_separator) {
+            label.subtitle_prefix = at + 1;
+        }
         Self {
             target: Target::File(path.to_owned()),
-            label: TargetLabel::new(title, folder),
+            label,
             detail: path.display().to_string(),
             badge,
         }

@@ -2,7 +2,7 @@ use crate::background::{BackgroundEvent, BackgroundTasks, ExtensionJobResult};
 #[cfg(test)]
 use crate::wysiwyg::*;
 use crate::{
-    app_state::{AppCommand, KeyBindings, PersistedState, ViewMode},
+    app_state::{AppCommand, KeyBindings, PersistedState, ReleasePage, ViewMode},
     diagnostics,
     document::{Document, DocumentSnapshot, EditKind, TextEncoding, watch::ReloadEdit},
     editing::{self, MarkdownCommand, char_to_byte},
@@ -1347,7 +1347,7 @@ impl RuporaApp {
             AppCommand::OpenExtensionConfig => self.open_extension_config(),
             AppCommand::ReloadExtensions => self.reload_extensions(),
             AppCommand::RunExtension(index) => self.start_extension(index),
-            AppCommand::OpenReleasePage => self.open_release_page(),
+            AppCommand::OpenReleasePage(page) => self.open_release_page(page),
             AppCommand::About => self.about_open = true,
             AppCommand::Format(MarkdownCommand::Link) => self.start_link(true),
             AppCommand::Format(command) => self.apply_format(command),
@@ -1379,8 +1379,8 @@ impl RuporaApp {
 
     fn apply_update_result(&mut self, result: Result<UpdateStatus, String>) {
         match result {
-            Ok(UpdateStatus::Current { latest }) => {
-                self.status = format!("当前已是最新版本（{latest}）");
+            Ok(UpdateStatus::Current { .. }) => {
+                self.status = format!("当前已是最新版本（{}）", env!("CARGO_PKG_VERSION"));
             }
             Ok(UpdateStatus::Available(info)) => {
                 self.status = format!("发现新版本 {}，可从“帮助”菜单打开发布页", info.version);
@@ -1392,12 +1392,8 @@ impl RuporaApp {
         }
     }
 
-    fn open_release_page(&mut self) {
-        let url = self
-            .background
-            .available_update()
-            .map(|update| update.page_url.as_str())
-            .unwrap_or(updater::RELEASES_URL);
+    fn open_release_page(&mut self, page: ReleasePage) {
+        let url = page.url(self.background.available_update());
         if let Err(error) = open::that(url) {
             self.show_error("无法打开发布页", &error.to_string());
         }
@@ -1964,12 +1960,27 @@ impl RuporaApp {
         }
     }
 
+    fn update_details(ui: &mut Ui, update: &updater::UpdateInfo) -> bool {
+        ui.label(
+            RichText::new(format!("可用更新：{}", update.version))
+                .color(ui.visuals().hyperlink_color),
+        );
+        if let Some(line) = update.notes.trim().lines().next() {
+            ui.label(line.trim_start_matches('#').trim_start());
+        }
+        ui.label(format!(
+            "已验证更新清单签名 · {} 个安装包",
+            update.artifacts.len()
+        ));
+        ui.weak(format!("{} · 下载后请核对 SHA-256", update.target));
+        ui.button("打开新版本发布页").command_clicked()
+    }
+
     fn about_window(&mut self, root: &mut Ui) {
         if !self.about_open {
             return;
         }
         let mut open = self.about_open;
-        let available_update = self.background.available_update().cloned();
         egui::Window::new("关于 RUPORA")
             .collapsible(false)
             .resizable(false)
@@ -1981,19 +1992,10 @@ impl RuporaApp {
                 ui.label("使用 Rust 与 egui 实现的原生 Markdown 编辑器。");
                 ui.label("编辑、解析、数学公式、Mermaid 与 PDF 导出均不依赖浏览器内核。");
                 ui.add_space(8.0);
-                if let Some(update) = available_update.as_ref() {
-                    ui.label(
-                        RichText::new(format!("可用更新：{}", update.version))
-                            .color(ui.visuals().hyperlink_color),
-                    );
-                    if !update.notes.trim().is_empty() {
-                        ui.label(update.notes.lines().next().unwrap_or_default());
-                    }
-                    ui.label(format!(
-                        "已验证 {} 的 {} 个发布产物",
-                        update.target,
-                        update.artifacts.len()
-                    ));
+                if let Some(update) = self.background.available_update()
+                    && Self::update_details(ui, update)
+                {
+                    self.open_release_page(ReleasePage::Update);
                 }
                 ui.label(format!(
                     "平台：{} / {}",

@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/qinyin233/rupora/actions/workflows/native-ci.yml"><img src="https://github.com/qinyin233/rupora/actions/workflows/native-ci.yml/badge.svg" alt="Native Rust CI"></a>
-  <a href="https://github.com/qinyin233/rupora/releases"><img src="https://img.shields.io/badge/version-2.0.0--alpha.4-f59e0b" alt="Version 2.0.0-alpha.4"></a>
+  <a href="https://github.com/qinyin233/rupora/releases"><img src="https://img.shields.io/badge/version-2.0.0--alpha.5-f59e0b" alt="Version 2.0.0-alpha.5"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.92%2B-000000?logo=rust" alt="Rust 1.92 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="MIT license"></a>
 </p>
@@ -26,12 +26,12 @@
 </p>
 
 > [!IMPORTANT]
-> RUPORA 2 当前处于 `2.0.0-alpha.4` 阶段。可从 [Releases](https://github.com/qinyin233/rupora/releases)
-> 下载 Windows、macOS 和 Linux 预发布安装包；使用前请保留重要文档的独立备份。
+> [RUPORA 2.0.0-alpha.5](https://github.com/qinyin233/rupora/releases/tag/v2.0.0-alpha.5) 是预发布版。
+> 可下载 Windows、macOS 和 Linux 安装包。使用前请保留重要文档的独立备份。
 
 ![左侧文稿架、顶部格式工具、中央正文、右侧大纲和底部视图切换](docs/editor-workspace.png)
 
-*开发版写作视图，使用 egui 离屏渲染。已发布的 alpha.4 仍使用旧界面。另见[深色主题](docs/editor-dark.png)和[界面验证记录](docs/FRONTEND-QA.md)。*
+*写作视图，使用 egui 离屏渲染。另见[深色主题](docs/editor-dark.png)和[界面验证记录](docs/FRONTEND-QA.md)。*
 
 ## 为什么选择 RUPORA
 
@@ -151,7 +151,8 @@ RUPORA 使用原生 Rust 处理窗口、输入、Markdown 编辑、布局、渲�
 - 用 Tab 聚焦图片右侧手柄后，按左右方向键微调 1 px，按住 Shift 则每次调整 16 px
 - 宽度保存在原图片语法后，如 `![白鹭](bird.png)<!-- rupora-width=320 -->`。可设 16 到 4096 px，显示时按可用空间等比缩小。其他 Markdown 阅读器可能忽略这条注释
 - HTML 保留矢量公式和图表。PDF 和打印按纸张等比缩小图片，用双倍分辨率位图显示公式和图表。跨页图片会缩到较大的一侧，另一侧可能留白。系统打印始终使用浅色
-- Ed25519 签名的更新清单、SHA-256 校验、CycloneDX SBOM 和构建来源证明
+- 在「更多 → 帮助」里检查更新。GitHub 暂时限制访问次数时，可以稍后重试，或点「所有版本与校验信息」查看下载页
+- 应用验证更新清单的 Ed25519 签名。下载后可按[发布说明](docs/RELEASE.md#验证与回滚)核对安装包的 SHA-256 和构建来源证明。每个平台另提供 CycloneDX SBOM
 - 默认关闭的进程外扩展服务，具备显式权限、超时和输入/输出资源上限
 - Windows、Linux、macOS CI，以及 x86_64/ARM64 六种发布目标
 

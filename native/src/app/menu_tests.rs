@@ -71,6 +71,55 @@ fn menu(root: &Path, dark: bool) -> (RuporaApp, Context, TreeUpdate) {
 }
 
 #[test]
+fn update_details_distinguish_the_signed_manifest_from_the_download() {
+    let info = updater::UpdateInfo {
+        version: semver::Version::new(2, 1, 0),
+        page_url: format!("{}/tag/v2.1.0", updater::RELEASES_URL),
+        notes: "\n## 新版文稿架\n\n后续说明".into(),
+        target: "x86_64-pc-windows-msvc".into(),
+        artifacts: vec![updater::UpdateArtifact {
+            name: "rupora.exe".into(),
+            url: "https://example.test/rupora.exe".into(),
+            sha256: "1".repeat(64),
+            size: 1024,
+        }],
+    };
+    assert_eq!(ReleasePage::All.url(Some(&info)), updater::RELEASES_URL);
+    assert_eq!(ReleasePage::Update.url(Some(&info)), info.page_url);
+    assert_eq!(ReleasePage::Update.url(None), updater::RELEASES_URL);
+
+    let ctx = context();
+    let out = ctx.run_ui(Default::default(), |ui| {
+        assert!(!RuporaApp::update_details(ui, &info));
+    });
+    let painted = shown_text(&out);
+    for text in [
+        "2.1.0",
+        "新版文稿架",
+        "已验证更新清单签名",
+        "1 个安装包",
+        "下载后请核对 SHA-256",
+    ] {
+        assert!(painted.contains(text), "{painted}");
+    }
+    assert!(!painted.contains("##") && !painted.contains("后续说明"));
+    button(
+        out.platform_output.accesskit_update.as_ref().unwrap(),
+        "打开新版本发布页",
+    );
+}
+
+#[test]
+fn update_status_does_not_relabel_an_installed_build_as_an_older_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.apply_update_result(Ok(UpdateStatus::Current {
+        latest: semver::Version::new(1, 1, 0),
+    }));
+    assert!(app.status.contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
 fn every_main_menu_group_and_insert_command_is_clickable_at_minimum_size() {
     for dark in [false, true] {
         let dir = tempfile::tempdir().unwrap();

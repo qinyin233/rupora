@@ -19,6 +19,7 @@ jobs:
     outputs:
       version: ${{ steps.release.outputs.version }}
       prerelease: ${{ steps.release.outputs.prerelease }}
+      notes: ${{ steps.release_notes.outputs.notes }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -53,6 +54,22 @@ jobs:
           $isPrerelease = $versionWithoutBuildMetadata.Contains("-").ToString().ToLowerInvariant()
           "version=$version" >> $env:GITHUB_OUTPUT
           "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+
+      - name: Read release notes from the tagged commit
+        id: release_notes
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $file = "docs/releases/$env:RELEASE_VERSION.md"
+          if (Test-Path -LiteralPath $file -PathType Leaf) {
+            $body = (Get-Content -LiteralPath $file -Raw -Encoding utf8).Trim()
+            if (-not $body) { throw "Empty release notes: $file" }
+            $boundary = [Guid]::NewGuid().ToString()
+            "notes<<$boundary" >> $env:GITHUB_OUTPUT
+            $body >> $env:GITHUB_OUTPUT
+            $boundary >> $env:GITHUB_OUTPUT
+          }
 
   package:
     name: Package (${{ matrix.artifact }})
@@ -90,6 +107,18 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+
+      - name: Cache verified AppImage build tools
+        if: runner.os == 'Linux'
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/rupora-xdg-cache
+          APPIMAGE_APPRUN_X86_64_SHA256: ${{ vars.APPIMAGE_APPRUN_X86_64_SHA256 }}
+          APPIMAGE_LINUXDEPLOY_X86_64_SHA256: ${{ vars.APPIMAGE_LINUXDEPLOY_X86_64_SHA256 }}
+          APPIMAGE_PLUGIN_X86_64_SHA256: ${{ vars.APPIMAGE_PLUGIN_X86_64_SHA256 }}
+          APPIMAGE_APPRUN_AARCH64_SHA256: ${{ vars.APPIMAGE_APPRUN_AARCH64_SHA256 }}
+          APPIMAGE_LINUXDEPLOY_AARCH64_SHA256: ${{ vars.APPIMAGE_LINUXDEPLOY_AARCH64_SHA256 }}
+          APPIMAGE_PLUGIN_AARCH64_SHA256: ${{ vars.APPIMAGE_PLUGIN_AARCH64_SHA256 }}
+        run: python3 scripts/prepare_appimage.py --cache-target "${{ matrix.target }}"
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -146,83 +175,6 @@ jobs:
           if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
             throw "Release binary was not produced at $binary"
           }
-
-      - name: Cache verified AppImage build tools
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          RELEASE_TARGET: ${{ matrix.target }}
-          XDG_CACHE_HOME: ${{ runner.temp }}/rupora-xdg-cache
-          APPRUN_X86_64_SHA256: ${{ vars.APPIMAGE_APPRUN_X86_64_SHA256 }}
-          LINUXDEPLOY_X86_64_SHA256: ${{ vars.APPIMAGE_LINUXDEPLOY_X86_64_SHA256 }}
-          APPIMAGE_PLUGIN_X86_64_SHA256: ${{ vars.APPIMAGE_PLUGIN_X86_64_SHA256 }}
-          APPRUN_AARCH64_SHA256: ${{ vars.APPIMAGE_APPRUN_AARCH64_SHA256 }}
-          LINUXDEPLOY_AARCH64_SHA256: ${{ vars.APPIMAGE_LINUXDEPLOY_AARCH64_SHA256 }}
-          APPIMAGE_PLUGIN_AARCH64_SHA256: ${{ vars.APPIMAGE_PLUGIN_AARCH64_SHA256 }}
-        run: |
-          set -euo pipefail
-          case "$RELEASE_TARGET" in
-            x86_64-unknown-linux-gnu)
-              arch="x86_64"
-              apprun_sha="$APPRUN_X86_64_SHA256"
-              linuxdeploy_sha="$LINUXDEPLOY_X86_64_SHA256"
-              plugin_sha="$APPIMAGE_PLUGIN_X86_64_SHA256"
-              ;;
-            aarch64-unknown-linux-gnu)
-              arch="aarch64"
-              apprun_sha="$APPRUN_AARCH64_SHA256"
-              linuxdeploy_sha="$LINUXDEPLOY_AARCH64_SHA256"
-              plugin_sha="$APPIMAGE_PLUGIN_AARCH64_SHA256"
-              ;;
-            *)
-              echo "Unsupported AppImage target: $RELEASE_TARGET" >&2
-              exit 1
-              ;;
-          esac
-
-          require_sha256() {
-            local variable_name="$1"
-            local value="$2"
-            if [[ ! "$value" =~ ^[0-9a-fA-F]{64}$ ]]; then
-              echo "$variable_name must be a 64-character SHA-256 repository variable" >&2
-              exit 1
-            fi
-          }
-          require_sha256 "APPIMAGE_APPRUN_${arch^^}_SHA256" "$apprun_sha"
-          require_sha256 "APPIMAGE_LINUXDEPLOY_${arch^^}_SHA256" "$linuxdeploy_sha"
-          require_sha256 "APPIMAGE_PLUGIN_${arch^^}_SHA256" "$plugin_sha"
-
-          tool_dir="$XDG_CACHE_HOME/.cargo-packager/AppImage"
-          mkdir -p -- "$tool_dir"
-          umask 077
-          download_verified() {
-            local url="$1"
-            local output_name="$2"
-            local expected_sha="${3,,}"
-            local temporary_file="$tool_dir/.${output_name}.download"
-            curl --fail --location --silent --show-error \
-              --proto '=https' --proto-redir '=https' --tlsv1.2 \
-              --output "$temporary_file" "$url"
-            local actual_sha
-            actual_sha="$(sha256sum "$temporary_file" | cut -d ' ' -f 1)"
-            if [[ "$actual_sha" != "$expected_sha" ]]; then
-              rm -f -- "$temporary_file"
-              echo "SHA-256 mismatch for $output_name" >&2
-              exit 1
-            fi
-            install -m 0755 -- "$temporary_file" "$tool_dir/$output_name"
-            rm -f -- "$temporary_file"
-          }
-
-          download_verified \
-            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch" \
-            "AppRun-$arch" "$apprun_sha"
-          download_verified \
-            "https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-$arch.AppImage" \
-            "linuxdeploy-$arch.AppImage" "$linuxdeploy_sha"
-          download_verified \
-            "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-$arch.AppImage" \
-            "linuxdeploy-plugin-appimage.AppImage" "$plugin_sha"
 
       - name: Build Linux packages
         if: runner.os == 'Linux'
@@ -677,7 +629,9 @@ jobs:
           files: release-assets/*
           draft: true
           prerelease: ${{ needs.validate.outputs.prerelease == 'true' }}
-          generate_release_notes: true
+          name: RUPORA ${{ needs.validate.outputs.version }}
+          body: ${{ needs.validate.outputs.notes }}
+          generate_release_notes: ${{ needs.validate.outputs.notes == '' }}
           fail_on_unmatched_files: true
 
       - name: Publish the complete draft

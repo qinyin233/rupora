@@ -591,7 +591,10 @@ impl RuporaApp {
                         .color(palette.accent);
                     let response = ui.place(
                         caption,
-                        egui::Label::new(shown).truncate().halign(Align::Min),
+                        egui::Label::new(shown)
+                            .truncate()
+                            .show_tooltip_when_elided(doc.path.is_none())
+                            .halign(Align::Min),
                     );
                     ui.ctx().accesskit_node_builder(response.id, |node| {
                         node.set_value(format!("{lead}{text}"))

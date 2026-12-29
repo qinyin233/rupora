@@ -18,3 +18,10 @@ See `docs/agents/domain.md`.
 
 Validate routine work locally. Dispatch Native Rust CI once for a significant
 change or release candidate, and verify the commit. See `docs/QUALITY.md`.
+
+### Releases
+
+Publish a new GitHub Release for major user-facing updates. Tag the commit
+verified by Native Rust CI and check the published downloads for all six
+targets. Keep prereleases separate from the latest stable release. Routine
+changes go directly to `main` after local validation. See `docs/RELEASE.md`.

@@ -4001,10 +4001,8 @@ fn compact_footer_keeps_the_action_and_distinguishing_filename_visible() {
             let tree = out.platform_output.accesskit_update.unwrap();
             assert!(
                 tree.nodes.iter().any(|(_, node)| {
-                    [node.label(), node.value(), node.description()]
-                        .into_iter()
-                        .flatten()
-                        .any(|s| s.contains(&path))
+                    node.role() == egui::accesskit::Role::Label
+                        && node.value().is_some_and(|s| s.contains(&path))
                 }),
                 "{action} {path}"
             );
@@ -4046,10 +4044,11 @@ fn compact_footer_names_the_saved_file_even_in_a_background_tab() {
     assert!(!painted.contains("北岸"));
     let tree = out.platform_output.accesskit_update.unwrap();
     let path = app.session[0].path.as_ref().unwrap().display().to_string();
+    assert!(app.status.contains(&path));
     assert!(
         tree.nodes
             .iter()
-            .any(|(_, n)| n.label().is_some_and(|s| s.contains(&path)))
+            .any(|(_, n)| n.value() == Some(app.status.as_str()))
     );
 
     app.session[0].edit(EditKind::Typing, None, |text| {
@@ -4058,6 +4057,35 @@ fn compact_footer_names_the_saved_file_even_in_a_background_tab() {
     });
     app.note_saved(0);
     assert!(shown_text(&draw(&mut app)).contains("仍有新修改未保存"));
+}
+
+#[test]
+fn compact_footer_shows_one_complete_tooltip_when_truncated() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    let ctx = panel_input::context();
+    app.status = "已保存完整草稿，请确认文件位置和文稿名称".to_owned();
+    let mut draw = |time, events| {
+        let input = egui::RawInput {
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            ui.set_width(90.);
+            app.footer_message(ui, egui::Color32::BLACK);
+        })
+    };
+    let initial = shown_text(&draw(0., vec![]));
+    draw(0.1, vec![egui::Event::PointerMoved(egui::pos2(16., 8.))]);
+    draw(1., vec![]);
+    let hovered = shown_text(&draw(1.5, vec![]));
+    assert!(
+        initial.contains("已保存") && !initial.contains("文稿名称"),
+        "{initial}"
+    );
+    assert_eq!(hovered.matches("已保存").count(), 2, "{hovered}");
+    assert!(hovered.contains(&app.status), "{hovered}");
 }
 
 #[test]

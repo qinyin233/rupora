@@ -108,6 +108,21 @@ impl Default for KeyBindings {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum ReleasePage {
+    All,
+    Update,
+}
+
+impl ReleasePage {
+    pub(crate) fn url(self, available: Option<&crate::updater::UpdateInfo>) -> &str {
+        match (self, available) {
+            (Self::Update, Some(info)) => &info.page_url,
+            _ => crate::updater::RELEASES_URL,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum AppCommand {
     New,
     CloseDocument,
@@ -144,7 +159,7 @@ pub(crate) enum AppCommand {
     OpenExtensionConfig,
     ReloadExtensions,
     RunExtension(usize),
-    OpenReleasePage,
+    OpenReleasePage(ReleasePage),
     About,
     Format(MarkdownCommand),
     SetView(ViewMode),
