@@ -575,9 +575,12 @@ pub(crate) fn document_line(
     // Try to retain the group as well as the sequence number in names
     // such as “…南岸01” and “…北岸01”. Never cut inside a grapheme cluster.
     let before = &text[..prefix];
+    // Budget for both ellipses and a short distinguishing word. Verify
+    // the result with the actual glyph layout below (including fallback fonts).
+    let keep = ((width / size) as usize).saturating_sub(4).min(4);
     let head = before
         .grapheme_indices(true)
-        .nth(4)
+        .nth(keep)
         .map_or("", |(end, _)| &before[..end]);
     let start = before
         .grapheme_indices(true)
@@ -627,12 +630,8 @@ pub(crate) fn paint_document_label(
         );
     };
     let offset = if name.folder.is_some() { -7.5 } else { 0. };
-    let size = if selected && name.folder.is_none() {
-        14.
-    } else {
-        13.
-    };
-    paint(title, size, offset, palette.text, name.title_prefix);
+    // Changing tabs must not move the distinguishing part of a title.
+    paint(title, 13., offset, palette.text, name.title_prefix);
     if let Some(folder) = &name.folder {
         let color = if selected {
             palette.accent

@@ -337,7 +337,8 @@ mod tests {
         let mut names = labels(&docs);
         mark_title_prefixes(names.iter_mut());
         for (i, name) in names.iter().enumerate() {
-            for width in [116., 174., 216.] {
+            for width in [116., 160., 174., 216.] {
+                let mut previous = None;
                 for dark in [false, true] {
                     for selected in [false, true] {
                         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -354,6 +355,15 @@ mod tests {
                         });
                         let shown = shown_text(&out);
                         assert!(shown.contains(["南", "北"][i]), "{width} {shown}");
+                        if width >= 160. {
+                            assert!(
+                                shown.starts_with("湖岸") && shown.contains(["南岸", "北岸"][i]),
+                                "{width} {shown}"
+                            );
+                        }
+                        if let Some(old) = previous.replace(shown.clone()) {
+                            assert_eq!(old, shown, "title jumped on selection at {width}");
+                        }
                         let label = format!("{}，未保存", name.title);
                         let tree = out.platform_output.accesskit_update.unwrap();
                         assert!(

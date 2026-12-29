@@ -9,6 +9,8 @@ mod export_tests;
 mod field_tests;
 #[path = "app/focus_tests.rs"]
 mod focus_tests;
+#[path = "app/history_tests.rs"]
+mod history_tests;
 #[path = "app/image_tests.rs"]
 mod image_tests;
 #[path = "app/library_tests.rs"]
@@ -1074,6 +1076,39 @@ fn ordered_shortcuts_match_native_individual_commands_and_history() {
             egui::Event::Ime(egui::ImeEvent::Commit("文".into())),
             command_key(Key::I),
             egui::Event::Text("尾".into()),
+        ],
+        vec![
+            egui::Event::Text("北岸🙂".into()),
+            egui::Event::Key {
+                key: Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            },
+            command_key(Key::Z),
+            command_key(Key::Y),
+        ],
+        vec![
+            egui::Event::Text("南岸".into()),
+            egui::Event::Paste("新🙂".into()),
+            egui::Event::Text("行".into()),
+            command_key(Key::Z),
+            command_key(Key::Y),
+        ],
+        vec![
+            egui::Event::Text("甲乙丙".into()),
+            egui::Event::Key {
+                key: Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            panel_input::pressed(Key::Backspace),
+            panel_input::pressed(Key::Delete),
+            egui::Event::Text("稿".into()),
+            command_key(Key::Z),
         ],
         vec![
             right,

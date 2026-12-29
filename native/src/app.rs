@@ -7,7 +7,8 @@ use crate::{
     document::{Document, DocumentSnapshot, EditKind, TextEncoding, watch::ReloadEdit},
     editing::{self, MarkdownCommand, char_to_byte},
     editor::{
-        EditorBookmark, EditorCommand, EditorOptions, EditorSurface, cursor_range_to_char_range,
+        EditIntent, EditorBookmark, EditorCommand, EditorOptions, EditorSurface,
+        cursor_range_to_char_range,
     },
     export,
     extensions::ExtensionRegistry,
@@ -147,6 +148,24 @@ enum InputGroup {
     Standalone,
 }
 
+// Use the same boundaries before the first widget has focus, when a
+// pointer or focus transition forces native replay, and in editor passes.
+fn starts_new_step(previous: &mut Option<EditIntent>, event: &egui::Event) -> bool {
+    let Some(next) = EditIntent::of(event) else {
+        return false;
+    };
+    previous
+        .replace(next)
+        .is_some_and(|last| !next.continues(last))
+}
+
+fn mixed_edits(events: &[egui::Event]) -> bool {
+    let mut intent = None;
+    events
+        .iter()
+        .any(|event| starts_new_step(&mut intent, event))
+}
+
 fn is_editor_event(event: &egui::Event) -> bool {
     matches!(
         event,
@@ -246,6 +265,7 @@ fn split_native_input(
     let mut remaining: VecDeque<_> = std::mem::take(&mut raw.events).into();
     let mut groups: Vec<(Vec<egui::Event>, bool)> = Vec::new();
     let mut previous = InputGroup::Standalone;
+    let mut intent = None;
     while let Some(event) = remaining.pop_front() {
         // Subsequent keyboard runs will be classified again on delivery,
         // once the preceding gesture has established their actual focus.
@@ -253,7 +273,11 @@ fn split_native_input(
             &event,
             groups.is_empty() || (groups.len() == 1 && previous == InputGroup::Keyboard),
         );
-        if group != InputGroup::Standalone && group == previous {
+        if group != previous {
+            intent = None;
+        }
+        let new_step = group == InputGroup::Keyboard && starts_new_step(&mut intent, &event);
+        if group != InputGroup::Standalone && group == previous && !new_step {
             let (events, _) = groups.last_mut().expect("previous input group");
             events.push(event);
             continue;
@@ -637,11 +661,17 @@ impl RuporaApp {
     }
 
     fn initial_placeholder(&self) -> bool {
-        self.session.documents().len() == 1
-            && !self.paste.targets(self.session[0].id())
-            && self.session[0].path.is_none()
-            && !self.session[0].dirty
-            && self.session[0].content.is_empty()
+        let [doc] = self.session.documents() else {
+            return false;
+        };
+        // Undoing the first edit or deleting the final character can return
+        // an untitled note to its clean state while its history is still useful.
+        doc.path.is_none()
+            && !doc.dirty
+            && doc.content.is_empty()
+            && !doc.can_undo()
+            && !doc.can_redo()
+            && !self.paste.targets(doc.id())
     }
 
     fn remove_initial_placeholder(&mut self) {
@@ -809,6 +839,7 @@ impl RuporaApp {
                 // before a queued click or close can run in a hidden window.
                 ((!self.ordered_raw_input.is_empty() || input.viewport().visible() == Some(false))
                     && !input.events.is_empty())
+                    || mixed_edits(&input.events)
                     || input.events.iter().any(|event| {
                         self.input_shortcut_action(event, true).is_some()
                             || matches!(event, egui::Event::Ime(_))
@@ -1102,6 +1133,7 @@ impl RuporaApp {
             .expect("pending editor input");
         if pending.stage.is_none() {
             let mut events = Vec::new();
+            let mut intent = None;
             let mut command = None;
             while let Some(event) = pending.remaining.pop_front() {
                 // Capture the composition baseline only after TextEdit has
@@ -1134,6 +1166,10 @@ impl RuporaApp {
                         events.push(event);
                     }
                     command = Some(next);
+                    break;
+                }
+                if starts_new_step(&mut intent, &event) {
+                    pending.remaining.push_front(event);
                     break;
                 }
                 events.push(event);
@@ -2385,6 +2421,7 @@ impl eframe::App for RuporaApp {
         }
         let command_count = if self.ordered_input_pass.is_some()
             || self.ordered_shell_pending
+            || mixed_edits(&raw.events)
             || raw
                 .events
                 .iter()

@@ -24,8 +24,8 @@ mod input;
 mod navigation;
 mod preview;
 mod source;
-pub(crate) use input::cursor_range_to_char_range;
 use input::*;
+pub(crate) use input::{EditIntent, cursor_range_to_char_range};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ViewMode {
@@ -165,6 +165,7 @@ pub(crate) enum OutlinePosition {
 
 #[derive(Default)]
 pub(crate) struct EditorSurface {
+    last_edit: Option<EditIntent>,
     editor_cursor: Option<CCursorRange>,
     pending_editor_cursor: Option<CCursorRange>,
     focus_on_open: bool,
@@ -520,7 +521,9 @@ impl EditorSurface {
         let outcome = if redo {
             document.redo_selection()
         } else {
-            document.undo_selection()
+            let selection =
+                (self.last_edit == Some(EditIntent::Extend)).then(|| self.current_selection());
+            document.undo_with_selection(selection)
         };
         let Some(outcome) = outcome else {
             return if redo {
@@ -594,6 +597,15 @@ impl EditorSurface {
                         || self.pending_editor_cursor.is_some()
                         || self.editor_widget_id.is_some_and(|id| m.has_focus(id)))
             });
+        let intent = ui.input(|i| i.events.iter().find_map(EditIntent::of));
+        if let Some(intent) = intent {
+            if intent != EditIntent::Extend
+                && self.last_edit.is_none_or(|last| !intent.continues(last))
+            {
+                document.finish_typing_group();
+            }
+            self.last_edit = Some(intent);
+        }
         let mut output = EditorOutput::default();
         match options.mode {
             ViewMode::Edit => {

@@ -1,6 +1,59 @@
 //! Input ordering and source-coordinate boundary operations.
 use super::*;
 
+/// A packet may contain more than one user operation. Keep consecutive
+/// keystrokes of the same kind together, but never absorb a cut or paste.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditIntent {
+    Insert,
+    Backspace,
+    Delete,
+    Clipboard,
+    Move,
+    Extend,
+}
+
+impl EditIntent {
+    pub(crate) fn of(event: &egui::Event) -> Option<Self> {
+        use egui::Event;
+        match event {
+            Event::Text(text) if !text.is_empty() => Some(Self::Insert),
+            Event::Paste(_) | Event::Cut => Some(Self::Clipboard),
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => match key {
+                // Record the caret *before* a following move and *after*
+                // a preceding one, as if these arrived in separate frames.
+                Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown => Some(if modifiers.shift {
+                    Self::Extend
+                } else {
+                    Self::Move
+                }),
+                Key::A if modifiers.command => Some(Self::Move),
+                Key::Backspace => Some(Self::Backspace),
+                Key::Delete => Some(Self::Delete),
+                Key::Enter | Key::Tab => Some(Self::Insert),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn continues(self, previous: Self) -> bool {
+        self == previous && self != Self::Clipboard
+    }
+}
+
 impl EditorSurface {
     /// A source jump must not place the caret at the end of a neighboring
     /// paragraph or in a grid editor that interprets column offsets locally.

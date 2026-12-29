@@ -2303,11 +2303,9 @@ fn product_input_extreme_unicode_delete_undo_roundtrip() {
             );
             let deleted = app.session[0].content.clone();
             frame(&mut app, &ctx, hybrid, vec![key(Key::Z, command())]);
-            // Typing coalescing may group the paste and deletion into one transaction.
-            assert!(
-                app.session[0].content == inserted || app.session[0].content == "AB",
-                "hybrid={hybrid} payload={payload:?} unexpected history={:?}",
-                app.session[0].content
+            assert_eq!(
+                app.session[0].content, inserted,
+                "hybrid={hybrid} payload={payload:?}"
             );
             frame(&mut app, &ctx, hybrid, vec![key(Key::Y, command())]);
             assert_eq!(app.session[0].content, deleted);

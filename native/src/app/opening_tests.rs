@@ -196,6 +196,75 @@ fn background_open_preserves_current_edits_history_and_ime_target() {
 }
 
 #[test]
+fn opening_another_file_preserves_redo_in_a_blank_untitled_document() {
+    for mode in [ViewMode::Hybrid, ViewMode::Split, ViewMode::Edit] {
+        for worker in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("另一篇.md");
+            fs::write(&path, "文件").unwrap();
+            let mut app = isolated_app(dir.path());
+            app.new_document();
+            app.state.view_mode = mode;
+            app.queue_editor_selection(0..0);
+            let ctx = context();
+            frame(&mut app, &ctx, vec![]);
+            let id = app.session[0].id();
+            frame(&mut app, &ctx, vec![egui::Event::Text("新🙂稿".into())]);
+            frame(&mut app, &ctx, vec![command_key(Key::Z)]);
+            assert!(!app.session[0].dirty && app.session[0].content.is_empty());
+            assert!(app.session[0].can_redo());
+            if worker {
+                app.start_open([path.clone()]);
+            } else {
+                app.open_paths([path.clone()]);
+            }
+            finish(&mut app, &ctx);
+            assert_eq!(
+                app.session.index_of(id),
+                Some(0),
+                "{mode:?} worker={worker}"
+            );
+            assert_eq!(app.session.active_index(), Some(1));
+            app.cycle_document(false);
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![command_key(Key::Y)]);
+            assert_eq!(app.session[0].content, "新🙂稿");
+            assert_eq!(app.active_selection(0), 3..3);
+            assert!(app.session[0].dirty);
+            assert_eq!(app.session[1].content, "文件");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "文件");
+        }
+    }
+}
+
+#[test]
+fn opening_another_file_preserves_undo_after_deleting_the_last_character() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("转交.md");
+    fs::write(&path, "外部正文").unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    let id = app.session[0].id();
+    app.state.view_mode = ViewMode::Hybrid;
+    app.queue_editor_selection(0..0);
+    let ctx = context();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![egui::Event::Text("新".into())]);
+    frame(&mut app, &ctx, vec![pressed(Key::Backspace)]);
+    assert!(!app.session[0].dirty && app.session[0].content.is_empty());
+    assert!(app.session[0].can_undo());
+    forward_launch(dir.path(), &mut app, &[path]);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.index_of(id), Some(0));
+    assert_eq!(app.session.active_index(), Some(1));
+    app.cycle_document(false);
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![command_key(Key::Z)]);
+    assert_eq!(app.session[0].content, "新");
+    assert_eq!(app.session[1].content, "外部正文");
+}
+
+#[test]
 fn background_open_replaces_an_untouched_placeholder_in_request_order_and_deduplicates_aliases() {
     let dir = tempfile::tempdir().unwrap();
     let paths: Vec<_> = (0..6)

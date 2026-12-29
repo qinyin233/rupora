@@ -82,6 +82,18 @@ impl EditSelection {
         }
     }
 
+    fn extends_caret(&self, original: &Self) -> bool {
+        let (Some(range), Some(caret)) = (&self.range, &original.range) else {
+            return false;
+        };
+        let anchor = if self.reversed {
+            range.end
+        } else {
+            range.start
+        };
+        !range.is_empty() && caret.is_empty() && anchor == caret.start
+    }
+
     fn outcome(self) -> HistoryOutcome {
         HistoryOutcome {
             selection: self.range,
@@ -641,6 +653,9 @@ impl Document {
             && let Some(previous) = self.undo_history.last_mut()
             && previous.kind == EditKind::Typing
             && previous.after_hash == before_hash
+            // Even callers without native key events must not turn an edit
+            // followed by its inverse into an empty undo transaction.
+            && previous.before_hash != after_hash
             && previous.selection_after == selection_before
             && now.duration_since(previous.created_at) <= TYPING_COALESCE_WINDOW
             && previous.patch.apply_reverse(&mut before)
@@ -698,7 +713,14 @@ impl Document {
     }
 
     pub(crate) fn undo_selection(&mut self) -> Option<EditSelection> {
-        let transaction = self.undo_history.pop()?;
+        self.undo_with_selection(None)
+    }
+
+    pub(crate) fn undo_with_selection(
+        &mut self,
+        extended: Option<EditSelection>,
+    ) -> Option<EditSelection> {
+        let mut transaction = self.undo_history.pop()?;
         let counts = self.counts_before(&self.content, transaction.after_hash);
         if text_hash(&self.content) != transaction.after_hash
             || !transaction.patch.apply_reverse(&mut self.content)
@@ -711,6 +733,14 @@ impl Document {
         let counts = counts
             .and_then(|c| transaction.patch.reverse_counts(&self.content, c))
             .map(|c| (transaction.before_hash, c));
+        // Shift+Arrow can extend the just-typed caret in its own input pass.
+        // Replaying the edit should also restore that directed selection.
+        if self.typing_group_open
+            && let Some(extended) = extended
+            && extended.extends_caret(&transaction.selection_after)
+        {
+            transaction.selection_after = extended;
+        }
         self.redo_history.push(transaction);
         self.typing_group_open = false;
         trim_history(&mut self.redo_history);
@@ -2817,6 +2847,29 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
         assert!(document.external_change_hint().unwrap());
+    }
+
+    #[test]
+    fn inverse_typing_never_leaves_an_empty_undo_transaction() {
+        let mut doc = Document::untitled(1);
+        doc.edit(EditKind::Typing, Some(0..0), |text| {
+            text.push('新');
+            Some(1..1)
+        });
+        doc.edit(EditKind::Typing, Some(1..1), |text| {
+            text.clear();
+            Some(0..0)
+        });
+        assert!(!doc.dirty);
+        assert_eq!(doc.undo().unwrap().selection, Some(1..1));
+        assert_eq!(doc.content, "新");
+        assert!(doc.dirty);
+        doc.undo().unwrap();
+        assert!(doc.content.is_empty() && !doc.dirty);
+        doc.redo().unwrap();
+        assert_eq!(doc.content, "新");
+        doc.redo().unwrap();
+        assert!(doc.content.is_empty() && !doc.dirty);
     }
 
     #[test]
