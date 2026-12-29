@@ -124,3 +124,24 @@ macOS 打包会把 `APPLE_SIGNING_IDENTITY` 显式传给 Cargo Packager，在打
 - GitHub CLI 可验证来源证明：`gh attestation verify <file> --repo qinyin233/rupora`。
 - 回滚时从 Releases 安装上一版本；首次降级前保留应用数据目录中的 `recovery.json` 和
   `logs/`。文档本身始终位于用户选择的位置。
+
+### 一次核对六个平台的安装包
+
+在包含 `examples/verify_release_packages.rs` 的可信源码目录中，使用独立保存的发布公钥。
+维护者可从仓库变量读取公钥。每次下载到一个新目录，避免混入其他版本的文件。
+
+```powershell
+$repo = "qinyin233/rupora"
+$tag = "v2.0.0-alpha.5"
+$dir = "target/release-check/$tag"
+$env:RUPORA_UPDATE_PUBLIC_KEY = gh variable get UPDATE_PUBLIC_KEY_BASE64 --repo $repo
+if ($LASTEXITCODE -or !$env:RUPORA_UPDATE_PUBLIC_KEY) { throw "读取公钥失败" }
+gh release download $tag --repo $repo --dir $dir
+if ($LASTEXITCODE) { throw "下载失败" }
+cargo run --locked --example verify_release_packages -- $tag $dir
+if ($LASTEXITCODE) { throw "安装包验证失败" }
+```
+
+验包程序只读取本地文件，不执行安装包。它按版本和架构推导文件名，验证 6 份清单的 Ed25519 签名、
+目标和版本，再核对 8 个安装包的下载地址、长度与 SHA-256。漏包、混入其他安装包或地址指向错误时，
+程序返回非零退出码。软件物料清单、校验和文件、GitHub 来源证明和平台代码签名另行核对。
