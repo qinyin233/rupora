@@ -39,6 +39,23 @@ cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 
 这些是回归预算，不是硬件性能宣传。Criterion 基准位于 `benches/editor_core.rs`。
 
+## Windows 本地构建空间
+
+项目目录保持在 100 GB（100,000,000,000 字节）以下。开始维护、持续工作每 30 分钟以及大型构建前后检查一次。达到 75 GB 时，先检查可回收空间，在调试构建和测试结束后清理。若预计下一轮会超过上限，先腾出空间。
+
+从仓库根目录用 PowerShell 7 运行。第一条只预览，第二条清理并重新统计，第三条使用隔离样本验证清理范围。
+
+```powershell
+./scripts/clean-builds.ps1
+./scripts/clean-builds.ps1 -Apply
+./scripts/test-clean-builds.ps1
+```
+
+- `BeforeBytes` 和 `AfterBytes` 统计整个项目，包括 Git、`target` 和 `fuzz/target`。跳过目录链接，硬链接按每个文件名计入，因此和磁盘实际释放量可能有差异。`EligibleBytes` 是本次可清理的文件字节数。
+- 默认保留最近 2 小时的调试产物。只处理 `target/debug/deps` 和 `target/debug/examples` 中与 Rust 依赖记录对应的带哈希名的 EXE、PDB，以及 `target/debug/incremental` 下整组过期的编译缓存。加 `-KeepHours 24` 可延长保护时间。遇到构建锁、运行中的调试程序或 Git 已跟踪的调试文件会停止清理。
+- 维护时按上述频率执行，脚本每次只做一次检查或清理。若 `BelowLimit` 仍为 `False`，先定位其他大目录和活跃构建。保留发布包、验收记录、用户文件和全局 Cargo 缓存。
+- 临时回放工程和主工程共用 `target` 时，同包名和版本可能命中旧测试程序。使用不同包名或独立的构建目录，按名称核对实际执行的测试。筛选后运行了 0 项的结果不能作为通过依据。
+
 ## 测试层次
 
 - 单元测试验证文档、编辑、解析、合并、恢复、导出和桌面模块。
