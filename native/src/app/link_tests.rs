@@ -457,6 +457,30 @@ fn heading_picker_handles_explicit_fragment_ids_and_escape_returns_to_fields() {
 }
 
 #[test]
+fn single_filtered_heading_keeps_its_match_visible_and_inserts_full_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let title = format!("{}·南岸·跟踪笔记", "候鸟栖息地与环境调查记录".repeat(5));
+    let source = format!("{}## {title} {{#shore}}\n", "详情\n\n".repeat(40));
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, &source, 2..2);
+    app.open_heading_picker();
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![egui::Event::Text("南".into())]);
+    let frame = editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820., 560.));
+    let shown = picker_text(&frame);
+    assert!(shown.contains("南岸"), "{shown}");
+    send(
+        &mut app,
+        &ctx,
+        vec![pressed(Key::Enter), release_enter(), pressed(Key::Enter)],
+    );
+    assert_eq!(
+        app.session[0].content,
+        source.replacen("详情", &format!("详情[{title}](#shore)"), 1)
+    );
+}
+
+#[test]
 fn abbreviated_heading_choices_insert_the_full_label_and_chosen_anchor() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context();
@@ -469,7 +493,7 @@ fn abbreviated_heading_choices_insert_the_full_label_and_chosen_anchor() {
     app.open_heading_picker();
     send(&mut app, &ctx, vec![]);
     let frame = editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820., 560.));
-    let shown = shown_text(&frame);
+    let shown = picker_text(&frame);
     assert!(shown.contains("南岸") && shown.contains("北岸"), "{shown}");
     let list = frame.platform_output.accesskit_update.as_ref().unwrap();
     node(list, &format!("{common}·北岸"));

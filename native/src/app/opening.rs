@@ -343,6 +343,7 @@ impl RuporaApp {
         };
         if foreground {
             self.status = format!("已打开：{} · {}", path.display(), document.encoding.label());
+            self.file_notice = Some(shell::FileNotice::new(&document, "已打开", &self.status));
             self.remove_initial_placeholder();
             self.store_active_view_state();
             self.session.insert(document);

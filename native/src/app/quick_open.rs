@@ -34,8 +34,14 @@ impl TargetLabel {
         }
     }
 
-    pub fn prepare<'a>(labels: impl Iterator<Item = &'a mut Self>) {
+    pub fn prepare<'a>(labels: impl Iterator<Item = &'a mut Self>, query: &FileQuery) {
         let mut labels: Vec<_> = labels.collect();
+        // With no neighbour to distinguish, keep the actual search hit in view.
+        if let [label] = labels.as_mut_slice() {
+            label.title_prefix = query.matching_grapheme(&label.title).unwrap_or(0);
+            label.subtitle_prefix = query.matching_grapheme(&label.subtitle).unwrap_or(0);
+            return;
+        }
         mark_label_prefixes(
             labels
                 .iter_mut()
@@ -169,7 +175,7 @@ impl QuickOpen {
             .take(LIMIT)
             .map(|(_, item)| item)
             .collect();
-        TargetLabel::prepare(self.items.iter_mut().map(|item| &mut item.label));
+        TargetLabel::prepare(self.items.iter_mut().map(|item| &mut item.label), &query);
     }
 }
 

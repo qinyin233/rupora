@@ -342,6 +342,7 @@ pub struct RuporaApp {
     session: DocumentSession,
     state: PersistedState,
     status: String,
+    file_notice: Option<shell::FileNotice>,
     allow_close: bool,
     waiting_to_exit: bool,
     discard_recovery_on_exit: bool,
@@ -471,6 +472,7 @@ impl RuporaApp {
             session: DocumentSession::default(),
             state,
             status: String::new(),
+            file_notice: None,
             allow_close: false,
             waiting_to_exit: false,
             discard_recovery_on_exit: false,
@@ -622,13 +624,26 @@ impl RuporaApp {
         self.visit_document((current + offset) % count);
     }
 
+    fn document_number(&self, index: usize) -> String {
+        format!("{} / {}", index + 1, self.session.documents().len())
+    }
+
     fn document_position(&self, index: usize) -> String {
-        format!(
-            "{} / {} · {}",
-            index + 1,
-            self.session.documents().len(),
-            self.session[index].title()
-        )
+        let doc = &self.session[index];
+        let number = self.document_number(index);
+        match &doc.path {
+            Some(path) => format!("{number} · {}", path.display()),
+            None => format!("{number} · {}", doc.title()),
+        }
+    }
+
+    fn show_document_position(&mut self, index: usize) {
+        self.status = self.document_position(index);
+        self.file_notice = Some(shell::FileNotice::new(
+            &self.session[index],
+            self.document_number(index),
+            &self.status,
+        ));
     }
 
     // A user-initiated switch should leave the editor ready for typing,
@@ -638,7 +653,7 @@ impl RuporaApp {
         if self.session.active_index() != Some(index) {
             return;
         }
-        self.status = self.document_position(index);
+        self.show_document_position(index);
         if !self.dialog_open() {
             self.refocus_editor();
         }
@@ -783,7 +798,7 @@ impl RuporaApp {
                 self.restore_active_view_state();
                 self.select_document(next);
             } else if showing_position {
-                self.status = self.document_position(next);
+                self.show_document_position(next);
             }
         } else {
             self.new_draft();

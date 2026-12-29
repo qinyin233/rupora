@@ -289,10 +289,42 @@ fn quick_open_paints_the_different_parts_of_long_titles_and_directories() {
                     .is_some_and(|desc| desc.ends_with(&path.display().to_string()))
         }));
     }
-    let visible = shown_text(&out);
+    let visible = picker_text(&out);
     for distinctive in ["南岸", "北岸", "东区", "西区"] {
         assert!(visible.contains(distinctive), "{distinctive}: {visible}");
     }
+}
+
+#[test]
+fn single_filtered_result_keeps_the_matching_name_and_parent_visible() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.state.show_sidebar = false;
+    let common = "春季候鸟栖息地调查与周边环境变化记录".repeat(3);
+    let folder = directory.path().join(format!("{common}·西区"));
+    let title = format!("{common}·南岸·跟踪笔记.md");
+    app.state.recent_files.push(folder.join(&title));
+    app.state
+        .recent_files
+        .push(folder.join(format!("{common}·北岸·跟踪笔记.md")));
+    let ctx = context();
+    app.open_quick_open();
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![egui::Event::Text("西区 南".into())]);
+    let out = editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820., 560.));
+    let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+    let mut results = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::ListBoxOption);
+    assert_eq!(results.next().unwrap().1.label(), Some(title.as_str()));
+    assert!(results.next().is_none());
+    let painted = picker_text(&out);
+    assert!(
+        painted.contains("南岸") && painted.contains("西区"),
+        "{painted}"
+    );
 }
 
 #[test]

@@ -3953,6 +3953,114 @@ fn poll_timed_recovery(app: &mut RuporaApp) {
 }
 
 #[test]
+fn compact_footer_keeps_the_action_and_distinguishing_filename_visible() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    app.state.view_mode = ViewMode::Split;
+    let ctx = panel_input::context();
+    for area in ["南岸", "北岸"] {
+        let name = format!(
+            "湖岸记录·春季候鸟栖息地调查与周边环境变化·不同季节潮位及栖息地情况统计·{area}·跟踪笔记.md"
+        );
+        let path = directory.path().join(name);
+        fs::write(&path, area).unwrap();
+        assert!(app.open_paths_now([path]));
+    }
+    let draw = |app: &mut RuporaApp, width| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 560.),
+            )),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |root| app.status_bar(root))
+    };
+    for (action, area) in [("已打开", "北岸"), ("已保存", "北岸"), ("1 / 2", "南岸")] {
+        match action {
+            "已保存" => app.note_saved(1),
+            "1 / 2" => app.select_document(0),
+            _ => {}
+        }
+        let path = app
+            .session
+            .active()
+            .unwrap()
+            .path
+            .as_ref()
+            .unwrap()
+            .display()
+            .to_string();
+        for width in [628., 820.] {
+            let out = draw(&mut app, width);
+            let painted = shown_text(&out);
+            assert!(
+                painted.contains(action) && painted.contains(area),
+                "{width} {painted}"
+            );
+            let tree = out.platform_output.accesskit_update.unwrap();
+            assert!(
+                tree.nodes.iter().any(|(_, node)| {
+                    [node.label(), node.value(), node.description()]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| s.contains(&path))
+                }),
+                "{action} {path}"
+            );
+        }
+    }
+    app.status = "仍有新修改未保存 · 已保存此前版本".to_owned();
+    let out = draw(&mut app, 820.);
+    assert!(shown_text(&out).contains("仍有新修改未保存"));
+}
+
+#[test]
+fn compact_footer_names_the_saved_file_even_in_a_background_tab() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(directory.path());
+    let ctx = panel_input::context();
+    for area in ["南岸", "北岸"] {
+        let folder = directory
+            .path()
+            .join(format!("春季候鸟栖息地调查与周边环境变化·{area}"));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("记录.md");
+        fs::write(&path, area).unwrap();
+        assert!(app.open_paths_now([path]));
+    }
+    let draw = |app: &mut RuporaApp| {
+        ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(145.);
+            app.footer_message(ui, egui::Color32::BLACK);
+        })
+    };
+    app.note_saved(0);
+    assert_eq!(app.session.active_index(), Some(1));
+    let out = draw(&mut app);
+    let painted = shown_text(&out);
+    assert!(
+        painted.contains("已保存") && painted.contains("南岸"),
+        "{painted}"
+    );
+    assert!(!painted.contains("北岸"));
+    let tree = out.platform_output.accesskit_update.unwrap();
+    let path = app.session[0].path.as_ref().unwrap().display().to_string();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, n)| n.label().is_some_and(|s| s.contains(&path)))
+    );
+
+    app.session[0].edit(EditKind::Typing, None, |text| {
+        text.push('新');
+        None
+    });
+    app.note_saved(0);
+    assert!(shown_text(&draw(&mut app)).contains("仍有新修改未保存"));
+}
+
+#[test]
 fn footer_describes_the_last_completed_draft_without_claiming_a_file_save() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());
@@ -4838,10 +4946,31 @@ fn source_audit_programmatic_cross_block_selection_survives_rendering() {
 // Layout jobs retain the original text even after elision. Check the glyphs
 // that egui actually laid out, independently from the spoken label.
 pub(super) fn shown_text(out: &egui::FullOutput) -> String {
+    glyphs_in(out, |_| true)
+}
+
+// A long title may also occur in the editor, the search field or the shelf.
+// Only glyphs painted inside the accessible result rows count here.
+fn picker_text(out: &egui::FullOutput) -> String {
+    let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+    let rows: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::ListBoxOption)
+        .filter_map(|(_, node)| node.bounds())
+        .collect();
+    glyphs_in(out, |pos| {
+        rows.iter().any(|r| {
+            (r.x0..r.x1).contains(&(pos.x as f64)) && (r.y0..r.y1).contains(&(pos.y as f64))
+        })
+    })
+}
+
+fn glyphs_in(out: &egui::FullOutput, inside: impl Fn(egui::Pos2) -> bool) -> String {
     out.shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) => Some(
+            egui::Shape::Text(t) if inside(t.pos) => Some(
                 t.galley
                     .rows
                     .iter()

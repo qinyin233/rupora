@@ -135,6 +135,8 @@ impl RuporaApp {
                 path.display()
             )
         };
+        self.file_notice =
+            (!document.dirty).then(|| shell::FileNotice::new(document, "已保存", &self.status));
         self.saves.forget(document.id());
         self.recovered_copies.remove(&document.id());
         self.external_changes.forget(document.id());

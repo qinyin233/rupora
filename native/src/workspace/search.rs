@@ -180,6 +180,34 @@ impl FileQuery {
         }
     }
 
+    /// The byte offset of a useful excerpt in the *original* label. Case
+    /// conversion and NFC may change byte counts, even before the match.
+    pub fn matching_grapheme(&self, label: &str) -> Option<usize> {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        if self.text.is_empty() {
+            return None;
+        }
+        let key = normalize(label);
+        let at = key.rfind(&self.text).or_else(|| {
+            self.words
+                .iter()
+                .flat_map(|word| word.split('/'))
+                .filter(|word| !word.is_empty())
+                .filter_map(|word| key.rfind(word))
+                .max()
+        })?;
+        let (index, _) = key
+            .grapheme_indices(true)
+            .enumerate()
+            .take_while(|(_, (start, _))| *start <= at)
+            .last()?;
+        label
+            .grapheme_indices(true)
+            .nth(index)
+            .map(|(byte, _)| byte)
+    }
+
     pub fn rank(&self, text: &str) -> Option<u8> {
         if self.text.is_empty() {
             return Some(0);
@@ -239,6 +267,25 @@ mod tests {
             truncated: false,
             skipped_directories: 0,
         })
+    }
+
+    #[test]
+    fn matching_offsets_use_the_original_graphemes_even_after_normalization() {
+        let label = "İ Cafe\u{301}·👩‍💻·湖岸.md";
+        for (query, expected) in [
+            ("CAFÉ", "Cafe"),
+            ("💻", "👩"),
+            ("café 岸", "岸"),
+            ("笔记/湖岸", "湖岸"),
+        ] {
+            assert_eq!(
+                FileQuery::new(query).matching_grapheme(label),
+                label.find(expected),
+                "{query}"
+            );
+        }
+        assert!(FileQuery::new("  ").matching_grapheme(label).is_none());
+        assert!(FileQuery::new("其他").matching_grapheme(label).is_none());
     }
 
     #[test]

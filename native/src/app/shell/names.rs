@@ -2,6 +2,66 @@
 use super::*;
 use std::sync::Arc;
 
+// Keep the transient display hint tied to its exact notice and document.
+// A background save can finish while a different tab is active.
+pub(in crate::app) struct FileNotice {
+    document: u64,
+    action: String,
+    message: String,
+}
+
+impl FileNotice {
+    pub(in crate::app) fn new(doc: &Document, action: impl Into<String>, message: &str) -> Self {
+        Self {
+            document: doc.id(),
+            action: action.into(),
+            message: message.to_owned(),
+        }
+    }
+}
+
+impl RuporaApp {
+    pub(in crate::app) fn footer_message(&mut self, ui: &mut Ui, color: egui::Color32) {
+        let caption =
+            |text: &str| egui::Label::new(RichText::new(text).size(12.).color(color)).truncate();
+        let Some((notice, i)) = self
+            .file_notice
+            .as_ref()
+            .filter(|n| n.message == self.status)
+            .and_then(|n| self.session.index_of(n.document).map(|i| (n, i)))
+        else {
+            self.file_notice = None;
+            ui.add(caption(&self.status)).on_hover_text(&self.status);
+            return;
+        };
+
+        // Reserve the whole action or tab position. A title is allowed to
+        // elide in the middle but "12 / 24" must not turn into "12 / …".
+        let lead = format!("{} · ", notice.action);
+        let width = ui.available_width()
+            - ui.painter()
+                .layout_no_wrap(lead.clone(), egui::FontId::proportional(12.), color)
+                .size()
+                .x;
+        let visible = if width >= 36. {
+            let names = document_names(ui, self.session.documents(), &self.state.recent_files);
+            let name = &names.open[i];
+            let prefix = if name.folder.is_some() {
+                name.title.len() + " · ".len() + name.folder_prefix
+            } else {
+                name.title_prefix
+            };
+            let part = document_line(ui, &name.full_name(), prefix, width, 12., color);
+            format!("{lead}{}", part.job.text)
+        } else {
+            notice.action.clone()
+        };
+        let status = ui.add(caption(&visible)).on_hover_text(&self.status);
+        ui.ctx()
+            .accesskit_node_builder(status.id, |node| node.set_label(self.status.as_str()));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ShelfNames {
     pub(super) open: Vec<DocumentTabLabel>,

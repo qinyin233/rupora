@@ -4,6 +4,7 @@ mod keyboard;
 mod menu;
 mod names;
 pub(super) use keyboard::MenuKeys;
+pub(super) use names::FileNotice;
 use names::document_names;
 
 use super::*;
@@ -936,8 +937,7 @@ impl RuporaApp {
                         if reopen {
                             self.execute(AppCommand::ReopenEncoding);
                         }
-                        ui.add(egui::Label::new(caption(&self.status)).truncate())
-                            .on_hover_text(&self.status);
+                        self.footer_message(ui, palette.secondary);
                     });
                 });
             });

@@ -60,10 +60,13 @@ impl Picker {
 
     fn search(&mut self) {
         self.items.clear();
+        let text = match &self.source {
+            Targets::Headings(_) => self.query.trim().trim_start_matches('#'),
+            Targets::Files { .. } => self.query.as_str(),
+        };
+        let query = FileQuery::new(text);
         match &self.source {
             Targets::Headings(headings) => {
-                let text = self.query.trim().trim_start_matches('#');
-                let query = FileQuery::new(text);
                 let mut results = Vec::new();
                 if text.is_empty() {
                     self.count = headings.len();
@@ -110,7 +113,7 @@ impl Picker {
                     .iter()
                     .map(|p| std::borrow::Cow::Borrowed(p.as_path()))
                     .collect();
-                let (count, results) = files.search(&FileQuery::new(&self.query), &exclude, LIMIT);
+                let (count, results) = files.search(&query, &exclude, LIMIT);
                 self.count = count;
                 let base = current.as_deref().and_then(Path::parent).unwrap_or(root);
                 for (_, path) in results {
@@ -140,7 +143,7 @@ impl Picker {
                 }
             }
         }
-        TargetLabel::prepare(self.items.iter_mut().map(|item| &mut item.label));
+        TargetLabel::prepare(self.items.iter_mut().map(|item| &mut item.label), &query);
         self.selected = (!self.items.is_empty()).then_some(0);
     }
 
