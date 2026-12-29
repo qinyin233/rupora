@@ -570,11 +570,8 @@ impl RuporaApp {
                                 ui.ctx().accesskit_node_builder(recent_file.id, |node| {
                                     node.set_description(path.display().to_string());
                                 });
-                                if recent_file
-                                    .on_hover_text(path.display().to_string())
-                                    .reveal_on_focus()
-                                    .command_clicked()
-                                {
+                                path_tooltip(&recent_file, || path.display().to_string());
+                                if recent_file.reveal_on_focus().command_clicked() {
                                     open_path = Some(path.clone());
                                 }
                             }
@@ -626,7 +623,7 @@ impl RuporaApp {
                         node.set_value(format!("{lead}{text}"))
                     });
                     if let Some(path) = &doc.path {
-                        response.on_hover_text(path.display().to_string());
+                        path_tooltip(&response, || path.display().to_string());
                     }
                 }
                 if let Some(index) = activate {
@@ -716,9 +713,7 @@ impl RuporaApp {
                         ui.ctx().accesskit_node_builder(item.id, |node| {
                             node.set_description(path.display().to_string());
                         });
-                        item.on_hover_ui(|ui| {
-                            ui.label(path.display().to_string());
-                        });
+                        path_tooltip(&item, || path.display().to_string());
                     }
                 }
             });

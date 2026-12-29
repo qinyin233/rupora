@@ -128,8 +128,8 @@ impl WorkspaceTree {
             let response = ui.interact(row_rect(i), id, egui::Sense::click());
             let response =
                 paint_action_button(ui, response, icon, &entry.name, prefix, current, palette)
-                    .reveal_on_focus()
-                    .on_hover_text(path.display().to_string());
+                    .reveal_on_focus();
+            path_tooltip(&response, || path.display().to_string());
             ui.ctx().accesskit_node_builder(id, |node| {
                 node.set_description(path.display().to_string());
                 node.set_level(row.depth + 1);

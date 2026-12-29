@@ -50,6 +50,10 @@ fn bounds(tree: &TreeUpdate, name: &str, size: Vec2) -> egui::accesskit::Rect {
     rect
 }
 
+fn center(r: egui::accesskit::Rect) -> egui::Pos2 {
+    egui::pos2(((r.x0 + r.x1) * 0.5) as f32, ((r.y0 + r.y1) * 0.5) as f32)
+}
+
 fn click(
     app: &mut RuporaApp,
     ctx: &Context,
@@ -57,8 +61,7 @@ fn click(
     tree: &TreeUpdate,
     name: &str,
 ) -> TreeUpdate {
-    let r = bounds(tree, name, size);
-    let pos = egui::pos2(((r.x0 + r.x1) * 0.5) as f32, ((r.y0 + r.y1) * 0.5) as f32);
+    let pos = center(bounds(tree, name, size));
     for down in [true, false] {
         editor_frame_at_size(app, ctx, mouse(pos, down), size);
     }
@@ -303,5 +306,62 @@ fn compact_appearance_menu_opens_the_panel_and_resizing_restores_find() {
         assert!(app.state.show_outline && !app.state.show_sidebar);
         editor_frame_at_size(&mut app, &ctx, vec![Event::Text("相".into())], wide);
         assert_eq!(app.find_query, "照相应");
+    }
+}
+
+#[test]
+fn a_long_hover_path_does_not_cover_the_shelf_row_or_intercept_the_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    let paths = ["南岸", "北岸"].map(|side| {
+        let prefix = "湖岸记录·春季候鸟栖息地调查与周边环境变化·".repeat(3);
+        let path = dir.path().join(format!("{prefix}{side}·跟踪笔记.md"));
+        fs::write(&path, side).unwrap();
+        path
+    });
+    assert!(app.open_paths_now(paths));
+    app.select_document(1);
+    let ctx = context();
+    ctx.set_zoom_factor(2.);
+    ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.);
+    let size = egui::vec2(410., 280.);
+    for index in [0, 1] {
+        let tree = draw(&mut app, &ctx, size);
+        let shelf = click(&mut app, &ctx, size, &tree, "文稿架");
+        let title = app.session[index].title();
+        let row = bounds(&shelf, &title, size);
+        let point = center(row);
+        // Move after the previous click's grace period, then let the tooltip settle.
+        for _ in 0..8 {
+            editor_frame_at_size(&mut app, &ctx, vec![], size);
+        }
+        editor_frame_at_size(&mut app, &ctx, vec![Event::PointerMoved(point)], size);
+        for _ in 0..8 {
+            editor_frame_at_size(&mut app, &ctx, vec![], size);
+        }
+        let out = editor_frame_at_size(&mut app, &ctx, vec![], size);
+        let path = app.session[index]
+            .path
+            .as_ref()
+            .unwrap()
+            .display()
+            .to_string();
+        let tip = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == path => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("hover should reveal the path");
+        assert!(
+            f64::from(tip.bottom()) <= row.y0 || f64::from(tip.top()) >= row.y1,
+            "tooltip {tip:?} covers the row {row:?}"
+        );
+        click(&mut app, &ctx, size, &shelf, &title);
+        assert_eq!(app.session.active_index(), Some(index));
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 }

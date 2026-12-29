@@ -509,6 +509,42 @@ pub(crate) fn paint_action_button(
     response
 }
 
+// egui can clamp a long tooltip back over its own button when neither
+// horizontal alignment fits. Pick the roomier vertical side first and
+// limit wrapping to that space. Keep full accessible descriptions.
+pub(crate) fn path_tooltip(response: &egui::Response, text: impl FnOnce() -> String) {
+    let mut tip = egui::Tooltip::for_enabled(response);
+    if !tip.popup.is_open() {
+        return;
+    }
+    let screen = response.ctx.content_rect();
+    let above = response.rect.top() - screen.top();
+    let below = screen.bottom() - response.rect.bottom();
+    let align = if above > below {
+        egui::RectAlign::TOP_START
+    } else {
+        egui::RectAlign::BOTTOM_START
+    };
+    tip.popup = tip.popup.align(align).align_alternatives(&[]);
+    tip.show(|ui| {
+        // Leave room for the popup frame and the gap next to the row.
+        let height = above.max(below) - 24.;
+        let width = ui
+            .spacing()
+            .tooltip_width
+            .min((screen.width() - 32.).max(1.));
+        ui.set_max_width(width);
+        let mut job = egui::text::LayoutJob::simple(
+            text(),
+            TextStyle::Body.resolve(ui.style()),
+            ui.visuals().text_color(),
+            width,
+        );
+        job.wrap.max_rows = (height / ui.text_style_height(&TextStyle::Body)).max(1.) as usize;
+        ui.add(egui::Label::new(job).wrap().show_tooltip_when_elided(false));
+    });
+}
+
 pub(crate) struct DocumentTabResponse {
     pub(crate) response: egui::Response,
     pub(crate) activate: bool,
@@ -564,14 +600,13 @@ pub(crate) fn document_tab(
                     colors.text = palette.secondary;
                 }
                 paint_document_label(ui, response.rect, title, label, selected, colors);
-                let response = response.on_hover_ui(|ui| {
-                    if let Some(path) = path {
-                        ui.label(path.display().to_string());
-                    } else {
-                        ui.label(title);
-                    }
+                path_tooltip(&response, || {
+                    let name =
+                        path.map_or_else(|| title.to_owned(), |path| path.display().to_string());
                     if dirty {
-                        ui.label("有未保存的修改");
+                        format!("有未保存的修改\n{name}")
+                    } else {
+                        name
                     }
                 });
                 activate = response.command_clicked();
@@ -612,9 +647,7 @@ pub(crate) fn document_tab(
                 };
                 ui.ctx()
                     .accesskit_node_builder(close_button.id, |node| node.set_label(name()));
-                close_button.on_hover_ui(|ui| {
-                    ui.label(name());
-                });
+                path_tooltip(&close_button, name);
             });
         });
     if reveal {
@@ -1167,6 +1200,33 @@ mod tests {
                 }).inner;
                 assert!(available.expand(1.0).contains_rect(frame), "width={width}: {frame:?} outside {available:?}");
             });
+        }
+    }
+
+    #[test]
+    fn oversized_paths_leave_the_hovered_row_uncovered_at_each_screen_edge() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(410., 280.));
+        for (x, y) in [(10., 8.), (300., 125.), (10., 235.)] {
+            let ctx = Context::default();
+            install_fonts(&ctx);
+            ctx.memory_mut(|m| m.set_everything_is_visible(true));
+            let row = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(84., 30.));
+            let id = egui::Id::new("path");
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let response = ui.interact(row, id, egui::Sense::click());
+                    path_tooltip(&response, || "候鸟观察记录/".repeat(120));
+                });
+            }
+            let tip = egui::AreaState::load(&ctx, egui::Tooltip::tooltip_id(id, 0))
+                .unwrap()
+                .rect();
+            assert!(screen.expand(0.5).contains_rect(tip), "{tip:?}");
+            assert!(!row.intersects(tip), "tooltip {tip:?} hides {row:?}");
         }
     }
 
