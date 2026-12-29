@@ -251,6 +251,11 @@ impl RuporaApp {
                         });
                         for (i, (label, action)) in filtered.into_iter().enumerate() {
                             let active = self.command_selected == Some(i);
+                            let retry = match action {
+                                AppCommand::CheckUpdates => self.update_retry_label(ui.ctx()),
+                                _ => None,
+                            };
+                            let label = retry.as_deref().unwrap_or(label);
                             let shortcut = shortcut_label(action, &self.state.key_bindings)
                                 .map(|binding| shortcuts::display_shortcut(ui, binding))
                                 .unwrap_or_default();

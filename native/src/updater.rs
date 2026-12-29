@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
@@ -201,30 +201,81 @@ pub fn derive_verifying_key(signing_key: &[u8; 32]) -> [u8; 32] {
         .to_bytes()
 }
 
-fn http_failure(status: u16, headers: &ureq::http::HeaderMap, now: u64, what: &str) -> String {
-    let header = |name: &str| headers.get(name)?.to_str().ok();
-    let retry = header("retry-after");
-    if status == 429
-        || (status == 403 && (header("x-ratelimit-remaining") == Some("0") || retry.is_some()))
-    {
-        let seconds = retry
-            .and_then(|value| value.parse::<u64>().ok())
-            .or_else(|| {
-                header("x-ratelimit-reset")?
-                    .parse::<u64>()
-                    .ok()?
-                    .checked_sub(now)
-            });
-        let when = match seconds {
-            Some(s @ 1..=86_400) => format!("约 {} 分钟后重试", s.div_ceil(60)),
-            _ => "请稍后重试".to_owned(),
-        };
-        return format!("GitHub 请求次数已达上限，{when}。也可打开「帮助 → 所有版本与校验信息」。");
-    }
-    format!("无法获取{what}（HTTP {status}）")
+/// Keep the retry deadline separate from localized messages. The UI may
+/// receive a worker result much later, e.g. after restoring a hidden window.
+#[derive(Debug)]
+pub(crate) enum CheckError {
+    Failed(String),
+    RateLimited(Instant),
 }
 
-fn fetch_json(agent: &ureq::Agent, url: &str, limit: u64, what: &str) -> Result<String, String> {
+impl From<String> for CheckError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl CheckError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Failed(error) => error,
+            Self::RateLimited(until) => {
+                rate_limit_message(until.saturating_duration_since(Instant::now()))
+            }
+        }
+    }
+}
+
+pub(crate) const LIMIT_HINT: &str =
+    "GitHub 请求次数已达上限，仍可打开「帮助 → 所有版本与校验信息」";
+
+pub(crate) fn retry_minutes(wait: Duration) -> u64 {
+    wait.as_millis().div_ceil(60_000).max(1) as u64
+}
+
+pub(crate) fn rate_limit_message(wait: Duration) -> String {
+    let when = if wait.is_zero() {
+        "可重新检查".to_owned()
+    } else {
+        format!("约 {} 分钟后重试", retry_minutes(wait))
+    };
+    format!("GitHub 请求次数已达上限，{when}。也可打开「帮助 → 所有版本与校验信息」。")
+}
+
+fn retry_delay(status: u16, headers: &ureq::http::HeaderMap, now: u64) -> Option<Duration> {
+    let header = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
+    let exhausted = header("x-ratelimit-remaining") == Some(0);
+    let retry = header("retry-after");
+    if status == 429 || (status == 403 && (exhausted || retry.is_some())) {
+        // A reset on its own is also sent on successful requests. It only
+        // governs retries when the primary quota is exhausted.
+        let reset = header("x-ratelimit-reset")
+            .filter(|_| exhausted)
+            .and_then(|utc| utc.checked_sub(now));
+        let seconds = [retry, reset]
+            .into_iter()
+            .flatten()
+            .filter(|s| (1..=86_400).contains(s))
+            .max()
+            .unwrap_or(60);
+        return Some(Duration::from_secs(seconds));
+    }
+    None
+}
+
+fn http_failure(status: u16, headers: &ureq::http::HeaderMap, now: u64, what: &str) -> CheckError {
+    match retry_delay(status, headers, now) {
+        Some(wait) => CheckError::RateLimited(Instant::now() + wait),
+        None => CheckError::Failed(format!("无法获取{what}（HTTP {status}）")),
+    }
+}
+
+fn fetch_json(
+    agent: &ureq::Agent,
+    url: &str,
+    limit: u64,
+    what: &str,
+) -> Result<String, CheckError> {
     let mut request = agent
         .get(url)
         .header("User-Agent", concat!("RUPORA/", env!("CARGO_PKG_VERSION")));
@@ -254,12 +305,16 @@ fn fetch_json(agent: &ureq::Agent, url: &str, limit: u64, what: &str) -> Result<
         .read_to_string()
         .map_err(|error| format!("无法读取{what}（{error}）"))?;
     if body.len() as u64 > limit {
-        return Err(format!("{what}超过大小限制"));
+        return Err(format!("{what}超过大小限制").into());
     }
     Ok(body)
 }
 
 pub fn check_for_update(current_version: &str) -> Result<UpdateStatus, String> {
+    check_with_retry(current_version).map_err(CheckError::message)
+}
+
+pub(crate) fn check_with_retry(current_version: &str) -> Result<UpdateStatus, CheckError> {
     let current = parse_version(current_version)?;
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -281,7 +336,7 @@ pub fn check_for_update(current_version: &str) -> Result<UpdateStatus, String> {
     let manifest_url = release.manifest_url(target, &latest)?;
     let manifest_json = fetch_json(&agent, &manifest_url, MAX_MANIFEST_BYTES, "更新清单")?;
     let payload = verify_manifest(&manifest_json, &public_key, target, &latest)?;
-    status_from_release(&current, release, Some(payload))
+    status_from_release(&current, release, Some(payload)).map_err(Into::into)
 }
 
 fn status_from_release(
@@ -584,17 +639,45 @@ mod tests {
     }
 
     #[test]
-    fn github_rate_limits_show_when_to_retry_without_exposing_response_text() {
+    fn github_rate_limits_respect_both_limits_and_ignore_unrelated_headers() {
+        let mut headers = ureq::http::HeaderMap::new();
+        let delay = |seconds| Some(Duration::from_secs(seconds));
+        headers.insert("X-RateLimit-Reset", "1397".parse().unwrap());
+        assert_eq!(retry_delay(403, &headers, 1000), None);
+        assert_eq!(retry_delay(429, &headers, 1000), delay(60));
+        headers.insert("X-RateLimit-Remaining", "0".parse().unwrap());
+        assert_eq!(retry_delay(403, &headers, 1000), delay(397));
+        let error = http_failure(403, &headers, 1000, "版本列表").message();
+        assert!(error.contains("7 分钟后重试") && error.contains("所有版本与校验信息"));
+        headers.insert("Retry-After", "60".parse().unwrap());
+        assert_eq!(retry_delay(429, &headers, 1000), delay(397));
+        assert_eq!(retry_delay(429, &headers, 1380), delay(60));
+        headers.insert("X-RateLimit-Remaining", "10".parse().unwrap());
+        assert_eq!(retry_delay(403, &headers, 1000), delay(60));
+        assert_eq!(retry_delay(503, &headers, 1000), None);
+        assert_eq!(retry_delay(200, &headers, 1000), None);
+    }
+
+    #[test]
+    fn rate_limits_have_a_bounded_fallback_and_round_up_to_the_next_minute() {
         let mut headers = ureq::http::HeaderMap::new();
         headers.insert("X-RateLimit-Remaining", "0".parse().unwrap());
         headers.insert("X-RateLimit-Reset", "1397".parse().unwrap());
-        let error = http_failure(403, &headers, 1000, "版本列表");
-        assert!(error.contains("7 分钟后重试") && error.contains("所有版本与校验信息"));
-        headers.insert("Retry-After", "60".parse().unwrap());
-        assert!(http_failure(429, &headers, 1000, "更新清单").contains("1 分钟后重试"));
-        headers.insert("Retry-After", "invalid".parse().unwrap());
-        assert!(http_failure(403, &headers, 1500, "版本列表").contains("稍后重试"));
-        assert!(http_failure(429, &headers, 0, "版本列表").contains("24 分钟后重试"));
+        for bad in ["invalid", "0", "86401", "18446744073709551615"] {
+            headers.insert("Retry-After", bad.parse().unwrap());
+            assert_eq!(
+                retry_delay(403, &headers, 1500),
+                Some(Duration::from_secs(60))
+            );
+            assert_eq!(
+                retry_delay(429, &headers, 0),
+                Some(Duration::from_secs(1397))
+            );
+        }
+        assert_eq!(retry_minutes(Duration::from_secs(60)), 1);
+        assert_eq!(retry_minutes(Duration::from_millis(60_001)), 2);
+        assert_eq!(retry_minutes(Duration::from_millis(1)), 1);
+        assert!(rate_limit_message(Duration::ZERO).contains("可重新检查"));
     }
 
     #[test]
@@ -602,11 +685,15 @@ mod tests {
         let headers = ureq::http::HeaderMap::new();
         for code in [403, 404, 503] {
             assert_eq!(
-                http_failure(code, &headers, 0, "更新清单"),
+                http_failure(code, &headers, 0, "更新清单").message(),
                 format!("无法获取更新清单（HTTP {code}）")
             );
         }
-        assert!(http_failure(429, &headers, 0, "版本列表").contains("稍后重试"));
+        assert!(
+            http_failure(429, &headers, 0, "版本列表")
+                .message()
+                .contains("1 分钟后重试")
+        );
     }
 
     #[test]

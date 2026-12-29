@@ -52,6 +52,10 @@ attestation 权限只存在于最终发布任务；更新签名私钥、Windows 
 可执行文件。用户可以先验证哈希和来源证明，再运行平台安装程序。这也保留了平台原生回滚
 路径：重新安装上一版本，文档和恢复数据不会被卸载器删除。
 
+遇到 [GitHub 请求限流](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit)时，客户端读取 `Retry-After` 秒数，仅在 `X-RateLimit-Remaining` 为 0 时采用 `X-RateLimit-Reset`。
+两个等待时间都有效时取较长值。确认限流后，若没有 1 至 86,400 秒内的有效值，先等一分钟。
+等待状态仅在当前会话有效。用户仍可打开「帮助 → 所有版本与校验信息」。到期后恢复手动检查，不会自动重试。
+
 ## 更新清单密钥
 
 更新清单签名与 Windows/macOS 平台代码签名是不同的信任层。首次配置时生成随机 32 字节

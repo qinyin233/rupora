@@ -6,7 +6,7 @@
 
 [Native Rust CI #209](https://github.com/qinyin233/rupora/actions/runs/52472922743) 对 [0493f15](https://github.com/qinyin233/rupora/commit/0493f15922f8900bddc9d63bd9ec6e14b462b9a9) 的五项检查通过。Windows、Linux、macOS 分别通过 1,369、1,367、1,365 项常规测试，各跳过 4 项。Windows 本机另跑 3 项，剩余 1 项由保存中断测试作为子进程调用。
 
-标签 [v2.0.0-alpha.5](https://github.com/qinyin233/rupora/releases/tag/v2.0.0-alpha.5) 指向同一提交。公开文件由 [Native release #5](https://github.com/qinyin233/rupora/actions/runs/52475213777) 生成。 发布后通过 GitHub CLI 重新下载 26 个文件，共 141,761,099 字节。发布页标为预发布，正文与仓库中的[发布说明](releases/2.0.0-alpha.5.md)一致，最新稳定版仍为 [v1.1.0](https://github.com/qinyin233/rupora/releases/tag/v1.1.0)。
+标签 [v2.0.0-alpha.5](https://github.com/qinyin233/rupora/releases/tag/v2.0.0-alpha.5) 指向同一提交。公开文件由 [Native release #5](https://github.com/qinyin233/rupora/actions/runs/52475213777) 生成。发布后通过 GitHub CLI 重新下载 26 个文件，共 141,761,099 字节。发布页标为预发布，正文与仓库中的[发布说明](releases/2.0.0-alpha.5.md)一致，最新稳定版仍为 [v1.1.0](https://github.com/qinyin233/rupora/releases/tag/v1.1.0)。
 
 | 公开下载 | 字节 | SHA-256 |
 | --- | ---: | --- |
@@ -26,7 +26,15 @@
 - 用仓库公钥和候选提交的更新器验证 6 份 Ed25519 清单，逐个核对 8 个安装包的目标、版本、文件名、链接、字节数和哈希。另用[离线验包命令](RELEASE.md#一次核对六个平台的安装包)及上一版 `v2.0.0-alpha.4` 的更新器源码复核。旧源码单独使用本次锁定的依赖构建，用于验证协议兼容性。
 - 提取主程序并检查 PE、Mach-O 和 ELF 文件头。8 个二进制均匹配下载标注的架构，包含本次版本和预期更新公钥。两个 DMG 中均声明 `com.rupora.app`，支持 Markdown 和 txt 文件。两份 deb 和两份 AppImage 的桌面入口均为 `rupora %F`，声明 `text/markdown` 和 `text/plain`。
 
-Windows x64 解出的 `rupora.exe` 为 38,263,296 字节，SHA-256 为 `7db867e0a3584aec9a0f3a9f64122fe3996034c93dbf094970397a5b5425d15d`。两个 Windows 安装程序和该可执行文件均无 Authenticode 签名。macOS 未做 Developer ID 签名或公证。本次没有运行从 GitHub 下载的 Windows 程序，也未做安装、卸载、系统默认打开方式或就地升级验收。下文 Windows 实测使用本机从指定提交编译的程序。
+Windows x64 解出的 `rupora.exe` 为 38,263,296 字节，SHA-256 为 `7db867e0a3584aec9a0f3a9f64122fe3996034c93dbf094970397a5b5425d15d`。两个 Windows 安装程序和该可执行文件均无 Authenticode 签名。macOS 未做 Developer ID 签名或公证。仅运行了从 GitHub 下载的 Windows x64 包中解出的主程序。安装、卸载、系统默认打开方式和就地升级尚未验收。
+
+### 公开包 Windows x64 输入与重开 P59
+
+使用上面核对过的 `rupora.exe`，从合成目录打开 33 字节的 UTF-8 文稿。沿用下文的 Windows 和微软拼音环境，未安装程序、改文件关联或使用剪贴板。
+
+1. 在写作模式标题“南岸”前依次按 `x`、`i`、`n`。候选窗显示“新”，未标记修改，磁盘仍为原文，没有恢复快照。按空格后标题成为“新南岸”。快照中正文 36 字节，原文 33 字节，路径、编码、LF 和文档数组校验和都正确。
+2. 一次 Ctrl+Z 恢复原文并移除快照。一次 Ctrl+Y 恢复“新南岸”。切到分栏，源码和预览一致，复核快照后按 Ctrl+S。逐字节匹配 `# 新南岸\n\n春季观察记录🙂\n`，保留空行、表情和文件末尾换行。
+3. 正常退出后重新启动同一程序，打开刚保存的文件。新的进程恢复分栏，撤销和重做均不可用。依次切换阅读、源码和写作模式，标题和正文一致，没有未保存标记。两次进程退出码均为 0，均无残留快照。保存、重开和再次退出后文件均为 36 字节，SHA-256 为 `ce8d8d39027fe3bef30f2c0bfec43fb45217085958092469c9c78731187a5c5d`。
 
 ### 更新通道
 
@@ -101,10 +109,18 @@ Windows x64 解出的 `rupora.exe` 为 38,263,296 字节，SHA-256 为 `7db867e0
 4. 在两篇文稿各按一次 Ctrl+Z，两份修改都撤销。磁盘仍为刚保存的 34、36 字节。再次验证快照，草稿各为 33 字节，共同原文分别为 34、36 字节。
 5. 在北岸分栏中按 Ctrl+F 全选 `456`，从菜单点「全部保存」再按 3，只有查找框变成 `3`，替换框仍是 `780`。Esc 回到源码。Ctrl+Y 恢复一个“新”，Ctrl+Z 回到“北岸”。两个原件的 SHA-256 均回到测试前的值。正常退出后没有残留快照。
 
+## 限流等待提示 P63、P64
+
+这是标签之后的本地调试构建。测试副本修改了程序目标名和初始窗口大小，将更新器的网络读取替换为本地响应，保留错误处理、后台任务、菜单和状态栏代码。程序 SHA-256 为 `2c4340fb0b5e9f9fe328a373f942f0850ac4b65e041ce9f23367838ded5a37e4`。
+
+- 在 820 × 560 的窗口，从查找框进入「帮助 → 检查更新」。第一次读取模拟 HTTP 403，剩余额度为 0，重置时间为 100 秒后。菜单和底栏都从“约 2 分钟后重试”变为“约 1 分钟后重试”。检查入口被禁用，Home 跳到可用的「所有版本与校验信息」。
+- 倒计时结束时，已经展开的菜单恢复「检查更新」，底栏显示“可以重新检查更新”。第 104 秒仍只有一次读取。第 109 秒手动点击才发生第二次读取，从本地版本列表得到“当前已是最新版本（2.0.0-alpha.5）”。整个模拟过程没有发起更新网络请求。
+- 关闭查找、最小化，再用另一份合成文稿启动，原窗口还原。两份原件仍各 33 字节，哈希不变，两个进程正常退出。命令面板与保存提示优先级另由自动回放验证。
+
 ## 范围和证据
 
 `b74ef95` 本机通过格式、Clippy、1,379 项常规测试、3 项专项测试和 11 个性能场景。应用依赖检查、模糊测试目标编译及其独立锁文件的公告和来源检查均通过。
 
-本机留存的操作记录在 `target/quality/desktop-package-p<N>.json`，N 为每组首个样稿的编号。P55 的系统辅助功能属性和 P61 的两份文件、两次快照核对结果分别保存在 `desktop-package-p55-uia.json` 和 `desktop-package-p61-saves.json`。这些文件只保存合成样稿的观察结果，未提交到仓库。下载检查记录包括 `target/quality/alpha5-verifier/checked-1.json` 和 `attestation-1.json`。
+本机留存的操作记录在 `target/quality/desktop-package-p<N>.json`，N 为每组首个样稿的编号。P55 的系统辅助功能属性和 P61 的两份文件、两次快照核对结果分别保存在 `desktop-package-p55-uia.json` 和 `desktop-package-p61-saves.json`。P59 包含两次启动的 14 次观察和文件校验结果。P63 的读取时点另存于 `rate-window-1/timing.json`。这些文件只保存合成样稿的观察结果，未提交到仓库。下载检查记录包括 `target/quality/alpha5-verifier/checked-1.json` 和 `attestation-1.json`。
 
 Windows ARM64、macOS 和 Linux 只核对了下载物，未做原生输入或启动验收。未覆盖第二种输入法、其他 DPI 或屏幕阅读器朗读。完整范围见[原生验收表](NATIVE-ACCEPTANCE.md)。

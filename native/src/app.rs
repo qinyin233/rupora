@@ -343,6 +343,7 @@ pub struct RuporaApp {
     state: PersistedState,
     status: String,
     file_notice: Option<shell::FileNotice>,
+    update_notice: Option<String>,
     allow_close: bool,
     waiting_to_exit: bool,
     discard_recovery_on_exit: bool,
@@ -473,6 +474,7 @@ impl RuporaApp {
             state,
             status: String::new(),
             file_notice: None,
+            update_notice: None,
             allow_close: false,
             waiting_to_exit: false,
             discard_recovery_on_exit: false,
@@ -1367,11 +1369,30 @@ impl RuporaApp {
         }
     }
 
+    fn update_retry_label(&self, ctx: &Context) -> Option<String> {
+        let wait = self.background.update_retry_after()?;
+        let minutes = updater::retry_minutes(wait);
+        // Only repaint at the next label change while this command is visible.
+        ctx.request_repaint_after(wait.saturating_sub(Duration::from_secs((minutes - 1) * 60)));
+        Some(format!("检查更新 · 约 {minutes} 分钟后重试"))
+    }
+
     fn start_update_check(&mut self) {
-        self.status = match self.background.start_update_check() {
+        let message = match self.background.start_update_check() {
             Ok(()) => "正在后台检查更新…".to_owned(),
             Err(error) => error,
         };
+        self.show_update_message(message);
+    }
+
+    fn show_update_message(&mut self, message: String) {
+        // Only refresh this particular message. A later save or edit owns
+        // the status bar even if the update deadline has not passed yet.
+        self.update_notice = self
+            .background
+            .update_retry_after()
+            .map(|_| message.clone());
+        self.status = message;
     }
 
     fn poll_background(&mut self) {
@@ -1394,7 +1415,7 @@ impl RuporaApp {
             }
             Err(error) => {
                 diagnostics::append_event("WARN", &format!("update check failed: {error}")).ok();
-                self.status = format!("检查更新失败：{error}");
+                self.show_update_message(format!("检查更新失败：{error}"));
             }
         }
     }

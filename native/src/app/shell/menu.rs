@@ -243,7 +243,12 @@ impl RuporaApp {
     }
 
     fn help_menu(&mut self, ui: &mut Ui) {
-        self.menu_command(ui, "检查更新…", AppCommand::CheckUpdates);
+        if let Some(label) = self.update_retry_label(ui.ctx()) {
+            ui.add_enabled(false, Button::new(label))
+                .on_disabled_hover_text(updater::LIMIT_HINT);
+        } else {
+            self.menu_command(ui, "检查更新…", AppCommand::CheckUpdates);
+        }
         if self.background.available_update().is_some() {
             self.menu_command(
                 ui,

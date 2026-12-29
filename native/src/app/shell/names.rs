@@ -34,6 +34,17 @@ impl RuporaApp {
             .and_then(|n| self.session.index_of(n.document).map(|i| (n, i)))
         else {
             self.file_notice = None;
+            if self.update_notice.as_ref() == Some(&self.status) {
+                if let Some(label) = self.update_retry_label(ui.ctx()) {
+                    let info = ui.add(caption(&label)).on_hover_text(updater::LIMIT_HINT);
+                    ui.ctx().accesskit_node_builder(info.id, |node| {
+                        node.set_description(updater::LIMIT_HINT);
+                    });
+                    return;
+                }
+                self.status = "可以重新检查更新".to_owned();
+            }
+            self.update_notice = None;
             ui.add(caption(&self.status)).on_hover_text(&self.status);
             return;
         };

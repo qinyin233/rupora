@@ -110,6 +110,60 @@ fn update_details_distinguish_the_signed_manifest_from_the_download() {
 }
 
 #[test]
+fn update_limit_keeps_the_manual_link_and_gets_skipped_by_menu_navigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx, tree) = menu(dir.path(), true);
+    let until = Instant::now() + Duration::from_secs(3530);
+    app.background
+        .start_update_check_with(move || Err(updater::CheckError::RateLimited(until)))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.background.poll().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let label = "检查更新 · 约 59 分钟后重试";
+    let manual = "所有版本与校验信息";
+    let group = click(&mut app, &ctx, button(&tree, "帮助"));
+    button(&group, label);
+    let item = |name| {
+        group
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .unwrap()
+    };
+    assert!(item(label).1.is_disabled());
+    assert!(!item(manual).1.is_disabled());
+    move_to(&mut app, &ctx, Key::Home, manual);
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+
+    app.open_command_palette();
+    send(&mut app, &ctx, vec![]);
+    let filtered = send(&mut app, &ctx, vec![Event::Text("检查更新".into())]);
+    assert!(filtered.nodes.iter().any(|(_, n)| n.label() == Some(label)));
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert!(!app.command_palette_open);
+    assert!(!app.background.update_check_running());
+    assert!(app.status.contains("59 分钟后重试"));
+    let limited = send(&mut app, &ctx, vec![]);
+    assert!(limited.nodes.iter().any(|(_, n)| {
+        n.value() == Some(label) && n.description() == Some(updater::LIMIT_HINT)
+    }));
+    app.status = "已保存文稿".to_owned();
+    let saved = send(&mut app, &ctx, vec![]);
+    assert!(
+        saved
+            .nodes
+            .iter()
+            .any(|(_, n)| n.value() == Some("已保存文稿"))
+    );
+    assert!(app.update_notice.is_none());
+    assert!(app.background.update_retry_after().is_some());
+    assert_eq!(app.session[0].content, "山水");
+}
+
+#[test]
 fn update_status_does_not_relabel_an_installed_build_as_an_older_version() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());

@@ -4,12 +4,13 @@ use std::{
     path::Path,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
+    time::{Duration, Instant},
 };
 
 use crate::{
     document::{DocumentSnapshot, SnapshotToken},
     extensions::{self, ExtensionInvocation, ExtensionRegistry, ExtensionService},
-    updater::{self, UpdateInfo, UpdateStatus},
+    updater::{self, CheckError, UpdateInfo, UpdateStatus},
 };
 
 /// The caller snapshots the target before starting work. A tab index is not an identity.
@@ -34,7 +35,8 @@ pub(crate) enum BackgroundEvent {
 /// Polling never blocks. Dropping this module detaches workers, as closing the app did before;
 /// their existing updater/extension timeouts still govern the underlying work.
 pub(crate) struct BackgroundTasks {
-    update_receiver: Option<Receiver<Result<UpdateStatus, String>>>,
+    update_receiver: Option<Receiver<Result<UpdateStatus, CheckError>>>,
+    update_retry_at: Option<Instant>,
     extension_receiver: Option<Receiver<Result<ExtensionJobResult, String>>>,
     extension_registry: ExtensionRegistry,
     available_update: Option<UpdateInfo>,
@@ -44,6 +46,7 @@ impl BackgroundTasks {
     pub fn new(extension_registry: ExtensionRegistry) -> Self {
         Self {
             update_receiver: None,
+            update_retry_at: None,
             extension_receiver: None,
             extension_registry,
             available_update: None,
@@ -52,6 +55,12 @@ impl BackgroundTasks {
 
     pub fn update_check_running(&self) -> bool {
         self.update_receiver.is_some()
+    }
+
+    pub fn update_retry_after(&self) -> Option<Duration> {
+        self.update_retry_at?
+            .checked_duration_since(Instant::now())
+            .filter(|wait| !wait.is_zero())
     }
 
     pub fn extension_running(&self) -> bool {
@@ -71,7 +80,7 @@ impl BackgroundTasks {
     }
 
     pub fn start_update_check(&mut self) -> Result<(), String> {
-        self.start_update_check_with(|| updater::check_for_update(env!("CARGO_PKG_VERSION")))
+        self.start_update_check_with(|| updater::check_with_retry(env!("CARGO_PKG_VERSION")))
     }
 
     /// Returns the selected service name. Reloading configuration cannot change an active job.
@@ -90,10 +99,17 @@ impl BackgroundTasks {
         let update = match self.update_receiver.as_ref().map(Receiver::try_recv) {
             Some(Ok(result)) => Some(result),
             Some(Err(TryRecvError::Empty)) | None => None,
-            Some(Err(TryRecvError::Disconnected)) => Some(Err("更新检查线程意外结束".to_owned())),
+            Some(Err(TryRecvError::Disconnected)) => {
+                Some(Err("更新检查线程意外结束".to_owned().into()))
+            }
         };
         if let Some(result) = update {
             self.update_receiver = None;
+            self.update_retry_at = match &result {
+                Err(CheckError::RateLimited(until)) => Some(*until),
+                _ => None,
+            };
+            let result = result.map_err(CheckError::message);
             match &result {
                 Ok(UpdateStatus::Current { .. }) => self.available_update = None,
                 Ok(UpdateStatus::Available(info)) => self.available_update = Some(info.clone()),
@@ -115,12 +131,15 @@ impl BackgroundTasks {
     }
 
     // Only the blocking I/O operation varies in tests; task lifecycle and polling stay real.
-    fn start_update_check_with(
+    pub(crate) fn start_update_check_with(
         &mut self,
-        check: impl FnOnce() -> Result<UpdateStatus, String> + Send + 'static,
+        check: impl FnOnce() -> Result<UpdateStatus, CheckError> + Send + 'static,
     ) -> Result<(), String> {
         if self.update_check_running() {
             return Err("正在检查更新…".to_owned());
+        }
+        if let Some(wait) = self.update_retry_after() {
+            return Err(updater::rate_limit_message(wait));
         }
         let (sender, receiver) = mpsc::channel();
         thread::Builder::new()
@@ -174,10 +193,7 @@ impl BackgroundTasks {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        time::{Duration, Instant},
-    };
+    use std::fs;
 
     use super::*;
 
@@ -308,7 +324,7 @@ mod tests {
         assert!(tasks.poll().is_empty());
 
         tasks
-            .start_update_check_with(|| Err("retry update".to_owned()))
+            .start_update_check_with(|| Err("retry update".to_owned().into()))
             .unwrap();
         tasks
             .start_extension_with(0, request(43), |_, _, _| Err("retry extension".to_owned()))
@@ -321,6 +337,43 @@ mod tests {
             "retry extension".to_owned()
         ))));
         assert!(tasks.poll().is_empty());
+    }
+
+    #[test]
+    fn rate_limits_prevent_launching_another_worker_and_expire_without_retrying() {
+        let (_directory, mut tasks) = configured_tasks();
+        let retry_at = Instant::now() + Duration::from_secs(105);
+        tasks
+            .start_update_check_with(move || Err(CheckError::RateLimited(retry_at)))
+            .unwrap();
+        let results = completions(&mut tasks, 1);
+        assert!(
+            matches!(&results[..], [BackgroundEvent::UpdateChecked(Err(message))] if message.contains("2 分钟后重试"))
+        );
+        assert!(!tasks.update_check_running());
+        for _ in 0..2 {
+            assert!(
+                tasks
+                    .start_update_check_with(|| panic!("must not contact GitHub"))
+                    .unwrap_err()
+                    .contains("2 分钟后重试")
+            );
+            assert_eq!(tasks.update_retry_at, Some(retry_at));
+            assert!(!tasks.update_check_running());
+        }
+
+        // Simulate the deadline passing. No sleeping or automatic HTTP retry.
+        tasks.update_retry_at = Some(Instant::now() - Duration::from_secs(1));
+        assert!(tasks.update_retry_after().is_none());
+        assert!(tasks.poll().is_empty());
+        tasks
+            .start_update_check_with(|| Err(CheckError::Failed("offline".into())))
+            .unwrap();
+        assert_eq!(
+            completions(&mut tasks, 1),
+            vec![BackgroundEvent::UpdateChecked(Err("offline".into()))]
+        );
+        assert!(tasks.update_retry_at.is_none());
     }
 
     #[test]
@@ -346,7 +399,7 @@ mod tests {
         assert_eq!(tasks.available_update(), Some(&info));
 
         tasks
-            .start_update_check_with(|| Err("offline".to_owned()))
+            .start_update_check_with(|| Err("offline".to_owned().into()))
             .unwrap();
         assert_eq!(
             completions(&mut tasks, 1),
