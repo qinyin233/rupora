@@ -39,6 +39,17 @@ cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 
 这些是回归预算，不是硬件性能宣传。Criterion 基准位于 `benches/editor_core.rs`。
 
+### 所见即所得集成测试
+
+[tests/wysiwyg](../tests/wysiwyg/main.rs) 中的往返编辑和表格回归共用一个测试程序，避免每个文件都链接一份编辑器和调试符号。原来的 `--test wysiwyg_<模块名>` 改为 `--test wysiwyg <模块名>::`。例如，以下命令分别运行整组和单元格用例。
+
+```bash
+cargo test --locked --test wysiwyg
+cargo test --locked --test wysiwyg table_cell_regressions::
+```
+
+新增这类用例时，在现有模块追加测试，或者在同一目录新建模块并在 `main.rs` 声明。`wysiwyg_fuzz_regressions` 和 `projection_fuzz` 仍可单独运行。
+
 ## Windows 本地构建空间
 
 项目目录保持在 100 GB（100,000,000,000 字节）以下。开始维护、持续工作每 30 分钟以及大型构建前后检查一次。达到 75 GB 时，先检查可回收空间，在调试构建和测试结束后清理。若预计下一轮会超过上限，先腾出空间。
