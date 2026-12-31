@@ -398,20 +398,8 @@ impl TablePreview {
         let Some(item) = self.cells.iter().find(|item| item.rect.contains(position)) else {
             return false;
         };
-        let galley = &item.galley;
-        if !galley
-            .rect
-            .translate(item.position.to_vec2())
-            .contains(position)
-        {
+        let Some(character) = glyph_at(&item.galley, position - item.position) else {
             return false;
-        }
-        let local = position - item.position;
-        let cursor = galley.cursor_from_pos(local);
-        let character = if local.x < galley.pos_from_cursor(cursor).center().x {
-            cursor.index.0.saturating_sub(1)
-        } else {
-            cursor.index.0
         };
         self.model
             .runs(&self.model.cells[item.index])

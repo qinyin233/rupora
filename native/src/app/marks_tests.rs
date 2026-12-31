@@ -170,6 +170,149 @@ fn match_ordinal_wraps_and_reveals_the_source_after_emoji() {
 }
 
 #[test]
+fn changing_find_viewport_keeps_the_chosen_match_in_sight() {
+    let source = format!(
+        "{}一只白鹭经过。\n\n{}",
+        "面向湖面，等待日出。\n\n".repeat(64),
+        "返程的脚步。\n\n".repeat(8)
+    );
+    for mode in [
+        ViewMode::Hybrid,
+        ViewMode::Edit,
+        ViewMode::Split,
+        ViewMode::Preview,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context();
+        let mut app = with_find(dir.path(), &ctx, mode, &source, "白鹭");
+        shortcut_editor_frame(&mut app, &ctx, vec![pressed(Key::Enter)]);
+        let expected = if mode == ViewMode::Split { 2 } else { 1 };
+        assert_eq!(
+            marks(&settled(&mut app, &ctx)).len(),
+            expected,
+            "{mode:?} initial"
+        );
+        let selection = app.active_selection(0);
+        let token = app.session[0].snapshot_token();
+        ctx.set_zoom_factor(1.7);
+        let size = egui::vec2(590., 350.);
+        for expanded in [false, true] {
+            if expanded {
+                app.open_find(FindField::Replacement);
+            }
+            for _ in 0..6 {
+                editor_frame_at_size(&mut app, &ctx, vec![], size);
+            }
+            let output = editor_frame_at_size(&mut app, &ctx, vec![], size);
+            let field = if expanded {
+                FindField::Replacement
+            } else {
+                FindField::Query
+            };
+            assert!(ctx.memory(|m| m.has_focus(field.id())));
+            assert_eq!(app.session[0].snapshot_token(), token);
+            assert_eq!(app.active_selection(0), selection, "{mode:?}");
+            assert_eq!(
+                marks(&output).len(),
+                expected,
+                "{mode:?} expanded={expanded}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scrolling_away_from_a_match_stops_resize_following_until_the_next_jump() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let source = format!("白鹭在湖边。\n\n{}", "微风拂过芦苇。\n\n".repeat(100));
+    let mut app = with_find(dir.path(), &ctx, ViewMode::Edit, &source, "白鹭");
+    shortcut_editor_frame(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    let current = settled(&mut app, &ctx);
+    let point = marks(&current)[0].center();
+    let mut wheel = wheel_event();
+    if let egui::Event::MouseWheel { delta, .. } = &mut wheel {
+        delta.y = -500.;
+    }
+    shortcut_editor_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::PointerMoved(point), wheel],
+    );
+    assert!(marks(&settled(&mut app, &ctx)).is_empty());
+    let size = egui::vec2(700., 480.);
+    for _ in 0..8 {
+        editor_frame_at_size(&mut app, &ctx, vec![], size);
+    }
+    assert!(marks(&editor_frame_at_size(&mut app, &ctx, vec![], size)).is_empty());
+    assert!(ctx.memory(|m| m.has_focus(FindField::Query.id())));
+    editor_frame_at_size(&mut app, &ctx, vec![pressed(Key::Enter)], size);
+    for _ in 0..5 {
+        editor_frame_at_size(&mut app, &ctx, vec![], size);
+    }
+    assert_eq!(
+        marks(&editor_frame_at_size(&mut app, &ctx, vec![], size)).len(),
+        1
+    );
+}
+
+#[test]
+fn hovering_plain_writing_text_leaves_the_following_lines_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.);
+    let mut app = with_find(
+        dir.path(),
+        &ctx,
+        ViewMode::Hybrid,
+        "# 湖面\n\n清晨的芦苇\n\n白鹭在远处。",
+        "",
+    );
+    let point = at(&settled(&mut app, &ctx), "清晨的芦苇", 2);
+    shortcut_editor_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(point)]);
+    let frame = settled(&mut app, &ctx);
+    assert!(!shown_text(&frame).contains("点击编辑第"));
+    assert_eq!(frame.platform_output.cursor_icon, egui::CursorIcon::Text);
+    assert!(ctx.memory(|m| m.has_focus(FindField::Query.id())));
+}
+
+#[test]
+fn only_hovering_link_text_suggests_opening_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.);
+    let mut app = with_find(
+        dir.path(),
+        &ctx,
+        ViewMode::Hybrid,
+        "# 湖面\n\n访问[调查记录](bird.md)的附件",
+        "",
+    );
+    for (character, is_link) in [(1, false), (3, true), (7, false)] {
+        let point = at(&settled(&mut app, &ctx), "访问调查记录的附件", character);
+        shortcut_editor_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(point)]);
+        // Let the pointer velocity settle before checking the tooltip.
+        for _ in 0..10 {
+            shortcut_editor_frame(&mut app, &ctx, vec![]);
+        }
+        let frame = settled(&mut app, &ctx);
+        assert_eq!(
+            shown_text(&frame).contains("点击打开链接"),
+            is_link,
+            "character {character}"
+        );
+        assert_eq!(
+            frame.platform_output.cursor_icon,
+            if is_link {
+                egui::CursorIcon::PointingHand
+            } else {
+                egui::CursorIcon::Text
+            }
+        );
+    }
+}
+
+#[test]
 fn reading_jumps_keep_visible_content_and_reveal_only_hidden_syntax() {
     for source in [
         "# 在北岸\n\n**白鹭**",

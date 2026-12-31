@@ -1618,11 +1618,8 @@ impl EditorSurface {
                                             }
                                             let activation_id = ui.make_persistent_id(("activate-block", block.id));
                                             let response = ui
-                                                .interact(preview.rect, activation_id, egui::Sense::click_and_drag())
-                                                .on_hover_text(format!(
-                                                    "点击编辑第 {} 行开始的 Markdown 块；Ctrl+点击打开链接",
-                                                    block.line
-                                                ));
+                                                .interact(preview.rect, activation_id, egui::Sense::click_and_drag());
+                                            let response = preview.mapping.writing_hover(response);
                                             if matches!(preview.mapping, NativePointerMapping::Table(_)) {
                                                 response.widget_info(|| {
                                                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "编辑表格内容")

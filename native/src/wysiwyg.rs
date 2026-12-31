@@ -2010,6 +2010,13 @@ impl VisualProjection {
         })
     }
 
+    pub(crate) fn link_at(&self, character: usize) -> bool {
+        let at = self.runs.partition_point(|run| run.range.end <= character);
+        self.runs
+            .get(at)
+            .is_some_and(|run| run.style.link && run.range.contains(&character))
+    }
+
     pub fn runs_for(&self, edited: &str) -> Vec<VisualRun> {
         let Some(change) = text_change(&self.text, edited) else {
             return self.runs.clone();

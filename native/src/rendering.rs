@@ -332,7 +332,46 @@ pub(crate) enum NativePointerMapping {
     },
 }
 
+// A text cursor points between characters. Use the glyph beneath the
+// pointer, including the right half of the final character of a link.
+fn glyph_at(galley: &egui::Galley, local: Vec2) -> Option<usize> {
+    if !galley.rect.contains(local.to_pos2()) {
+        return None;
+    }
+    let cursor = galley.cursor_from_pos(local);
+    if local.x < galley.pos_from_cursor(cursor).center().x {
+        cursor.index.0.checked_sub(1)
+    } else {
+        Some(cursor.index.0)
+    }
+}
+
 impl NativePointerMapping {
+    pub(crate) fn writing_hover(&self, response: egui::Response) -> egui::Response {
+        let Some(point) = response.hover_pos() else {
+            return response;
+        };
+        let link = match self {
+            Self::Text(text) => {
+                let local = point - text.galley_pos + egui::vec2(text.galley.rect.left(), 0.);
+                glyph_at(&text.galley, local).is_some_and(|index| text.projection.link_at(index))
+            }
+            Self::Table(table) => table.link_at(point),
+            _ => return response,
+        };
+        if link {
+            let modifier = if cfg!(target_os = "macos") {
+                "⌘"
+            } else {
+                "Ctrl"
+            };
+            return response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{modifier}+点击打开链接"));
+        }
+        response.on_hover_cursor(egui::CursorIcon::Text)
+    }
+
     pub(crate) fn source_byte_at_position(
         &self,
         source: &str,

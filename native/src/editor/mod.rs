@@ -180,6 +180,7 @@ pub(crate) struct EditorSurface {
     pending_editor_cursor: Option<CCursorRange>,
     focus_on_open: bool,
     reveal_find: bool,
+    find_viewport: Option<(crate::document::SnapshotToken, usize, Vec2)>,
     suppress_wheel_tail: bool,
     editor_widget_id: Option<egui::Id>,
     inline_cell_id: Option<egui::Id>,
@@ -558,12 +559,54 @@ impl EditorSurface {
             self.apply_context_command(document, command, output);
         }
     }
+    // Follow an explicit Find jump across reflow only. Scrolling away,
+    // dismissing Find, or switching documents ends the follow.
+    fn follow_find_after_resize(
+        &mut self,
+        ui: &Ui,
+        document: &Document,
+        options: &EditorOptions<'_>,
+    ) {
+        let previous = self.find_viewport.take();
+        let Some(hit) = options.find.and_then(|index| index.selected_char()) else {
+            return;
+        };
+        if !options.keep_selection_visible
+            || !ui.is_enabled()
+            || self.composing()
+            || self.pending_reading.is_some()
+        {
+            return;
+        }
+        let token = document.snapshot_token();
+        let size = ui.available_size();
+        if !self.reveal_find {
+            let Some((prior, at, old_size)) = previous else {
+                return;
+            };
+            if prior != token
+                || at != hit
+                || ui.input(|i| {
+                    i.pointer.is_decidedly_dragging() || i.smooth_scroll_delta().y != 0.0
+                })
+            {
+                return;
+            }
+            if old_size != size && self.pending_editor_cursor.is_none() {
+                self.pending_editor_cursor = self.editor_cursor;
+                self.reveal_find = true;
+            }
+        }
+        self.find_viewport = Some((token, hit, size));
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
         document: &mut Document,
         options: EditorOptions<'_>,
     ) -> EditorOutput {
+        self.follow_find_after_resize(ui, document, &options);
         // Start the caret on the first editable frame, never while loading:
         // programmatic edits with no selection still append before first paint.
         let opening = options.mode != ViewMode::Preview
