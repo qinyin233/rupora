@@ -10,7 +10,7 @@ use crate::{
     editing,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::PathBuf,
     sync::{
@@ -93,21 +93,34 @@ pub(crate) struct Request {
     open_only: bool,
     filter: Option<FileQuery>,
     files: Arc<FileIndex>,
-    tabs: Vec<(DocumentSnapshot, String, bool)>,
+    tabs: Vec<(Arc<DocumentSnapshot>, String, bool)>,
     known: HashSet<PathBuf>,
     skipped: usize,
 }
 
-impl Request {
+/// Reuse unchanged open documents only while the search window is open.
+/// Disk results always come from a fresh read.
+#[derive(Default)]
+pub(crate) struct TabSnapshots {
+    entries: HashMap<SnapshotToken, Arc<DocumentSnapshot>>,
+}
+
+impl TabSnapshots {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     /// Reserve space for the active tab first. A tab too large for this
     /// snapshot must still mask its older saved version in the directory.
     pub fn capture(
+        &mut self,
         query: &str,
         options: &SearchOptions,
         files: &Arc<FileIndex>,
         documents: &[Document],
         active: Option<u64>,
-    ) -> Result<Self, String> {
+    ) -> Result<Request, String> {
+        let mut previous = std::mem::take(&mut self.entries);
         // Validate before copying potentially large open documents.
         let invalid = |s: &str| s.chars().count() > MAX_QUERY || s.contains(['\r', '\n']);
         if query.is_empty() || invalid(query) {
@@ -116,7 +129,7 @@ impl Request {
         if invalid(&options.file_filter) {
             return Err(format!("文件筛选请使用不超过 {MAX_QUERY} 个字符的单行文字"));
         }
-        let mut request = Self {
+        let mut request = Request {
             query: query.to_owned(),
             match_case: options.match_case,
             open_only: options.open_only,
@@ -127,6 +140,7 @@ impl Request {
             known: HashSet::new(),
             skipped: 0,
         };
+        let mut selected = Vec::new();
         let mut budget = OPEN_BYTES;
         let current = |doc: &&Document| Some(doc.id()) == active;
         for doc in documents
@@ -153,15 +167,25 @@ impl Request {
                 continue;
             }
             if let Some(remaining) = budget.checked_sub(doc.content.len()) {
-                request.tabs.push((doc.snapshot(), title, doc.dirty));
+                selected.push((doc, title, previous.remove(&doc.snapshot_token())));
                 budget = remaining;
             } else {
                 request.skipped += 1;
             }
         }
+        // Release excluded, stale and over-budget snapshots before copying
+        // new ones. The reader and this window share the same text allocation.
+        drop(previous);
+        for (doc, title, retained) in selected {
+            let snapshot = retained.unwrap_or_else(|| Arc::new(doc.snapshot()));
+            self.entries.insert(snapshot.token(), snapshot.clone());
+            request.tabs.push((snapshot, title, doc.dirty));
+        }
         Ok(request)
     }
+}
 
+impl Request {
     fn run(self, cancel: &AtomicBool, send: impl Fn(Batch) -> bool) {
         let mut scan = Scan {
             query: &self.query,

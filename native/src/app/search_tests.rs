@@ -621,6 +621,100 @@ fn workspace_search_switches_between_open_tabs_and_files_without_losing_the_quer
     drain(&mut app, &ctx);
     assert_eq!(app.session[0].content, "南岸");
     assert_eq!(app.active_selection(0), 0..0);
+
+    // The next visit starts with the body query selected, even after editing the filter.
+    send(&mut app, &ctx, vec![shortcut()]);
+    let tree = results(&mut app, &ctx);
+    assert_eq!(tree.focus, node(&tree, "搜索正文"));
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "仅已打开", Action::Click)],
+    );
+    send(&mut app, &ctx, vec![egui::Event::Text("南".into())]);
+    let tree = results(&mut app, &ctx);
+    assert_eq!(tree.focus, node(&tree, "搜索正文"));
+    assert_eq!(app.command_query, "南");
+    assert_eq!(app.workspace_search.hits.len(), 1);
+}
+
+#[test]
+fn workspace_controls_keep_the_file_filter_selection_for_the_next_keystroke() {
+    for control in ["重新搜索", "区分英文字母大小写", "仅已打开"] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("湖畔2028.md"), "501").unwrap();
+        let mut app = isolated_app(dir.path());
+        app.new_document();
+        app.insert_text("正文", EditKind::Other);
+        app.queue_editor_selection(0..0);
+        scan(&mut app, dir.path());
+        let ctx = context();
+        send(&mut app, &ctx, vec![]);
+        send(
+            &mut app,
+            &ctx,
+            vec![shortcut(), egui::Event::Text("501".into())],
+        );
+        let tree = results(&mut app, &ctx);
+        send(
+            &mut app,
+            &ctx,
+            vec![target(&tree, "筛选文件名或路径", Action::Focus)],
+        );
+        drain(&mut app, &ctx);
+        let mut select_last = pressed(Key::ArrowLeft);
+        if let egui::Event::Key { modifiers, .. } = &mut select_last {
+            modifiers.shift = true;
+        }
+        send(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("2028".into()), select_last],
+        );
+        let tree = results(&mut app, &ctx);
+        assert_eq!(app.workspace_search.hits.len(), 1);
+        match control {
+            "重新搜索" => {
+                let button = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(control))
+                    .unwrap();
+                let rect = button.1.bounds().unwrap();
+                let point = egui::pos2(
+                    (rect.x0 + rect.x1) as f32 * 0.5,
+                    (rect.y0 + rect.y1) as f32 * 0.5,
+                );
+                for down in [true, false] {
+                    send(&mut app, &ctx, mouse(point, down));
+                    drain(&mut app, &ctx);
+                }
+            }
+            "仅已打开" => {
+                for _ in 0..2 {
+                    send(&mut app, &ctx, vec![pressed(Key::Tab)]);
+                    drain(&mut app, &ctx);
+                }
+                let tree = send(&mut app, &ctx, vec![]);
+                assert_eq!(tree.focus, node(&tree, control));
+                send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+            }
+            _ => {
+                send(&mut app, &ctx, vec![target(&tree, control, Action::Click)]);
+            }
+        }
+        send(&mut app, &ctx, vec![egui::Event::Text("6".into())]);
+        let tree = results(&mut app, &ctx);
+        assert_eq!(app.command_query, "501", "{control}");
+        let filter = node(&tree, "筛选文件名或路径");
+        assert_eq!(tree.focus, filter, "{control}");
+        assert_eq!(
+            tree.nodes.iter().find(|n| n.0 == filter).unwrap().1.value(),
+            Some("2026"),
+            "{control}"
+        );
+        assert_eq!(app.session[0].content, "正文");
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@ use crate::{
     document::SnapshotToken,
     workspace::{
         FileIndex,
-        content::{Hit, LIMIT, MAX_QUERY, Progress, Request, SearchOptions, Target, Worker},
+        content::{Hit, LIMIT, MAX_QUERY, Progress, SearchOptions, TabSnapshots, Target, Worker},
     },
 };
 use std::sync::Arc;
@@ -33,11 +33,13 @@ fn active_field(ui: &Ui) -> egui::Id {
 pub(super) struct WorkspaceSearch {
     pub(super) open: bool,
     query: String,
+    editing_filter: bool,
     options: SearchOptions,
     index: Option<Arc<FileIndex>>,
     tabs: Vec<(SnapshotToken, bool)>,
     active: Option<u64>,
     worker: Worker,
+    snapshots: TabSnapshots,
     start: Option<Instant>,
     pub(super) hits: Vec<Hit>,
     pub(super) progress: Progress,
@@ -49,6 +51,7 @@ impl WorkspaceSearch {
     pub(super) fn close(&mut self) {
         self.open = false;
         self.worker.cancel();
+        self.snapshots.clear();
         self.hits.clear();
         self.tabs.clear();
         self.index = None;
@@ -84,6 +87,9 @@ impl WorkspaceSearch {
         if reset {
             self.worker.cancel();
             self.query.clone_from(&app.command_query);
+            if self.query.is_empty() {
+                self.snapshots.clear();
+            }
             self.index = Some(app.library.files.clone());
             self.active = app.session.active_id();
             self.tabs.clear();
@@ -134,7 +140,7 @@ impl WorkspaceSearch {
                     || app.workspace.is_none())
             {
                 self.start = None;
-                let request = Request::capture(
+                let request = self.snapshots.capture(
                     &self.query,
                     &self.options,
                     &app.library.files,
@@ -202,6 +208,17 @@ impl WorkspaceSearch {
     fn controls(&mut self, app: &mut RuporaApp, ui: &mut Ui, palette: AppPalette) -> (bool, bool) {
         let id = query_id();
         let opening = std::mem::take(&mut app.command_focus_requested);
+        let show_filters = app.workspace.is_some()
+            || app.session.documents().len() > 1
+            || !self.options.file_filter.is_empty();
+        // Press and release can span frames. Tab may move through several
+        // buttons. Keep the last text field and its TextEdit selection.
+        let focus = ui.memory(|m| m.focused());
+        if opening || !show_filters || focus == Some(id) {
+            self.editing_filter = false;
+        } else if focus == Some(filter_id()) {
+            self.editing_filter = true;
+        }
         if opening {
             ui.memory_mut(|memory| memory.request_focus(id));
             let mut edit = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -242,7 +259,6 @@ impl WorkspaceSearch {
                 let changed = case.command_clicked();
                 if changed {
                     self.options.match_case = !self.options.match_case;
-                    field.request_focus();
                 }
                 let refresh = ui
                     .add(AppIconButton {
@@ -259,16 +275,15 @@ impl WorkspaceSearch {
                 ui.ctx()
                     .accesskit_node_builder(refresh.id, |node| node.set_label("重新搜索"));
                 let retry = refresh.command_clicked();
-                if retry {
-                    field.request_focus();
-                }
                 (field, changed, retry)
             })
             .inner;
-        let filters = (app.workspace.is_some()
-            || app.session.documents().len() > 1
-            || !self.options.file_filter.is_empty())
-            && self.filters(ui, palette, app.workspace.is_some());
+        let open_only = self.options.open_only;
+        let filters = show_filters && self.filters(ui, palette, app.workspace.is_some());
+        if changed || refresh || open_only != self.options.open_only {
+            let resume = if self.editing_filter { filter_id() } else { id };
+            ui.memory_mut(|m| m.request_focus(resume));
+        }
         (changed || response.changed() || filters, refresh)
     }
 
@@ -320,7 +335,6 @@ impl WorkspaceSearch {
                     .on_hover_text("只搜索已打开的文稿，包括未保存的修改");
                 if scope.command_clicked() {
                     self.options.open_only = !self.options.open_only;
-                    ui.memory_mut(|m| m.request_focus(query_id()));
                     changed = true;
                 }
             }

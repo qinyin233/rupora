@@ -28,6 +28,44 @@ fn collect(request: Request) -> Batch {
 }
 
 #[test]
+fn query_changes_share_unchanged_snapshots_and_release_stale_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("南岸.md");
+    let second = dir.path().join("北岸.md");
+    fs::write(&first, "南风").unwrap();
+    fs::write(&second, "北风🌊").unwrap();
+    let mut docs = [
+        Document::open(&first).unwrap(),
+        Document::open(&second).unwrap(),
+    ];
+    let files = index(dir.path());
+    let mut cache = TabSnapshots::default();
+    let mut options = SearchOptions::default();
+    let request = cache.capture("风", &options, &files, &docs, None).unwrap();
+    let south = Arc::downgrade(&request.tabs[0].0);
+    let north = Arc::downgrade(&request.tabs[1].0);
+    assert_eq!(collect(request).hits.len(), 2);
+
+    docs[1].commit_edit(EditKind::Other, None, None, "北风🙂".into());
+    let request = cache
+        .capture("北风", &options, &files, &docs, Some(docs[1].id()))
+        .unwrap();
+    assert!(north.upgrade().is_none());
+    assert!(Arc::ptr_eq(&south.upgrade().unwrap(), &request.tabs[1].0));
+    assert_eq!(request.tabs[0].0.text(), "北风🙂");
+    let edited = Arc::downgrade(&request.tabs[0].0);
+    assert!(collect(request).hits[0].source.dirty);
+
+    options.file_filter = "北岸".into();
+    let request = cache.capture("🙂", &options, &files, &docs, None).unwrap();
+    assert!(south.upgrade().is_none());
+    assert!(Arc::ptr_eq(&edited.upgrade().unwrap(), &request.tabs[0].0));
+    assert_eq!(collect(request).hits[0].selection, 2..3);
+    cache.clear();
+    assert!(edited.upgrade().is_none());
+}
+
+#[test]
 fn tabs_override_saved_text_and_untitled_drafts_take_priority() {
     let dir = tempfile::tempdir().unwrap();
     let child = dir.path().join("子文件夹");
@@ -41,10 +79,12 @@ fn tabs_override_saved_text_and_untitled_drafts_take_priority() {
         doc.commit_edit(EditKind::Other, None, None, "草稿 Draft".into());
     }
     let active = Some(docs[1].id());
-    let stale =
-        Request::capture("stored", &SearchOptions::default(), &files, &docs, active).unwrap();
-    let request =
-        Request::capture("draft", &SearchOptions::default(), &files, &docs, active).unwrap();
+    let stale = TabSnapshots::default()
+        .capture("stored", &SearchOptions::default(), &files, &docs, active)
+        .unwrap();
+    let request = TabSnapshots::default()
+        .capture("draft", &SearchOptions::default(), &files, &docs, active)
+        .unwrap();
     docs[0].commit_edit(EditKind::Other, None, None, "later".into());
     assert!(collect(stale).hits.is_empty());
     let results = collect(request);
@@ -64,17 +104,18 @@ fn tabs_override_saved_text_and_untitled_drafts_take_priority() {
     assert_eq!(results.hits[2].matched, "DRAFT");
     assert!(
         collect(
-            Request::capture(
-                "draft",
-                &SearchOptions {
-                    match_case: true,
-                    ..Default::default()
-                },
-                &files,
-                &docs,
-                active
-            )
-            .unwrap()
+            TabSnapshots::default()
+                .capture(
+                    "draft",
+                    &SearchOptions {
+                        match_case: true,
+                        ..Default::default()
+                    },
+                    &files,
+                    &docs,
+                    active
+                )
+                .unwrap()
         )
         .hits
         .is_empty()
@@ -102,8 +143,11 @@ fn search_uses_the_document_decoder_and_does_not_claim_or_write_files() {
     fs::write(root.join("ignored.rs"), text).unwrap();
     let locked = Document::open(root.join("a.md")).unwrap();
     let files = index(root);
-    let all =
-        collect(Request::capture("汉字", &SearchOptions::default(), &files, &[], None).unwrap());
+    let all = collect(
+        TabSnapshots::default()
+            .capture("汉字", &SearchOptions::default(), &files, &[], None)
+            .unwrap(),
+    );
     assert_eq!(all.progress.skipped, 1);
     assert_eq!(all.progress.scanned, 3);
     assert_eq!(all.hits.len(), 6);
@@ -152,7 +196,9 @@ fn path_and_tab_filters_apply_before_snapshots_reads_and_result_limits() {
             open_only,
             ..Default::default()
         };
-        Request::capture("hit", &options, &files, &docs, Some(docs[1].id())).unwrap()
+        TabSnapshots::default()
+            .capture("hit", &options, &files, &docs, Some(docs[1].id()))
+            .unwrap()
     };
 
     let filtered = request("CAFÉ 资料", false);
@@ -192,7 +238,7 @@ fn filters_handle_tabs_added_after_scanning_and_reject_invalid_input() {
             file_filter: filter.to_owned(),
             ..Default::default()
         };
-        Request::capture("春天", &options, &files, &docs, None)
+        TabSnapshots::default().capture("春天", &options, &files, &docs, None)
     };
     for filter in ["", "  ", "新稿/章", "章 新稿"] {
         assert_eq!(collect(request(filter).unwrap()).hits.len(), 1);
@@ -214,14 +260,15 @@ fn search_windows_preserve_unicode_locations_and_non_overlapping_results() {
         );
         doc.commit_edit(EditKind::Other, None, None, text.clone());
         let all = collect(
-            Request::capture(
-                term,
-                &SearchOptions::default(),
-                &Arc::default(),
-                &[doc],
-                None,
-            )
-            .unwrap(),
+            TabSnapshots::default()
+                .capture(
+                    term,
+                    &SearchOptions::default(),
+                    &Arc::default(),
+                    &[doc],
+                    None,
+                )
+                .unwrap(),
         );
         assert_eq!(all.hits.len(), 3, "{term}");
         for (hit, pos) in all.hits.iter().zip(text.match_indices(term)) {
@@ -240,7 +287,7 @@ fn search_limits_are_explicit_and_cancelled_batches_do_not_escape() {
     doc.commit_edit(EditKind::Other, None, None, "文".repeat(LIMIT + 1));
     let docs = [doc];
     let request = |query: &str| {
-        Request::capture(
+        TabSnapshots::default().capture(
             query,
             &SearchOptions::default(),
             &Arc::default(),
@@ -298,8 +345,11 @@ fn removed_and_redirected_files_are_skipped_since_the_index_was_built() {
     std::os::unix::fs::symlink(&outside, &path).unwrap();
     #[cfg(windows)]
     let _ = std::os::windows::fs::symlink_file(&outside, &path);
-    let all =
-        collect(Request::capture("hit", &SearchOptions::default(), &files, &[], None).unwrap());
+    let all = collect(
+        TabSnapshots::default()
+            .capture("hit", &SearchOptions::default(), &files, &[], None)
+            .unwrap(),
+    );
     assert!(all.hits.is_empty());
     assert_eq!(all.progress.skipped, 1);
 }
