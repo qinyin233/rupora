@@ -4,11 +4,12 @@ use super::*;
 use crate::{
     document::SnapshotToken,
     workspace::{
-        FileIndex,
+        FileIndex, FileQuery,
         content::{Hit, LIMIT, MAX_QUERY, Progress, SearchOptions, TabSnapshots, Target, Worker},
     },
 };
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 const DEBOUNCE: Duration = Duration::from_millis(160);
 const HEIGHT: f32 = 54.;
@@ -29,6 +30,87 @@ fn active_field(ui: &Ui) -> egui::Id {
     }
 }
 
+// Store two offsets per row, never a copy of the path per match. Results
+// arrive in batches and visible rows can change without a new search.
+#[derive(Clone, Copy, Default)]
+struct Heading {
+    title: usize,
+    folder: usize,
+}
+
+impl Heading {
+    fn prepare(hits: &[Hit], filter: &str) -> Vec<Self> {
+        let mut headings = vec![Self::default(); hits.len()];
+        let Some(first) = hits.first().map(|hit| &hit.source) else {
+            return headings;
+        };
+        if hits.iter().all(|hit| Arc::ptr_eq(first, &hit.source)) {
+            let query = FileQuery::new(filter);
+            let folder = query
+                .matching_grapheme(&first.folder)
+                .or_else(|| first.folder.rfind(std::path::is_separator).map(|at| at + 1));
+            headings.fill(Self {
+                title: query.matching_grapheme(&first.title).unwrap_or(0),
+                folder: folder.unwrap_or(0),
+            });
+        } else {
+            mark_label_prefixes(
+                hits.iter()
+                    .zip(&mut headings)
+                    .map(|(hit, h)| (hit.source.title.as_str(), &mut h.title)),
+            );
+            mark_label_prefixes(
+                hits.iter()
+                    .zip(&mut headings)
+                    .map(|(hit, h)| (hit.source.folder.as_str(), &mut h.folder)),
+            );
+        }
+        headings
+    }
+
+    fn paint(self, ui: &Ui, area: egui::Rect, hit: &Hit, active: bool, palette: AppPalette) {
+        if area.width() <= 0. {
+            return;
+        }
+        let painter = ui.painter_at(area);
+        let title = &hit.source.title;
+        let folder = &hit.source.folder;
+        let color = if active { palette.accent } else { palette.text };
+        let paint = |left: f32, line: Arc<egui::Galley>| {
+            painter.galley(
+                egui::pos2(left, area.center().y - line.size().y * 0.5),
+                line,
+                palette.text,
+            );
+        };
+        if folder.is_empty() {
+            paint(
+                area.left(),
+                document_line(ui, title, self.title, area.width(), 14., color),
+            );
+            return;
+        }
+
+        // Fit both when possible. Even a very long title must leave room
+        // for the directory when several files share a name.
+        let available = (area.width() - 10.).max(1.);
+        let path = document_line(ui, folder, 0, available, 12., palette.secondary);
+        let budget = available - path.size().x.min(available * 0.4);
+        let name = document_line(ui, title, self.title, budget, 14., color);
+        let left = area.left() + name.size().x + 10.;
+        paint(area.left(), name);
+        let remaining = area.right() - left;
+        if remaining > 0. {
+            let path = if path.elided || path.size().x > remaining {
+                document_line(ui, folder, self.folder, remaining, 12., palette.secondary)
+            } else {
+                path
+            };
+            paint(left, path);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WorkspaceSearch {
     pub(super) open: bool,
@@ -42,6 +124,7 @@ pub(super) struct WorkspaceSearch {
     snapshots: TabSnapshots,
     start: Option<Instant>,
     pub(super) hits: Vec<Hit>,
+    headings: Vec<Heading>,
     pub(super) progress: Progress,
     error: Option<String>,
     generation: u64,
@@ -53,6 +136,7 @@ impl WorkspaceSearch {
         self.worker.cancel();
         self.snapshots.clear();
         self.hits.clear();
+        self.headings.clear();
         self.tabs.clear();
         self.index = None;
         self.start = None;
@@ -101,6 +185,7 @@ impl WorkspaceSearch {
             );
             self.progress = Progress::default();
             self.hits.clear();
+            self.headings.clear();
             self.generation = self.generation.wrapping_add(1);
             self.error = None;
             app.command_selected = None;
@@ -125,6 +210,9 @@ impl WorkspaceSearch {
                     break;
                 }
             }
+        }
+        if self.headings.len() != self.hits.len() {
+            self.headings = Heading::prepare(&self.hits, &self.options.file_filter);
         }
         let incoming = empty && !self.hits.is_empty();
         if incoming {
@@ -396,6 +484,7 @@ impl WorkspaceSearch {
                 rect,
                 (self.generation, i),
                 &self.hits[i],
+                self.headings[i],
                 active,
                 palette,
             )
@@ -584,6 +673,7 @@ fn result_row(
     rect: egui::Rect,
     key: (u64, usize),
     hit: &Hit,
+    heading: Heading,
     active: bool,
     palette: AppPalette,
 ) -> egui::Response {
@@ -642,52 +732,36 @@ fn result_row(
             palette.secondary
         },
     );
-    let draw = |parts: &[(&str, f32, egui::Color32, bool)], width: f32, y: f32| {
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = width.max(1.);
-        job.wrap.max_rows = 1;
-        for &(part, size, color, highlight) in parts {
-            let mut format = egui::TextFormat::simple(egui::FontId::proportional(size), color);
-            if highlight {
-                format.background = palette.accent;
-            }
-            job.append(part, 0., format);
-        }
-        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        painter.galley(
-            egui::pos2(x, rect.top() + y - galley.size().y * 0.5),
-            galley,
-            palette.text,
-        );
-    };
-    draw(
-        &[
-            (
-                title,
-                14.,
-                if active { palette.accent } else { palette.text },
-                false,
-            ),
-            ("    ", 12., palette.secondary, false),
-            (folder, 12., palette.secondary, false),
-        ],
-        pos.left() - x - 8.,
-        15.,
+    let area = egui::Rect::from_min_max(
+        egui::pos2(x, rect.top()),
+        egui::pos2(pos.left() - 8., rect.top() + 30.),
     );
-    let before = if rect.width() < 360. && hit.before.chars().count() > 5 {
-        let from = hit.before.char_indices().rev().nth(3).map_or(0, |(i, _)| i);
-        format!("…{}", &hit.before[from..])
-    } else {
-        hit.before.clone()
-    };
-    draw(
-        &[
-            (&before, 13., palette.text, false),
-            (&hit.matched, 13., palette.surface, true),
-            (&hit.after, 13., palette.text, false),
-        ],
-        rect.width() - 20.,
-        37.,
+    heading.paint(ui, area, hit, active, palette);
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = (rect.width() - 20.).max(1.);
+    job.wrap.max_rows = 1;
+    let plain = egui::TextFormat::simple(egui::FontId::proportional(13.), palette.text);
+    let mut before = hit.before.as_str();
+    if rect.width() < 360.
+        && before.graphemes(true).count() > 5
+        && let Some((at, _)) = before.grapheme_indices(true).rev().nth(3)
+    {
+        job.append("…", 0., plain.clone());
+        before = &before[at..];
+    }
+    job.append(before, 0., plain.clone());
+    let mut highlight = plain.clone();
+    highlight.color = palette.surface;
+    highlight.background = palette.accent;
+    job.append(&hit.matched, 0., highlight);
+    job.append(&hit.after, 0., plain);
+    let text = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    painter.galley(
+        egui::pos2(x, rect.top() + 37. - text.size().y * 0.5),
+        text,
+        palette.text,
     );
-    row.on_hover_text(format!("{label}\n{excerpt}"))
+    path_tooltip(&row, || format!("{label}\n{excerpt}"));
+    row
 }

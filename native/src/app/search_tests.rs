@@ -718,6 +718,112 @@ fn workspace_controls_keep_the_file_filter_selection_for_the_next_keystroke() {
 }
 
 #[test]
+fn workspace_results_keep_similar_paths_and_graphemes_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = "春季候鸟栖息地调查与周边环境变化记录".repeat(3);
+    let contents = "等风来e\u{301}xyz归巢\n";
+    let mut app = isolated_app(dir.path());
+    let mut paths = Vec::new();
+    for (branch, side) in [("南堤", "东区"), ("北堤", "西区")] {
+        let folder = dir.path().join(&common).join(branch).join("记录");
+        fs::create_dir_all(&folder).unwrap();
+        for title in ["周报.md".to_owned(), format!("{common}·{side}.md")] {
+            let path = folder.join(title);
+            fs::write(&path, contents).unwrap();
+            paths.push(path);
+        }
+    }
+    app.new_document();
+    scan(&mut app, dir.path());
+    app.state.show_sidebar = false;
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("归巢".into())],
+    );
+    results(&mut app, &ctx);
+    assert_eq!(app.workspace_search.hits.len(), 4);
+    for width in [820., 358.] {
+        let mut frame = || editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(width, 560.));
+        for _ in 0..4 {
+            frame();
+        }
+        let out = frame();
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        for path in &paths {
+            let title = path.file_name().unwrap().to_str().unwrap();
+            let parent = path.parent().unwrap().strip_prefix(dir.path()).unwrap();
+            let label = format!("{title} · 第 1 行，第 9 列 · {}", parent.display());
+            node(tree, &label);
+        }
+        let glyphs = picker_text(&out);
+        for (word, count) in [
+            ("周报.md", 2),
+            ("南堤", 2),
+            ("北堤", 2),
+            ("东区", 1),
+            ("西区", 1),
+            ("e\u{301}xyz归巢", 4),
+        ] {
+            assert_eq!(
+                glyphs.matches(word).count(),
+                count,
+                "{width} {word} {glyphs}"
+            );
+        }
+    }
+    let chosen = app.workspace_search.hits[1].source.clone();
+    send(
+        &mut app,
+        &ctx,
+        vec![pressed(Key::ArrowDown), pressed(Key::Enter)],
+    );
+    drain(&mut app, &ctx);
+    let doc = app.session.active().unwrap();
+    assert!(chosen.matches(doc));
+    assert_eq!(doc.content, contents);
+}
+
+#[test]
+fn filtered_workspace_rows_show_the_matching_path_even_for_repeated_hits_in_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = "候鸟观察记录".repeat(8);
+    let parent = dir.path().join(&common).join("北堤").join("记录");
+    fs::create_dir_all(&parent).unwrap();
+    fs::write(parent.join(format!("{common}·冬季.md")), "归巢\n归巢").unwrap();
+    fs::write(dir.path().join("其他.md"), "归巢").unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    scan(&mut app, dir.path());
+    app.state.show_sidebar = false;
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("归巢".into())],
+    );
+    let tree = results(&mut app, &ctx);
+    assert_eq!(app.workspace_search.hits.len(), 3);
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "筛选文件名或路径", Action::Focus)],
+    );
+    drain(&mut app, &ctx);
+    send(&mut app, &ctx, vec![egui::Event::Text("北堤 冬季".into())]);
+    results(&mut app, &ctx);
+    assert_eq!(app.workspace_search.hits.len(), 2);
+    let out = editor_frame_at_size(&mut app, &ctx, vec![], egui::vec2(820., 560.));
+    let text = picker_text(&out);
+    for word in ["北堤", "冬季"] {
+        assert_eq!(text.matches(word).count(), 2, "{word} {text}");
+    }
+}
+
+#[test]
 fn workspace_file_filters_and_a_result_fit_the_zoomed_minimum_window() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("海岸日记.md"), "春风".repeat(20)).unwrap();

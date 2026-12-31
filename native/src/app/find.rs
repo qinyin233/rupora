@@ -139,29 +139,23 @@ impl RuporaApp {
             .map(|s| if forward { s.end } else { s.start })
             .unwrap_or(if forward { 0 } else { usize::MAX });
         let doc = &self.session[index];
-        let found = if self.find_query.len() <= MAX_LIVE_QUERY {
-            loop {
-                match self.find_index.navigate(
-                    doc,
-                    &self.find_query,
-                    self.find_match_case,
-                    from,
-                    forward,
-                ) {
-                    Poll::Ready(hit) => break hit,
-                    Poll::Pending if can_defer => {
-                        self.pending_find = Some(PendingFind { selection, forward });
-                        return;
-                    }
-                    // F3 from the document must resolve before the editor
-                    // consumes any text in the same input batch.
-                    Poll::Pending => {}
+        let found = loop {
+            match self.find_index.navigate(
+                doc,
+                &self.find_query,
+                self.find_match_case,
+                from,
+                forward,
+            ) {
+                Poll::Ready(hit) => break hit,
+                Poll::Pending if can_defer => {
+                    self.pending_find = Some(PendingFind { selection, forward });
+                    return;
                 }
+                // F3 from the document must resolve before the editor
+                // consumes any text in the same input batch.
+                Poll::Pending => {}
             }
-        } else if forward {
-            editing::find_next(&doc.content, &self.find_query, from, self.find_match_case)
-        } else {
-            editing::find_previous(&doc.content, &self.find_query, from, self.find_match_case)
         };
 
         if let Some(range) = found {

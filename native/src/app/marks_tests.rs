@@ -371,6 +371,53 @@ fn jumping_to_a_link_destination_selects_the_exact_source_and_keeps_find_focused
 }
 
 #[test]
+fn oversized_find_keeps_the_same_matches_as_replace_all_and_undo() {
+    use crate::editing::find::MAX_LIVE_QUERY;
+
+    let root = tempfile::tempdir().unwrap();
+    for (unit, query, case) in [("A", "A", true), ("甲🙂A", "甲🙂a", false)] {
+        for extra in [0, 1] {
+            let n = MAX_LIVE_QUERY / unit.len() + extra;
+            let piece = unit.repeat(n);
+            let width = piece.chars().count();
+            let source = format!("中🙂{piece}{piece}{unit}。");
+            let mut app = isolated_app(root.path());
+            app.new_document();
+            app.state.view_mode = ViewMode::Edit;
+            app.insert_text(&source, EditKind::Other);
+            app.execute(AppCommand::Find);
+            app.find_query = query.repeat(n);
+            app.find_match_case = case;
+            let inside = 2 + unit.chars().count();
+            app.queue_editor_selection(inside..inside);
+            app.find_match(true);
+            let first = 2..2 + width;
+            let second = first.end..first.end + width;
+            assert_eq!(app.active_selection(0), second);
+            app.find_match(true);
+            assert_eq!(app.active_selection(0), first);
+            app.find_match(false);
+            assert_eq!(app.active_selection(0), second);
+            assert_eq!(
+                app.find_index.current(app.session[0].snapshot_token()),
+                extra == 0
+            );
+
+            app.replace_query = "好".into();
+            app.replace_current();
+            assert_eq!(app.session[0].content, format!("中🙂{piece}好{unit}。"));
+            app.undo_active();
+            assert_eq!(app.session[0].content, source);
+            assert_eq!(app.active_selection(0), second);
+            app.replace_all_matches();
+            assert_eq!(app.session[0].content, format!("中🙂好好{unit}。"));
+            app.undo_active();
+            assert_eq!(app.session[0].content, source);
+        }
+    }
+}
+
+#[test]
 fn paged_source_reveals_a_distant_hit_and_drops_stale_jumps() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = Context::default();

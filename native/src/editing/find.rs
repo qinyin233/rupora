@@ -58,6 +58,32 @@ impl Group {
     }
 }
 
+// Long terms skip the live index. Searching a suffix starting at the
+// caret could invent an overlapping hit that Replace All never visits.
+fn unindexed_match(
+    text: &str,
+    query: &str,
+    match_case: bool,
+    from: usize,
+    forward: bool,
+) -> Option<Range<usize>> {
+    if query.len() > text.len() {
+        return None;
+    }
+    if !forward {
+        return super::find_previous(text, query, from, match_case);
+    }
+    let start = super::char_to_byte(text, from);
+    let mut hits = byte_matches(text, query, match_case);
+    let first = hits.next()?;
+    let hit = if first.start >= start {
+        first
+    } else {
+        hits.find(|hit| hit.start >= start).unwrap_or(first)
+    };
+    Some(super::byte_range_to_char_range(text, hit))
+}
+
 impl FindIndex {
     pub(crate) fn valid_for(&self, doc: &Document, query: &str, match_case: bool) -> bool {
         self.token == Some(doc.snapshot_token())
@@ -169,6 +195,10 @@ impl FindIndex {
         forward: bool,
     ) -> Poll<Option<Range<usize>>> {
         let text = &doc.content;
+        if query.len() > MAX_LIVE_QUERY {
+            *self = Self::default();
+            return Poll::Ready(unindexed_match(text, query, match_case, from, forward));
+        }
         let done = self.advance(doc, query, match_case).is_some();
         if done && self.groups.is_empty() {
             return Poll::Ready(None);
