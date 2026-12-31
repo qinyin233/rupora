@@ -168,6 +168,39 @@ fn line_jump_ime_and_invalid_coordinates_preserve_the_selection_and_history() {
 }
 
 #[test]
+fn line_jump_explains_the_only_available_line_or_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.state.view_mode = ViewMode::Edit;
+    for (source, query, hint) in [
+        ("春", "2", "文稿只有 1 行，请输入行号 1"),
+        ("", "1:2", "第 1 行是空行，只能转到第 1 列"),
+        ("春\n\n秋", "２：２", "第 2 行是空行，只能转到第 1 列"),
+        ("春\n", "2:0", "第 2 行是空行，只能转到第 1 列"),
+        ("春🙂", "1:4", "第 1 行的列号应在 1 到 3 之间"),
+    ] {
+        app.session[0].content = source.to_owned();
+        app.session[0].update_after_edit();
+        send(&mut app, &ctx, vec![]);
+        send(&mut app, &ctx, vec![command_key(Key::G)]);
+        send(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+        let tree = send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::Status && n.label() == Some(hint)
+            }),
+            "{query}: {hint}"
+        );
+        assert!(app.line_jump.is_some());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(location::query_id()));
+        send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+        assert_eq!(app.session[0].content, source);
+    }
+}
+
+#[test]
 fn line_jump_switches_to_source_only_for_gaps_that_writing_cannot_show() {
     for mode in [
         ViewMode::Edit,

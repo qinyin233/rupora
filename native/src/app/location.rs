@@ -57,7 +57,9 @@ fn resolve(
         editor
             .resolve_source_position(doc, position)
             .map_err(|error| match error {
+                RangeError::Line if lines == 1 => "文稿只有 1 行，请输入行号 1".to_owned(),
                 RangeError::Line => format!("行号应在 1 到 {lines} 之间"),
+                RangeError::Column(1) => format!("第 {line} 行是空行，只能转到第 1 列"),
                 RangeError::Column(max) => format!("第 {line} 行的列号应在 1 到 {max} 之间"),
             })?;
     // Bound both allocation and painting for generated lines and minified files.
