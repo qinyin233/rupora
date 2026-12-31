@@ -26,6 +26,17 @@ pub(super) enum WorkspaceAction {
 impl RuporaApp {
     pub(super) fn open_workspace(&mut self, root: PathBuf) {
         self.state.show_sidebar = true;
+        self.request_workspace(root);
+    }
+
+    pub(super) fn workspace_refresh_failed(&self) -> bool {
+        self.library
+            .failure
+            .as_ref()
+            .is_some_and(|(root, _)| self.workspace.as_ref().is_some_and(|ws| *root == ws.root))
+    }
+
+    pub(super) fn request_workspace(&mut self, root: PathBuf) {
         self.library.failure = None;
         self.status = format!("正在读取工作区：{}", root.display());
         self.library.pending_status = Some(self.status.clone());

@@ -291,21 +291,277 @@ fn workspace_search_refresh_discards_stale_hits_and_preserves_case_choice() {
         &ctx,
         vec![target(&tree, "区分英文字母大小写", Action::Click)],
     );
-    results(&mut app, &ctx);
+    let tree = results(&mut app, &ctx);
     assert!(app.workspace_search.hits.is_empty());
     fs::write(dir.path().join("new.md"), "abc").unwrap();
-    scan(&mut app, dir.path());
-    let tree = results(&mut app, &ctx);
-    node(&tree, "new.md · 第 1 行，第 1 列");
-    assert_eq!(app.workspace_search.hits.len(), 1);
-    fs::write(dir.path().join("new.md"), "clear").unwrap();
+    app.state.show_sidebar = false;
     send(
         &mut app,
         &ctx,
         vec![target(&tree, "重新搜索", Action::Click)],
     );
-    results(&mut app, &ctx);
+    let tree = results(&mut app, &ctx);
+    node(&tree, "new.md · 第 1 行，第 1 列");
+    assert_eq!(app.workspace_search.hits.len(), 1);
+    assert!(!app.state.show_sidebar);
+    let stale = target(&tree, "new.md · 第 1 行，第 1 列", Action::Click);
+    fs::remove_file(dir.path().join("new.md")).unwrap();
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "重新搜索", Action::Click)],
+    );
     assert!(app.workspace_search.hits.is_empty());
+    send(&mut app, &ctx, vec![stale, pressed(Key::Enter)]);
+    results(&mut app, &ctx);
+    assert!(app.workspace_search.open);
+    assert!(app.workspace_search.hits.is_empty());
+    assert_eq!(app.workspace_search.progress.skipped, 0);
+    assert_eq!(app.command_query, "abc");
+    assert!(!app.state.show_sidebar);
+}
+
+#[test]
+fn workspace_search_warns_when_refresh_fails_and_can_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().join("docs");
+    fs::create_dir(&docs).unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.insert_text("春风", EditKind::Other);
+    app.queue_editor_selection(0..0);
+    scan(&mut app, &docs);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("风".into())],
+    );
+    let tree = results(&mut app, &ctx);
+    let original = app.library.files.clone();
+    fs::remove_dir(&docs).unwrap();
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "重新搜索", Action::Click)],
+    );
+    let tree = results(&mut app, &ctx);
+    assert!(app.workspace_refresh_failed());
+    assert!(std::sync::Arc::ptr_eq(&original, &app.library.files));
+    node(
+        &tree,
+        "1 篇文稿中找到 1 处  ·  刷新失败，使用上次的文件列表",
+    );
+    fs::create_dir(&docs).unwrap();
+    fs::write(docs.join("夏.md"), "风").unwrap();
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "重新搜索", Action::Click)],
+    );
+    let tree = results(&mut app, &ctx);
+    assert!(!app.workspace_refresh_failed());
+    node(&tree, "2 篇文稿中找到 2 处");
+    assert_eq!(app.session[0].content, "春风");
+}
+
+#[test]
+fn workspace_search_filters_files_before_reaching_the_limit_and_ignores_old_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let folder = root.join("春季");
+    fs::create_dir(&folder).unwrap();
+    fs::write(root.join("a.md"), "水鸟 ".repeat(510)).unwrap();
+    fs::write(folder.join("日志.md"), "🦀水鸟\n水鸟").unwrap();
+    let mut app = isolated_app(root);
+    app.new_document();
+    app.state.view_mode = ViewMode::Edit;
+    app.insert_text("水鸟记录", EditKind::Other);
+    app.queue_editor_selection(0..0);
+    let token = app.session[0].snapshot_token();
+    scan(&mut app, root);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("水鸟".into())],
+    );
+    let tree = results(&mut app, &ctx);
+    assert!(app.workspace_search.progress.limited);
+    let stale = target(
+        &tree,
+        "未命名.md · 第 1 行，第 1 列 · 未保存",
+        Action::Click,
+    );
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "筛选文件名或路径", Action::Focus)],
+    );
+    drain(&mut app, &ctx);
+    assert!(ctx.memory(|m| m.has_focus(search::filter_id())));
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("春季 日志".into())),
+            pressed(Key::Enter),
+        ],
+    );
+    let tree = results(&mut app, &ctx);
+    assert_eq!(app.command_query, "水鸟");
+    assert_eq!(app.workspace_search.progress.scanned, 1);
+    assert_eq!(app.workspace_search.hits.len(), 2);
+    assert_eq!(tree.focus, node(&tree, "筛选文件名或路径"));
+    node(&tree, "日志.md · 第 1 行，第 2 列 · 春季");
+    send(&mut app, &ctx, vec![stale]);
+    drain(&mut app, &ctx);
+    assert!(app.workspace_search.open);
+    send(
+        &mut app,
+        &ctx,
+        vec![pressed(Key::ArrowDown), pressed(Key::Enter)],
+    );
+    drain(&mut app, &ctx);
+    assert!(!app.workspace_search.open);
+    assert_eq!(app.session[0].snapshot_token(), token);
+    let doc = app.session.active().unwrap();
+    assert!(doc.path.as_ref().unwrap().ends_with("春季/日志.md"));
+    assert_eq!(
+        app.active_selection(app.session.active_index().unwrap()),
+        4..6
+    );
+}
+
+#[test]
+fn workspace_search_switches_between_open_tabs_and_files_without_losing_the_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("saved.md"), "岸边").unwrap();
+    let mut app = isolated_app(root);
+    app.new_document();
+    app.insert_text("南岸", EditKind::Other);
+    app.queue_editor_selection(0..0);
+    scan(&mut app, root);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("岸".into())],
+    );
+    let tree = results(&mut app, &ctx);
+    assert_eq!(app.workspace_search.hits.len(), 2);
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "仅已打开", Action::Click)],
+    );
+    let tree = results(&mut app, &ctx);
+    assert_eq!(app.workspace_search.hits.len(), 1);
+    assert_eq!(app.workspace_search.progress.scanned, 1);
+    assert!(app.workspace_search.hits[0].source.dirty);
+    assert_eq!(tree.focus, node(&tree, "搜索正文"));
+    let index = app.library.files.clone();
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "重新搜索", Action::Click)],
+    );
+    let tree = results(&mut app, &ctx);
+    assert!(app.library.loader.target().is_none());
+    assert!(std::sync::Arc::ptr_eq(&index, &app.library.files));
+    assert_eq!(app.workspace_search.hits.len(), 1);
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "筛选文件名或路径", Action::Focus)],
+    );
+    drain(&mut app, &ctx);
+    send(&mut app, &ctx, vec![egui::Event::Text("saved".into())]);
+    let tree = results(&mut app, &ctx);
+    node(&tree, "没有符合文件筛选条件的文稿");
+    assert!(app.workspace_search.hits.is_empty());
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "仅已打开", Action::Click)],
+    );
+    let tree = results(&mut app, &ctx);
+    node(&tree, "saved.md · 第 1 行，第 1 列");
+    send(
+        &mut app,
+        &ctx,
+        vec![target(&tree, "清除文件筛选", Action::Click)],
+    );
+    let tree = results(&mut app, &ctx);
+    assert_eq!(app.workspace_search.hits.len(), 2);
+    assert_eq!(app.command_query, "岸");
+    assert_eq!(tree.focus, node(&tree, "筛选文件名或路径"));
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    drain(&mut app, &ctx);
+    assert_eq!(app.session[0].content, "南岸");
+    assert_eq!(app.active_selection(0), 0..0);
+}
+
+#[test]
+fn workspace_file_filters_and_a_result_fit_the_zoomed_minimum_window() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("海岸日记.md"), "春风".repeat(20)).unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    scan(&mut app, dir.path());
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![shortcut(), egui::Event::Text("春风".into())],
+    );
+    results(&mut app, &ctx);
+    ctx.set_zoom_factor(2.);
+    let size = egui::vec2(410., 280.);
+    for dark in [false, true] {
+        app.state.dark = dark;
+        apply_theme(&ctx, dark);
+        for _ in 0..6 {
+            editor_frame_at_size(&mut app, &ctx, vec![], size);
+        }
+        let tree = editor_frame_at_size(&mut app, &ctx, vec![], size)
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let mut seen = Vec::new();
+        for name in [
+            "搜索正文",
+            "区分英文字母大小写",
+            "重新搜索",
+            "筛选文件名或路径",
+            "清除文件筛选",
+            "仅已打开",
+            "海岸日记.md · 第 1 行，第 1 列",
+        ] {
+            let id = node(&tree, name);
+            let rect = tree
+                .nodes
+                .iter()
+                .find(|n| n.0 == id)
+                .unwrap()
+                .1
+                .bounds()
+                .unwrap();
+            assert!(
+                rect.x0 >= 0. && rect.y0 >= 0. && rect.x1 <= 410. && rect.y1 <= 280.,
+                "{name} {rect:?}"
+            );
+            for &(other, prev) in &seen {
+                assert!(rect.intersect(prev).area() <= 0., "{other} overlaps {name}");
+            }
+            seen.push((name, rect));
+        }
+    }
 }
 
 #[test]

@@ -2381,6 +2381,7 @@ impl eframe::App for RuporaApp {
                     id == palette::query_id()
                         || id == quick_open::query_id()
                         || id == search::query_id()
+                        || id == search::filter_id()
                         || id == location::query_id()
                         || id == FindField::Query.id()
                         || id == FindField::Replacement.id()

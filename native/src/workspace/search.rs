@@ -50,6 +50,20 @@ impl FileIndex {
         folder.to_string_lossy().into_owned()
     }
 
+    /// Use the same normalized relative path as Quick Open. An open
+    /// document can be outside the last scan or newly saved under the root.
+    pub(super) fn matches_path(&self, path: &Path, query: &FileQuery) -> bool {
+        if let Some(key) = self.files.get(path) {
+            return query.score(key).is_some();
+        }
+        let relative = self
+            .roots
+            .as_ref()
+            .and_then(|(_, root)| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        query.rank(&relative.to_string_lossy()).is_some()
+    }
+
     pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
         self.files.keys().map(PathBuf::as_path)
     }

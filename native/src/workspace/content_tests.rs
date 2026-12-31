@@ -41,8 +41,10 @@ fn tabs_override_saved_text_and_untitled_drafts_take_priority() {
         doc.commit_edit(EditKind::Other, None, None, "草稿 Draft".into());
     }
     let active = Some(docs[1].id());
-    let stale = Request::capture("stored", false, &files, &docs, active);
-    let request = Request::capture("draft", false, &files, &docs, active);
+    let stale =
+        Request::capture("stored", &SearchOptions::default(), &files, &docs, active).unwrap();
+    let request =
+        Request::capture("draft", &SearchOptions::default(), &files, &docs, active).unwrap();
     docs[0].commit_edit(EditKind::Other, None, None, "later".into());
     assert!(collect(stale).hits.is_empty());
     let results = collect(request);
@@ -61,9 +63,21 @@ fn tabs_override_saved_text_and_untitled_drafts_take_priority() {
     assert_eq!(results.hits[1].source.folder, "子文件夹");
     assert_eq!(results.hits[2].matched, "DRAFT");
     assert!(
-        collect(Request::capture("draft", true, &files, &docs, active))
-            .hits
-            .is_empty()
+        collect(
+            Request::capture(
+                "draft",
+                &SearchOptions {
+                    match_case: true,
+                    ..Default::default()
+                },
+                &files,
+                &docs,
+                active
+            )
+            .unwrap()
+        )
+        .hits
+        .is_empty()
     );
 }
 
@@ -88,7 +102,8 @@ fn search_uses_the_document_decoder_and_does_not_claim_or_write_files() {
     fs::write(root.join("ignored.rs"), text).unwrap();
     let locked = Document::open(root.join("a.md")).unwrap();
     let files = index(root);
-    let all = collect(Request::capture("汉字", false, &files, &[], None));
+    let all =
+        collect(Request::capture("汉字", &SearchOptions::default(), &files, &[], None).unwrap());
     assert_eq!(all.progress.skipped, 1);
     assert_eq!(all.progress.scanned, 3);
     assert_eq!(all.hits.len(), 6);
@@ -115,6 +130,79 @@ fn search_uses_the_document_decoder_and_does_not_claim_or_write_files() {
 }
 
 #[test]
+fn path_and_tab_filters_apply_before_snapshots_reads_and_result_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sub = root.join("资料");
+    fs::create_dir(&sub).unwrap();
+    let current = sub.join("Cafe\u{301}.md");
+    fs::write(&current, "旧文 hit").unwrap();
+    fs::write(sub.join("café.txt"), "第二份 hit").unwrap();
+    fs::write(root.join("café.md"), "hit ".repeat(LIMIT + 1)).unwrap();
+    let missing = root.join("gone.md");
+    fs::write(&missing, "hit").unwrap();
+    let files = index(root);
+    fs::remove_file(&missing).unwrap();
+    let mut docs = [Document::open(&current).unwrap(), Document::untitled(1)];
+    docs[0].commit_edit(EditKind::Other, None, None, "已改 hit".into());
+    docs[1].commit_edit(EditKind::Other, None, None, "hit ".repeat(LIMIT + 1));
+    let request = |filter: &str, open_only: bool| {
+        let options = SearchOptions {
+            file_filter: filter.to_owned(),
+            open_only,
+            ..Default::default()
+        };
+        Request::capture("hit", &options, &files, &docs, Some(docs[1].id())).unwrap()
+    };
+
+    let filtered = request("CAFÉ 资料", false);
+    assert_eq!(filtered.tabs.len(), 1);
+    let batch = collect(filtered);
+    assert_eq!(batch.progress.scanned, 2);
+    assert_eq!(batch.progress.skipped, 0);
+    assert_eq!(batch.hits.len(), 2);
+    assert!(!batch.progress.limited);
+    assert!(batch.hits[0].source.dirty);
+    assert_eq!(batch.hits[0].before, "已改 ");
+    assert_eq!(batch.hits[1].source.title, "café.txt");
+
+    let opened = collect(request("资料\\CAFÉ", true));
+    assert_eq!(opened.progress.scanned, 1);
+    assert_eq!(opened.hits.len(), 1);
+    assert!(matches!(opened.hits[0].source.target, Target::Tab(_)));
+    let gone = collect(request("gone", true));
+    assert_eq!((gone.progress.scanned, gone.progress.skipped), (0, 0));
+    let draft = collect(request("未命名", false));
+    assert_eq!(draft.progress.scanned, 1);
+    assert!(draft.progress.limited);
+    assert!(draft.hits[0].source.dirty);
+}
+
+#[test]
+fn filters_handle_tabs_added_after_scanning_and_reject_invalid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("新稿");
+    fs::create_dir(&sub).unwrap();
+    let files = index(dir.path());
+    let path = sub.join("章节.md");
+    fs::write(&path, "春天").unwrap();
+    let docs = [Document::open(&path).unwrap()];
+    let request = |filter: &str| {
+        let options = SearchOptions {
+            file_filter: filter.to_owned(),
+            ..Default::default()
+        };
+        Request::capture("春天", &options, &files, &docs, None)
+    };
+    for filter in ["", "  ", "新稿/章", "章 新稿"] {
+        assert_eq!(collect(request(filter).unwrap()).hits.len(), 1);
+    }
+    for bad in ["换\n行", "换\r行", &"字".repeat(MAX_QUERY + 1)] {
+        assert!(request(bad).is_err());
+    }
+}
+
+#[test]
 fn search_windows_preserve_unicode_locations_and_non_overlapping_results() {
     for term in ["abc汉字", "春天", "a", "aaaa", "🌷ABCDEK", "e\u{301}"] {
         let mut doc = Document::untitled(1);
@@ -125,7 +213,16 @@ fn search_windows_preserve_unicode_locations_and_non_overlapping_results() {
             "\n备注"
         );
         doc.commit_edit(EditKind::Other, None, None, text.clone());
-        let all = collect(Request::capture(term, false, &Arc::default(), &[doc], None));
+        let all = collect(
+            Request::capture(
+                term,
+                &SearchOptions::default(),
+                &Arc::default(),
+                &[doc],
+                None,
+            )
+            .unwrap(),
+        );
         assert_eq!(all.hits.len(), 3, "{term}");
         for (hit, pos) in all.hits.iter().zip(text.match_indices(term)) {
             let chars = text[..pos.0].chars().count();
@@ -142,18 +239,26 @@ fn search_limits_are_explicit_and_cancelled_batches_do_not_escape() {
     let mut doc = Document::untitled(1);
     doc.commit_edit(EditKind::Other, None, None, "文".repeat(LIMIT + 1));
     let docs = [doc];
-    let request = |query: &str| Request::capture(query, false, &Arc::default(), &docs, None);
-    let found = collect(request("文"));
+    let request = |query: &str| {
+        Request::capture(
+            query,
+            &SearchOptions::default(),
+            &Arc::default(),
+            &docs,
+            None,
+        )
+    };
+    let found = collect(request("文").unwrap());
     assert_eq!(found.hits.len(), LIMIT);
     assert!(found.progress.limited);
     assert_eq!(found.hits.last().unwrap().selection, LIMIT - 1..LIMIT);
     let mut worker = Worker::default();
     for bad in ["", "\n", &"字".repeat(MAX_QUERY + 1)] {
-        assert!(worker.start(request(bad), || {}).is_err());
+        assert!(request(bad).is_err());
     }
     let (send, receive) = mpsc::channel();
     worker
-        .start(request("文"), move || {
+        .start(request("文").unwrap(), move || {
             let _ = send.send(());
         })
         .unwrap();
@@ -165,7 +270,7 @@ fn search_limits_are_explicit_and_cancelled_batches_do_not_escape() {
         assert!(start.elapsed() < Duration::from_secs(10));
         thread::yield_now();
     }
-    worker.start(request("missing"), || {}).unwrap();
+    worker.start(request("missing").unwrap(), || {}).unwrap();
     while worker.running() {
         if let Some(batch) = worker.poll().unwrap() {
             assert!(batch.hits.is_empty());
@@ -193,7 +298,8 @@ fn removed_and_redirected_files_are_skipped_since_the_index_was_built() {
     std::os::unix::fs::symlink(&outside, &path).unwrap();
     #[cfg(windows)]
     let _ = std::os::windows::fs::symlink_file(&outside, &path);
-    let all = collect(Request::capture("hit", false, &files, &[], None));
+    let all =
+        collect(Request::capture("hit", &SearchOptions::default(), &files, &[], None).unwrap());
     assert!(all.hits.is_empty());
     assert_eq!(all.progress.skipped, 1);
 }

@@ -1,6 +1,6 @@
 //! Literal text search over versioned tabs and the last successful workspace
 //! scan. The worker never creates a document lock, parser, or on-disk index.
-use super::FileIndex;
+use super::{FileIndex, FileQuery};
 
 #[cfg(test)]
 #[path = "content_tests.rs"]
@@ -80,9 +80,18 @@ pub(crate) struct Batch {
     pub progress: Progress,
 }
 
+#[derive(Default)]
+pub(crate) struct SearchOptions {
+    pub match_case: bool,
+    pub open_only: bool,
+    pub file_filter: String,
+}
+
 pub(crate) struct Request {
     query: String,
     match_case: bool,
+    open_only: bool,
+    filter: Option<FileQuery>,
     files: Arc<FileIndex>,
     tabs: Vec<(DocumentSnapshot, String, bool)>,
     known: HashSet<PathBuf>,
@@ -94,14 +103,25 @@ impl Request {
     /// snapshot must still mask its older saved version in the directory.
     pub fn capture(
         query: &str,
-        match_case: bool,
+        options: &SearchOptions,
         files: &Arc<FileIndex>,
         documents: &[Document],
         active: Option<u64>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        // Validate before copying potentially large open documents.
+        let invalid = |s: &str| s.chars().count() > MAX_QUERY || s.contains(['\r', '\n']);
+        if query.is_empty() || invalid(query) {
+            return Err(format!("请输入不超过 {MAX_QUERY} 个字符的单行内容"));
+        }
+        if invalid(&options.file_filter) {
+            return Err(format!("文件筛选请使用不超过 {MAX_QUERY} 个字符的单行文字"));
+        }
         let mut request = Self {
             query: query.to_owned(),
-            match_case,
+            match_case: options.match_case,
+            open_only: options.open_only,
+            filter: (!options.file_filter.trim().is_empty())
+                .then(|| FileQuery::new(&options.file_filter)),
             files: files.clone(),
             tabs: Vec::new(),
             known: HashSet::new(),
@@ -114,19 +134,32 @@ impl Request {
             .filter(current)
             .chain(documents.iter().filter(|d| !current(d)))
         {
+            let title = doc.title();
             if let Some(path) = doc.path.as_deref() {
-                request
-                    .known
-                    .insert(files.workspace_path(path).into_owned());
+                let path = files.workspace_path(path);
+                if request
+                    .filter
+                    .as_ref()
+                    .is_some_and(|q| !files.matches_path(&path, q))
+                {
+                    continue;
+                }
+                request.known.insert(path.into_owned());
+            } else if request
+                .filter
+                .as_ref()
+                .is_some_and(|q| q.rank(&title).is_none())
+            {
+                continue;
             }
             if let Some(remaining) = budget.checked_sub(doc.content.len()) {
-                request.tabs.push((doc.snapshot(), doc.title(), doc.dirty));
+                request.tabs.push((doc.snapshot(), title, doc.dirty));
                 budget = remaining;
             } else {
                 request.skipped += 1;
             }
         }
-        request
+        Ok(request)
     }
 
     fn run(self, cancel: &AtomicBool, send: impl Fn(Batch) -> bool) {
@@ -160,10 +193,16 @@ impl Request {
         }
         let mut remaining = DISK_BYTES;
         for path in self.files.paths() {
-            if scan.stopped() {
+            if self.open_only || scan.stopped() {
                 break;
             }
-            if self.known.contains(path) {
+            // Excluded files consume neither I/O budget nor a skipped-file warning.
+            if self.known.contains(path)
+                || self
+                    .filter
+                    .as_ref()
+                    .is_some_and(|q| !self.files.matches_path(path, q))
+            {
                 continue;
             }
             let Some(real) = self.files.resolve(path) else {
@@ -348,12 +387,6 @@ impl Worker {
     ) -> Result<(), String> {
         if self.pending.is_some() {
             return Err("上次搜索仍在结束中".into());
-        }
-        if request.query.is_empty()
-            || request.query.chars().count() > MAX_QUERY
-            || request.query.contains(['\r', '\n'])
-        {
-            return Err(format!("请输入不超过 {MAX_QUERY} 个字符的单行内容"));
         }
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
