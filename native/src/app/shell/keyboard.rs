@@ -23,7 +23,7 @@ impl MenuKeys {
         if response.enabled() {
             self.rows.push(response.id);
         }
-        response.reveal_on_focus()
+        response.clip_accessible_bounds().reveal_on_focus()
     }
 
     pub(super) fn begin(&mut self) {

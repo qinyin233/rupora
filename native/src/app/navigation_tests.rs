@@ -81,6 +81,95 @@ fn with_panels(root: &Path) -> RuporaApp {
 }
 
 #[test]
+fn scrolled_menu_keeps_keyboard_targets_without_exposing_clipped_buttons() {
+    let dir = tempfile::tempdir().unwrap();
+    for size in [Vec2::new(660., 430.), Vec2::new(410., 280.)] {
+        let ctx = context();
+        let mut app = with_panels(dir.path());
+        app.state.key_bindings.new_document = "F9".into();
+        ctx.set_zoom_factor(2.);
+        draw(&mut app, &ctx, size);
+        let tree = draw(&mut app, &ctx, size);
+        let tree = click(&mut app, &ctx, size, &tree, "更多操作");
+        let visible = |tree: &TreeUpdate, name: &str| {
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == Role::Button
+                    && !n.is_hidden()
+                    && n.label().is_some_and(|s| s.starts_with(name))
+            })
+        };
+        assert!(visible(&tree, "新建文稿 "));
+        let stale = target(&tree, "新建文稿 F9", Action::Click);
+        assert!(!visible(&tree, "外观与导航"), "{size:?}");
+        assert!(!visible(&tree, "帮助"));
+        editor_frame_at_size(&mut app, &ctx, vec![pressed(Key::ArrowUp)], size);
+        let tree = draw(&mut app, &ctx, size);
+        assert!(visible(&tree, "帮助"));
+        assert!(!visible(&tree, "新建文稿 "));
+        assert!(
+            tree.nodes.iter().any(
+                |(id, n)| *id == tree.focus && n.label().is_some_and(|s| s.starts_with("帮助"))
+            )
+        );
+        editor_frame_at_size(&mut app, &ctx, vec![stale], size);
+        assert_eq!(app.session.documents().len(), 1);
+        let tree = click(&mut app, &ctx, size, &tree, "外观与导航 ⏵");
+        assert!(visible(&tree, "深色"));
+        // At minimum height the submenu scrolls independently.
+        assert_eq!(visible(&tree, "快捷键设置"), size.y > 280.);
+        editor_frame_at_size(&mut app, &ctx, vec![pressed(Key::End)], size);
+        let tree = draw(&mut app, &ctx, size);
+        assert!(visible(&tree, "快捷键设置"));
+        assert_eq!(tree.focus, node(&tree, "快捷键设置…"));
+        click(&mut app, &ctx, size, &tree, "快捷键设置…");
+        assert!(app.shortcut_draft.is_some());
+    }
+}
+
+#[test]
+fn scrolled_shortcut_settings_keep_actions_and_tab_focus_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = with_panels(dir.path());
+    ctx.set_zoom_factor(2.);
+    let size = Vec2::new(410., 280.);
+    draw(&mut app, &ctx, size);
+    app.execute(AppCommand::ShortcutSettings);
+    app.shortcut_draft.as_mut().unwrap().workspace_search = "F3".into();
+    draw(&mut app, &ctx, size);
+    let tree = draw(&mut app, &ctx, size);
+    for label in ["新建快捷键", "恢复默认", "应用", "取消"] {
+        bounds(&tree, label, size);
+    }
+    let first = "新建快捷键";
+    let last = "编辑链接快捷键";
+    let visible = |tree: &TreeUpdate, label: &str| {
+        tree.nodes
+            .iter()
+            .any(|(_, n)| !n.is_hidden() && n.label() == Some(label))
+    };
+    assert!(!visible(&tree, last));
+    let tree = click(&mut app, &ctx, size, &tree, first);
+    assert_eq!(tree.focus, node(&tree, first));
+    for _ in 1..22 {
+        editor_frame_at_size(&mut app, &ctx, vec![pressed(Key::Tab)], size);
+        let tree = draw(&mut app, &ctx, size);
+        let focused = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+        assert!(!focused.1.is_hidden());
+        bounds(&tree, focused.1.label().unwrap(), size);
+    }
+    let tree = draw(&mut app, &ctx, size);
+    assert_eq!(tree.focus, node(&tree, last));
+    assert!(visible(&tree, last));
+    assert!(!visible(&tree, first));
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("应用") && n.is_disabled())
+    );
+}
+
+#[test]
 fn command_picker_exposes_only_visible_results_and_rejects_stale_clicks() {
     let dir = tempfile::tempdir().unwrap();
     for size in [Vec2::new(820., 560.), Vec2::new(410., 280.)] {

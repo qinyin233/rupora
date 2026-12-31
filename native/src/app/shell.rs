@@ -349,13 +349,12 @@ impl RuporaApp {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
         ui.spacing_mut().interact_size.y = 26.0;
         let maximum_height = (ui.ctx().content_rect().height() - 140.0).clamp(120.0, 440.0);
-        ScrollArea::vertical()
+        dialog_scroll(ui, maximum_height)
             .id_salt(scroll_id)
             .animated(false)
-            .max_height(maximum_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.set_max_width(MENU_WIDTH);
+                ui.set_max_width(ui.available_width().min(MENU_WIDTH));
                 contents(ui)
             })
             .inner

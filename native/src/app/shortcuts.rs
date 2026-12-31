@@ -229,7 +229,8 @@ impl RuporaApp {
         let modal = egui::Modal::new(settings_id())
             .frame(egui::Frame::window(root.style()))
             .show(root.ctx(), |ui| {
-                ui.set_width(404.0);
+                let width = (ui.ctx().content_rect().width() - 44.0).clamp(266.0, 404.0);
+                ui.set_width(width);
                 ui.heading("快捷键设置");
                 ui.weak(if cfg!(target_os = "macos") {
                     "用 + 连接按键，例如 Ctrl+S。除 Ctrl+Tab 外，Ctrl 表示 Command。"
@@ -246,7 +247,7 @@ impl RuporaApp {
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(114.0, 30.0),
                                     Layout::left_to_right(Align::Center),
-                                    |ui| ui.label(label),
+                                    |ui| ui.label(label).clip_accessible_bounds(),
                                 );
                                 let id = settings_id().with(label);
                                 let response = fields::edit(ui, id, value, |ui, value| {
@@ -255,7 +256,9 @@ impl RuporaApp {
                                         .char_limit(40)
                                         .margin(Margin::symmetric(8, 5))
                                         .background_color(palette.code_bg);
-                                    ui.add_sized([270.0, 30.0], edit).reveal_on_focus()
+                                    ui.add_sized([width - 134.0, 30.0], edit)
+                                        .clip_accessible_bounds()
+                                        .reveal_on_focus()
                                 });
                                 crate::editor_buffer::set_accessible_label(
                                     ui.ctx(),

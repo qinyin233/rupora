@@ -262,11 +262,34 @@ pub(crate) struct AppIconButton {
 }
 
 pub(crate) trait CommandResponse {
+    fn clip_accessible_bounds(self) -> Self;
     fn reveal_on_focus(self) -> Self;
     fn command_clicked(&self) -> bool;
 }
 
 impl CommandResponse for egui::Response {
+    fn clip_accessible_bounds(self) -> Self {
+        // egui reports the full row to AccessKit, even outside a scroll
+        // viewport. Keep keyboard targets, but expose only clickable pixels.
+        let hit = self.interact_rect;
+        if hit != self.rect {
+            self.ctx.accesskit_node_builder(self.id, |node| {
+                if !hit.is_positive() {
+                    node.set_hidden();
+                    node.clear_bounds();
+                } else if let Some(bounds) = node.bounds() {
+                    node.set_bounds(bounds.intersect(egui::accesskit::Rect::new(
+                        hit.left().into(),
+                        hit.top().into(),
+                        hit.right().into(),
+                        hit.bottom().into(),
+                    )));
+                }
+            });
+        }
+        self
+    }
+
     fn reveal_on_focus(self) -> Self {
         if self.gained_focus() {
             self.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
@@ -278,6 +301,15 @@ impl CommandResponse for egui::Response {
     /// for widgets drawn later. A command may focus a TextEdit in this frame.
     fn command_clicked(&self) -> bool {
         if !self.clicked() {
+            return false;
+        }
+        // A queued accessibility click can outlive its visible target.
+        if self.layer_id.order == egui::Order::Foreground
+            && !self.interact_rect.is_positive()
+            && self.ctx.input(|input| {
+                input.has_accesskit_action_request(self.id, egui::accesskit::Action::Click)
+            })
+        {
             return false;
         }
         if self.has_focus() && !self.clicked_by(egui::PointerButton::Primary) {
@@ -1203,6 +1235,33 @@ mod tests {
                 assert!(available.expand(1.0).contains_rect(frame), "width={width}: {frame:?} outside {available:?}");
             });
         }
+    }
+
+    #[test]
+    fn partially_visible_commands_only_expose_their_clickable_bounds() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let area = egui::Rect::from_min_size(egui::pos2(20., 20.), Vec2::new(96., 32.));
+            ui.set_clip_rect(egui::Rect::from_min_size(
+                egui::pos2(30., 44.),
+                Vec2::new(96., 12.),
+            ));
+            ui.put(area, egui::Button::new("Next"))
+                .clip_accessible_bounds();
+        });
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let (_, button) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Next"))
+            .unwrap();
+        assert!(!button.is_hidden());
+        let rect = button.bounds().unwrap();
+        assert!(
+            rect.area() > 0. && rect.x0 >= 30. && rect.y0 >= 44. && rect.y1 <= 52.,
+            "{rect:?}"
+        );
     }
 
     #[test]
