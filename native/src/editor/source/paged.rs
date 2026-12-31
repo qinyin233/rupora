@@ -1,6 +1,7 @@
 //! Keep one native TextEdit and its full UTF-8 buffer while shaping source
 //! lines only near the viewport and the current selection.
 use super::*;
+use crate::editing::location::{Position, RangeError};
 use egui::{Color32, Galley, text::LayoutJob};
 
 // Rich runs can dominate full-buffer layout well before plain text does.
@@ -235,10 +236,68 @@ impl State {
         }
         first..last
     }
+
+    fn position(&self, cursor: usize) -> Position {
+        let i = self.at(cursor);
+        let line = &self.lines[i];
+        Position {
+            line: i + 1,
+            column: (cursor - line.position).min(line.chars) + 1,
+        }
+    }
+
+    fn resolve(&self, target: Position) -> Result<(usize, &str), RangeError> {
+        let i = target.line.checked_sub(1).ok_or(RangeError::Line)?;
+        let line = self.lines.get(i).ok_or(RangeError::Line)?;
+        Ok((
+            line.position + target.offset_in_line(line.chars)?,
+            self.text(i),
+        ))
+    }
+
     fn at(&self, character: usize) -> usize {
         self.lines
             .partition_point(|line| line.position <= character)
             .saturating_sub(1)
+    }
+}
+
+impl EditorSurface {
+    // A page can describe IME preedit text or a previous tab. Only the
+    // position recorded on a completed source frame ties it to a revision.
+    fn source_index(&self, doc: &Document) -> Option<&State> {
+        let anchor = self.source_position.as_ref()?;
+        if anchor.token != doc.snapshot_token() {
+            return None;
+        }
+        self.source_layout.state.as_ref()
+    }
+
+    pub(crate) fn source_position_at(&self, doc: &Document, cursor: usize) -> Position {
+        match self.source_index(doc) {
+            Some(index) => index.position(cursor),
+            None => Position::at(&doc.content, cursor),
+        }
+    }
+
+    pub(crate) fn resolve_source_position<'a>(
+        &'a self,
+        doc: &'a Document,
+        target: Position,
+    ) -> Result<(usize, &'a str), RangeError> {
+        match self.source_index(doc) {
+            Some(index) => index.resolve(target),
+            None => target.resolve(&doc.content),
+        }
+    }
+
+    pub(crate) fn source_line_start(&self, doc: &Document, line: usize) -> usize {
+        self.source_index(doc)
+            .and_then(|index| index.lines.get(line.saturating_sub(1)))
+            .map_or_else(
+                || editing::char_index_for_line(&doc.content, line),
+                |l| l.position,
+            )
     }
 }
 
@@ -326,16 +385,6 @@ impl SourceLayout {
                 .request_discard("show the shorter document at its clamped scroll offset");
         }
         output
-    }
-
-    pub(super) fn position(&self, cursor: usize) -> Option<editing::location::Position> {
-        let state = self.state.as_ref()?;
-        let i = state.at(cursor);
-        let line = &state.lines[i];
-        Some(editing::location::Position {
-            line: i + 1,
-            column: (cursor - line.position).min(line.chars) + 1,
-        })
     }
 
     fn needs_measurement(&self, top: f32, height: f32) -> bool {
@@ -658,6 +707,24 @@ mod tests {
     }
 
     #[test]
+    fn indexed_positions_match_source_at_empty_lines_and_invalid_columns() {
+        for text in ["", "\n", "甲🙂\t乙\n\nA\u{301}𠮷\n", "无末尾换行"] {
+            let index = build(text, None);
+            for at in (0..=text.chars().count()).chain([usize::MAX]) {
+                let target = Position::at(text, at);
+                assert_eq!(index.position(at), target);
+                assert_eq!(index.resolve(target), target.resolve(text));
+            }
+            for line in (0..=index.lines.len() + 1).chain([usize::MAX]) {
+                for column in (0..=7).chain([usize::MAX]) {
+                    let target = Position { line, column };
+                    assert_eq!(index.resolve(target), target.resolve(text));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn line_coordinates_match_a_fresh_index_for_unicode_edits() {
         let source = "一\n\nb🙂\n𠮷a\u{301}\nA very long line of Chinese 字 and Latin.\n";
         let old = build(source, None);
@@ -679,15 +746,10 @@ mod tests {
                         );
                         assert_eq!(incremental.text(i), expected.text(i));
                     }
-                    let layout = SourceLayout {
-                        state: Some(incremental),
-                        ..Default::default()
-                    };
                     for at in [after[..a].chars().count(), after.chars().count()] {
-                        assert_eq!(
-                            layout.position(at),
-                            Some(editing::location::Position::at(&after, at))
-                        );
+                        let target = Position::at(&after, at);
+                        assert_eq!(incremental.position(at), target);
+                        assert_eq!(incremental.resolve(target), target.resolve(&after));
                     }
                 }
             }

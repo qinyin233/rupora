@@ -8,6 +8,10 @@
 
 - 新增[离线验包工具](docs/RELEASE.md#一次核对六个平台的安装包)。下载后可一次核对六个平台的签名清单和八个安装包。
 
+### Changed
+
+- 在大文稿的源码和分栏视图中，大纲跟随、标题跳转和「转到行」预览可以共用当前文稿的行索引，减少反复从文首查找的时间。
+
 ### Fixed
 
 - 更新 Linux 辅助功能依赖，修复处理异常 D-Bus 消息时可能耗尽资源的问题（[RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740.html)、[RUSTSEC-2026-0741](https://rustsec.org/advisories/RUSTSEC-2026-0741.html)）。

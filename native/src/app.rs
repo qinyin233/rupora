@@ -1601,7 +1601,9 @@ impl RuporaApp {
         let Some(index) = self.session.active_index() else {
             return;
         };
-        let char_index = editing::char_index_for_line(&self.session[index].content, one_based_line);
+        let char_index = self
+            .editor_surface
+            .source_line_start(&self.session[index], one_based_line);
         self.navigate(|app| app.queue_editor_selection(char_index..char_index));
         self.status = format!("已跳转到第 {one_based_line} 行");
     }

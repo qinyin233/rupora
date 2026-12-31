@@ -117,7 +117,7 @@ impl RuporaApp {
             _ => {
                 let at = match visible {
                     OutlinePosition::Character(at) => at,
-                    OutlinePosition::Line(line) => editing::char_index_for_line(&doc.content, line),
+                    OutlinePosition::Line(line) => view.source_line_start(doc, line),
                 };
                 CCursorRange::one(CCursor::new(at))
             }

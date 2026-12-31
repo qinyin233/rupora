@@ -9,7 +9,12 @@ pub(super) struct OutlineState {
 }
 
 impl OutlineState {
-    fn current(&mut self, document: &Document, position: OutlinePosition) -> Option<usize> {
+    fn current(
+        &mut self,
+        document: &Document,
+        editor: &EditorSurface,
+        position: OutlinePosition,
+    ) -> Option<usize> {
         let headings = &document.analysis.headings;
         if headings.is_empty() {
             return None;
@@ -24,11 +29,7 @@ impl OutlineState {
                 {
                     line
                 } else {
-                    let byte = char_to_byte(&document.content, cursor);
-                    let line = 1 + document.content.as_bytes()[..byte]
-                        .iter()
-                        .filter(|&&b| b == b'\n')
-                        .count();
+                    let line = editor.source_position_at(document, cursor).line;
                     self.cached_line = Some((token, cursor, line));
                     line
                 }
@@ -54,6 +55,7 @@ impl RuporaApp {
         let current = document.and_then(|doc| {
             self.outline_state.current(
                 doc,
+                &self.editor_surface,
                 self.editor_surface.outline_position(self.state.view_mode),
             )
         });

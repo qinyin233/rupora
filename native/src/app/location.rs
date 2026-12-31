@@ -42,21 +42,24 @@ fn number(token: &str) -> Option<usize> {
 }
 
 fn resolve(
+    editor: &EditorSurface,
     doc: &mut Document,
     mode: ViewMode,
     lines: usize,
     query: &str,
 ) -> Result<Target, String> {
-    let source = &doc.content;
     let (line, col) = query.split_once([':', '：']).unwrap_or((query, "1"));
     let (Some(line), Some(column)) = (number(line), number(col)) else {
         return Err("请输入行号，或用冒号分隔行号和列号".to_owned());
     };
     let position = Position { line, column };
-    let (at, text) = position.resolve(source).map_err(|error| match error {
-        RangeError::Line => format!("行号应在 1 到 {lines} 之间"),
-        RangeError::Column(max) => format!("第 {line} 行的列号应在 1 到 {max} 之间"),
-    })?;
+    let (at, text) =
+        editor
+            .resolve_source_position(doc, position)
+            .map_err(|error| match error {
+                RangeError::Line => format!("行号应在 1 到 {lines} 之间"),
+                RangeError::Column(max) => format!("第 {line} 行的列号应在 1 到 {max} 之间"),
+            })?;
     // Bound both allocation and painting for generated lines and minified files.
     let begin = column.saturating_sub(17);
     let start = char_to_byte(text, begin);
@@ -181,8 +184,15 @@ impl RuporaApp {
                     response.request_focus();
                 }
                 if response.changed() || state.destination.is_none() {
-                    state.destination = (!self.command_query.trim().is_empty())
-                        .then(|| resolve(doc, state.mode, state.lines, &self.command_query));
+                    state.destination = (!self.command_query.trim().is_empty()).then(|| {
+                        resolve(
+                            &self.editor_surface,
+                            doc,
+                            state.mode,
+                            state.lines,
+                            &self.command_query,
+                        )
+                    });
                 }
                 let source_only =
                     matches!(state.destination.as_ref(),Some(Ok(target)) if target.source_only);

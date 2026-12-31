@@ -61,6 +61,55 @@ fn line_jump_respects_text_before_and_after_the_command_in_each_editing_view() {
 }
 
 #[test]
+fn paged_line_jump_previews_and_returns_to_the_exact_unicode_column() {
+    for mode in [ViewMode::Edit, ViewMode::Split] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = isolated_app(dir.path());
+        app.new_document();
+        app.state.view_mode = mode;
+        app.state.show_outline = true;
+        let prefix = format!(
+            "# 开头\n\n{}\n## 末节\n\n",
+            "河边的春天，水面倒映着天空。\n".repeat(512)
+        );
+        let original = format!("{prefix}甲🙂乙\n");
+        let at = prefix.chars().count() + 2;
+        app.session[0].content.clone_from(&original);
+        app.session[0].update_after_edit();
+        app.queue_editor_selection(0..0);
+
+        // AccessKit requests the complete glyph stream. Exercise the paged
+        // source path here, alongside the accessible jump cases below.
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let draw = |app: &mut RuporaApp, events| {
+            let out = editor_frame_at_size(app, &ctx, events, egui::vec2(980., 620.));
+            drain_ordered_input(app, &ctx);
+            out
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![command_key(Key::G)]);
+        draw(&mut app, vec![egui::Event::Text("５１８：３".into())]);
+        let preview = draw(&mut app, vec![]);
+        assert!(shown_text(&preview).contains("第 518 行，第 3 列    甲🙂乙"));
+        assert_eq!(app.active_selection(0), 0..0);
+        draw(&mut app, vec![pressed(Key::Enter)]);
+        assert_eq!(app.active_selection(0), at..at);
+        draw(&mut app, vec![]);
+        app.jump_to_line(516);
+        let heading = prefix[..prefix.find("## 末节").unwrap()].chars().count();
+        assert_eq!(app.active_selection(0), heading..heading);
+        app.follow_history(false);
+        assert_eq!(app.active_selection(0), at..at);
+        draw(&mut app, vec![egui::Event::Text("新".into())]);
+        assert_eq!(app.session[0].content, format!("{prefix}甲🙂新乙\n"));
+        app.undo_active();
+        assert_eq!(app.session[0].content, original);
+        assert_eq!(app.state.view_mode, mode);
+    }
+}
+
+#[test]
 fn line_jump_ime_and_invalid_coordinates_preserve_the_selection_and_history() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = isolated_app(dir.path());

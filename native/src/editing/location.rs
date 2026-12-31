@@ -32,11 +32,16 @@ impl Position {
         let start = line_start_byte(text, self.line).ok_or(RangeError::Line)?;
         let tail = &text[start..];
         let line = tail.split_once('\n').map_or(tail, |(head, _)| head);
-        let max = line.chars().count() + 1;
-        if !(1..=max).contains(&self.column) {
-            return Err(RangeError::Column(max));
+        let offset = self.offset_in_line(line.chars().count())?;
+        Ok((text[..start].chars().count() + offset, line))
+    }
+
+    pub(crate) fn offset_in_line(self, chars: usize) -> Result<usize, RangeError> {
+        if (1..=chars + 1).contains(&self.column) {
+            Ok(self.column - 1)
+        } else {
+            Err(RangeError::Column(chars + 1))
         }
-        Ok((text[..start].chars().count() + self.column - 1, line))
     }
 }
 

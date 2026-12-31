@@ -121,6 +121,72 @@ fn sparse_layout_keeps_source_hits_and_visible_rows_after_jumps_resizes_and_scro
 }
 
 #[test]
+fn source_coordinates_follow_the_document_even_before_relayout() {
+    use crate::editing::location::Position;
+    let ctx = context();
+    let body = source_fixture(210);
+    let mut doc = document(&format!("甲🙂\n乙\t丙\n{body}"));
+    let other = document(&format!("甲\n🙂乙\t丙\n{body}"));
+    assert_eq!(doc.content.len(), other.content.len());
+    let mut surface = EditorSurface::default();
+    surface.bind_document(Some(&doc), bookmark(0..0));
+    let check = |view: &EditorSurface, d: &Document| {
+        let at = 2;
+        let target = Position { line: 2, column: 2 };
+        assert_eq!(view.source_position_at(d, at), Position::at(&d.content, at));
+        assert_eq!(
+            view.resolve_source_position(d, target),
+            target.resolve(&d.content)
+        );
+        for line in [0, 1, 2, 3, 315, usize::MAX] {
+            assert_eq!(
+                view.source_line_start(d, line),
+                crate::editing::char_index_for_line(&d.content, line)
+            );
+        }
+    };
+    for _ in 0..2 {
+        frame(&mut surface, &mut doc, &ctx, ViewMode::Edit, vec![]);
+    }
+    assert!(surface.source_layout.is_active() && surface.source_position.is_some());
+    check(&surface, &doc);
+    check(&surface, &other);
+
+    doc.content.clone_from(&other.content);
+    doc.update_after_edit();
+    check(&surface, &doc);
+    frame(&mut surface, &mut doc, &ctx, ViewMode::Edit, vec![]);
+    check(&surface, &doc);
+
+    let before = doc.snapshot_token();
+    frame(
+        &mut surface,
+        &mut doc,
+        &ctx,
+        ViewMode::Edit,
+        vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "ming".into(),
+            active_range_chars: Some(0..4),
+        })],
+    );
+    assert!(surface.composing());
+    assert_eq!(doc.snapshot_token(), before);
+    check(&surface, &doc);
+    frame(
+        &mut surface,
+        &mut doc,
+        &ctx,
+        ViewMode::Edit,
+        vec![egui::Event::Ime(egui::ImeEvent::Commit("明".into()))],
+    );
+    assert!(doc.content.starts_with("明甲\n🙂乙"));
+    check(&surface, &doc);
+    surface.apply_history(&mut doc, false);
+    check(&surface, &doc);
+    assert_eq!(doc.content, other.content);
+}
+
+#[test]
 fn sparse_layout_copies_complete_selections_and_keeps_composition_out_of_history() {
     let source = source_fixture(1200);
     let ctx = context();
