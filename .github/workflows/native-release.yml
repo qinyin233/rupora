@@ -413,7 +413,7 @@ jobs:
           Copy-Item $sbom.FullName (Join-Path $staging "rupora-$env:ARTIFACT_NAME.cdx.json")
 
       - name: Upload architecture artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rupora-${{ matrix.artifact }}
           path: target/release-artifacts/*
@@ -441,7 +441,7 @@ jobs:
         run: cargo build --release --locked --example release_manifest
 
       - name: Download all architecture artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rupora-*
           path: target/release-inputs
@@ -538,7 +538,7 @@ jobs:
           }
 
       - name: Upload complete release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
           path: target/release-assets/*
@@ -555,7 +555,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download complete release artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets
           path: release-assets
@@ -617,13 +617,14 @@ jobs:
           exit 0
 
       - name: Attest release artifacts
-        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release-assets/*
+          create-storage-record: false
 
       - name: Upload assets to a draft release
         id: draft
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           token: ${{ github.token }}
           files: release-assets/*
