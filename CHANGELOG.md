@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.0.0-alpha.6] - 2026-12-31
+
 ### Added
 
 - 在文内查找框按 `Ctrl/Cmd + Enter` 或点「工作区」，可以用相同的查找词和大小写设置搜索其他文稿。
@@ -236,7 +238,8 @@
 
 - 首个 Tauri 2 + Vue 3 + Vditor 版本。
 
-[Unreleased]: https://github.com/qinyin233/rupora/compare/v2.0.0-alpha.5...HEAD
+[Unreleased]: https://github.com/qinyin233/rupora/compare/v2.0.0-alpha.6...HEAD
+[2.0.0-alpha.6]: https://github.com/qinyin233/rupora/releases/tag/v2.0.0-alpha.6
 [2.0.0-alpha.5]: https://github.com/qinyin233/rupora/releases/tag/v2.0.0-alpha.5
 [2.0.0-alpha.4]: https://github.com/qinyin233/rupora/releases/tag/v2.0.0-alpha.4
 [2.0.0-alpha.3]: https://github.com/qinyin233/rupora/releases/tag/v2.0.0-alpha.3

@@ -136,7 +136,7 @@ macOS 打包会把 `APPLE_SIGNING_IDENTITY` 显式传给 Cargo Packager，在打
 
 ```powershell
 $repo = "qinyin233/rupora"
-$tag = "v2.0.0-alpha.5"
+$tag = "v2.0.0-alpha.6"
 $dir = "target/release-check/$tag"
 $env:RUPORA_UPDATE_PUBLIC_KEY = gh variable get UPDATE_PUBLIC_KEY_BASE64 --repo $repo
 if ($LASTEXITCODE -or !$env:RUPORA_UPDATE_PUBLIC_KEY) { throw "读取公钥失败" }

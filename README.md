@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/qinyin233/rupora/actions/workflows/native-ci.yml"><img src="https://github.com/qinyin233/rupora/actions/workflows/native-ci.yml/badge.svg" alt="Native Rust CI"></a>
-  <a href="https://github.com/qinyin233/rupora/releases"><img src="https://img.shields.io/badge/version-2.0.0--alpha.5-f59e0b" alt="Version 2.0.0-alpha.5"></a>
+  <a href="https://github.com/qinyin233/rupora/releases"><img src="https://img.shields.io/badge/version-2.0.0--alpha.6-f59e0b" alt="Version 2.0.0-alpha.6"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.92%2B-000000?logo=rust" alt="Rust 1.92 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="MIT license"></a>
 </p>
@@ -26,7 +26,7 @@
 </p>
 
 > [!IMPORTANT]
-> [RUPORA 2.0.0-alpha.5](https://github.com/qinyin233/rupora/releases/tag/v2.0.0-alpha.5) 是预发布版。
+> [RUPORA 2.0.0-alpha.6](https://github.com/qinyin233/rupora/releases/tag/v2.0.0-alpha.6) 是预发布版。
 > 可下载 Windows、macOS 和 Linux 安装包。使用前请保留重要文档的独立备份。
 
 ![左侧文稿架、顶部格式工具、中央正文、右侧大纲和底部视图切换](docs/editor-workspace.png)
