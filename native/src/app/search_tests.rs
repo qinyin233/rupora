@@ -61,6 +61,123 @@ fn scan(app: &mut RuporaApp, root: &Path) {
 }
 
 #[test]
+fn find_can_search_the_workspace_without_retyping_or_leaking_a_replace_draft() {
+    for via_keyboard in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("北岸.md"), "cat\n前Cat后").unwrap();
+        let mut app = isolated_app(dir.path());
+        app.new_document();
+        app.insert_text("Cat CAT", EditKind::Other);
+        let source = app.session[0].snapshot_token();
+        app.queue_editor_selection(0..0);
+        scan(&mut app, dir.path());
+        let ctx = context();
+        send(&mut app, &ctx, vec![]);
+        // A previous workspace session searched only a subset.
+        send(
+            &mut app,
+            &ctx,
+            vec![shortcut(), egui::Event::Text("cat".into())],
+        );
+        let tree = results(&mut app, &ctx);
+        send(
+            &mut app,
+            &ctx,
+            vec![target(&tree, "仅已打开", Action::Click)],
+        );
+        let tree = results(&mut app, &ctx);
+        send(
+            &mut app,
+            &ctx,
+            vec![target(&tree, "筛选文件名或路径", Action::Focus)],
+        );
+        drain(&mut app, &ctx);
+        send(&mut app, &ctx, vec![egui::Event::Text("未命名".into())]);
+        results(&mut app, &ctx);
+        send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+        drain(&mut app, &ctx);
+
+        app.replace_query = "不要替换其他文稿".into();
+        app.find_match_case = true;
+        send(
+            &mut app,
+            &ctx,
+            vec![command_key(Key::F), egui::Event::Text("Cat".into())],
+        );
+        drain(&mut app, &ctx);
+        let tree = send(&mut app, &ctx, vec![]);
+        let trigger = if via_keyboard {
+            command_key(Key::Enter)
+        } else {
+            target(&tree, "在工作区搜索", Action::Click)
+        };
+        send(&mut app, &ctx, vec![trigger]);
+        let tree = results(&mut app, &ctx);
+        assert!(!app.find_open);
+        assert_eq!(tree.focus, node(&tree, "搜索正文"));
+        assert_eq!(app.command_query, "Cat");
+        assert_eq!(app.workspace_search.hits.len(), 2);
+        node(&tree, "北岸.md · 第 2 行，第 2 列");
+        assert_eq!(app.session[0].snapshot_token(), source);
+        assert_eq!(app.replace_query, "不要替换其他文稿");
+        send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+        drain(&mut app, &ctx);
+        assert_eq!(app.session[0].content, "Cat CAT");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("北岸.md")).unwrap(),
+            "cat\n前Cat后"
+        );
+    }
+}
+
+#[test]
+fn find_scope_keeps_uncommitted_input_and_overlong_queries_in_the_local_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    app.insert_text("原文", EditKind::Other);
+    app.queue_editor_selection(0..0);
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![command_key(Key::F)]);
+    drain(&mut app, &ctx);
+    let text = "🌱".repeat(257);
+    send(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text(text.clone()), command_key(Key::Enter)],
+    );
+    drain(&mut app, &ctx);
+    assert!(app.find_open && !app.workspace_search.open);
+    assert_eq!(app.find_query, text);
+    assert!(app.status.contains("256"), "{}", app.status);
+    assert!(ctx.memory(|m| m.has_focus(FindField::Query.id())));
+    send(&mut app, &ctx, vec![command_key(Key::A)]);
+    send(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("春雨".into())),
+            command_key(Key::Enter),
+        ],
+    );
+    drain(&mut app, &ctx);
+    assert!(app.find_open && !app.workspace_search.open);
+    assert_eq!(app.find_query, "春雨");
+    send(&mut app, &ctx, vec![command_key(Key::H)]);
+    drain(&mut app, &ctx);
+    send(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("夏".into()), command_key(Key::Enter)],
+    );
+    drain(&mut app, &ctx);
+    assert!(app.find_open && !app.workspace_search.open);
+    assert_eq!(app.replace_query, "夏");
+    assert_eq!(app.session[0].content, "原文");
+}
+
+#[test]
 fn workspace_search_preserves_custom_shortcuts_and_current_document_find() {
     let mut storage = TestAppStorage::default();
     let mut state = PersistedState::default();

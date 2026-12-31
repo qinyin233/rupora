@@ -5,16 +5,17 @@ pub(super) use crate::editing::find::FindIndex;
 use crate::editing::find::MAX_LIVE_QUERY;
 use std::task::Poll;
 
-const SIDE_MARGIN: i8 = 20;
+const COMPACT_MARGIN: i8 = 8;
+const SCOPE_ICON: f32 = 30.;
 const GAP: f32 = 4.0;
 const TOGGLE_WIDTH: f32 = 72.0;
 const CASE_COMPACT: f32 = 36.0;
 const COUNT_MIN: f32 = 60.0;
-// Previous, next and close use the shell's 32-point icon buttons. Keep
-// space for a 100-point query before pinning another side panel.
-const ACTIONS: f32 = 3.0 * 32.0 + TOGGLE_WIDTH + 6.0 * GAP;
+// Leave the query at least 90 points before pinning another side panel.
+// At the minimum window size and 200% zoom the field can shrink to 72.
+const ACTIONS: f32 = 3.0 * 32.0 + TOGGLE_WIDTH + 7.0 * GAP;
 pub(super) const BAR_MIN: f32 =
-    2.0 * SIDE_MARGIN as f32 + ACTIONS + CASE_COMPACT + COUNT_MIN + 100.0;
+    2.0 * COMPACT_MARGIN as f32 + ACTIONS + CASE_COMPACT + COUNT_MIN + SCOPE_ICON + 90.;
 
 pub(super) struct PendingFind {
     selection: Option<std::ops::Range<usize>>,
@@ -316,11 +317,16 @@ impl RuporaApp {
                 input.consume_key(modifiers, Key::Enter);
                 Some((modifiers, repeat))
             })
-            && !modifiers.command
-            && !modifiers.ctrl
-            && !modifiers.alt
         {
-            if field == FindField::Replacement && !modifiers.shift {
+            if modifiers.matches_exact(egui::Modifiers::COMMAND)
+                && field == FindField::Query
+                && !repeat
+                && !fields::busy(ui.ctx())
+            {
+                self.search_from_find();
+            } else if modifiers.command || modifiers.ctrl || modifiers.alt {
+                return response;
+            } else if field == FindField::Replacement && !modifiers.shift {
                 if !repeat {
                     self.replace_current();
                 }
@@ -352,7 +358,10 @@ impl RuporaApp {
         let tooltip = if self.replace_expanded {
             label.to_owned()
         } else {
-            format!("{label} · {}", self.state.key_bindings.replace)
+            format!(
+                "{label} · {}",
+                shortcuts::display_shortcut(ui, &self.state.key_bindings.replace)
+            )
         };
         if toggle.on_hover_text(tooltip).command_clicked() {
             self.replace_expanded = !self.replace_expanded;
@@ -364,6 +373,42 @@ impl RuporaApp {
                 self.find_focus_requested = None;
                 query.request_focus();
             }
+        }
+    }
+
+    fn workspace_button(&mut self, ui: &mut Ui, palette: AppPalette, width: f32) {
+        let button = if width == SCOPE_ICON {
+            ui.add(AppIconButton {
+                icon: AppIcon::WorkspaceSearch,
+                selected: false,
+                palette,
+                size: width,
+            })
+        } else {
+            app_action_button(
+                ui,
+                AppIcon::WorkspaceSearch,
+                "工作区",
+                false,
+                palette,
+                width,
+            )
+        };
+        let label = "在工作区搜索";
+        let key = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND,
+            Key::Enter,
+        ));
+        ui.ctx().accesskit_node_builder(button.id, |node| {
+            node.set_label(label);
+            node.set_description(format!("在查找框按 {key}，沿用查找内容和大小写设置"));
+        });
+        if button
+            .on_hover_text(format!("{label} · 查找框内按 {key}"))
+            .command_clicked()
+            && !fields::busy(ui.ctx())
+        {
+            self.search_from_find();
         }
     }
 
@@ -401,11 +446,16 @@ impl RuporaApp {
             return;
         }
         let palette = app_palette(self.state.dark);
+        let margin = if root.available_width() < 468. {
+            COMPACT_MARGIN
+        } else {
+            20
+        };
         Panel::top("find-and-replace")
             .frame(
                 egui::Frame::new()
                     .fill(palette.canvas)
-                    .inner_margin(Margin::symmetric(SIDE_MARGIN, 8)),
+                    .inner_margin(Margin::symmetric(margin, 8)),
             )
             .show(root, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(GAP);
@@ -417,7 +467,8 @@ impl RuporaApp {
                 };
                 // A fixed slot prevents the controls from jumping as a new
                 // query is counted or the user steps through its matches.
-                let available = width - ACTIONS - case_width;
+                let scope_width = if width < 630. { SCOPE_ICON } else { 92. };
+                let available = width - ACTIONS - case_width - scope_width;
                 let count_width = (available - 100.0).clamp(COUNT_MIN, 116.0);
                 let field_width = (available - count_width).clamp(72.0, 360.0);
                 let mut status = ui
@@ -457,6 +508,7 @@ impl RuporaApp {
                             query.request_focus();
                         }
                         self.replace_toggle(ui, palette, &query);
+                        self.workspace_button(ui, palette, scope_width);
                         let close = app_icon_button(ui, AppIcon::Close, false, "关闭查找", palette);
                         crate::editor_buffer::set_accessible_label(ui.ctx(), close.id, "关闭查找");
                         if close.command_clicked() {

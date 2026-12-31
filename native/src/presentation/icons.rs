@@ -110,6 +110,19 @@ pub(crate) fn paint_app_icon(painter: &egui::Painter, rect: Rect, icon: AppIcon,
             painter.circle_stroke(p(8.6, 8.6), 5.8 * scale, stroke);
             line(&[p(12.7, 12.7), p(17.3, 17.3)]);
         }
+        AppIcon::WorkspaceSearch => {
+            line(&[
+                p(7.0, 16.0),
+                p(2.0, 16.0),
+                p(2.0, 3.5),
+                p(7.6, 3.5),
+                p(9.5, 5.4),
+                p(17.5, 5.4),
+                p(17.5, 8.0),
+            ]);
+            painter.circle_stroke(p(12.0, 12.2), 3.6 * scale, stroke);
+            line(&[p(14.6, 14.8), p(18.0, 18.2)]);
+        }
         AppIcon::Write => {
             // A steel nib, with the slit meeting the vent.
             outline(vec![

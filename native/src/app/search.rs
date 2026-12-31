@@ -412,6 +412,29 @@ impl WorkspaceSearch {
 }
 
 impl RuporaApp {
+    /// Widen a document search without reusing stale path or tab limits.
+    /// Leave replacement text in the local bar, never in the workspace query.
+    pub(super) fn search_from_find(&mut self) {
+        if !self.find_open || self.dialog_open() {
+            return;
+        }
+        if self.find_query.chars().nth(MAX_QUERY).is_some()
+            || self.find_query.contains(['\r', '\n'])
+        {
+            self.status = format!("工作区搜索最多支持 {MAX_QUERY} 个字符，请先缩短为单行查找词");
+            self.find_focus_requested = Some(FindFocus::Restore(FindField::Query));
+            return;
+        }
+        self.close_find();
+        self.command_query.clone_from(&self.find_query);
+        self.workspace_search.options = SearchOptions {
+            match_case: self.find_match_case,
+            ..Default::default()
+        };
+        self.command_selected = None;
+        self.show_workspace_search();
+    }
+
     pub(super) fn open_workspace_search(&mut self) {
         if self.dialog_open() && !self.command_palette_open {
             return;
@@ -436,6 +459,10 @@ impl RuporaApp {
             self.command_query = selection.unwrap_or_else(|| self.workspace_search.query.clone());
             self.command_selected = None;
         }
+        self.show_workspace_search();
+    }
+
+    fn show_workspace_search(&mut self) {
         self.workspace_search.open = true;
         self.command_palette_open = true;
         self.command_focus_requested = true;

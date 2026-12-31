@@ -201,6 +201,7 @@ fn compact_find_keeps_results_visible_and_expandable_at_every_zoom() {
                 "下一个匹配项",
                 "区分大小写",
                 "展开替换",
+                "在工作区搜索",
                 "关闭查找",
             ] {
                 let r = bounds(&tree, label, size);
@@ -234,6 +235,7 @@ fn find_options_keep_their_place_and_report_their_state_to_accesskit() {
             "下一个匹配项",
             "区分大小写",
             toggle,
+            "在工作区搜索",
             "关闭查找",
         ]
         .map(|name| bounds(tree, name, size))

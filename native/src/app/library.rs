@@ -181,7 +181,7 @@ impl RuporaApp {
                     &workspace.root.display().to_string(),
                     if pending.is_none() { 3 } else { 2 },
                 );
-                if control(ui, AppIcon::Search, "搜索工作区", palette) {
+                if control(ui, AppIcon::WorkspaceSearch, "搜索工作区", palette) {
                     action = Some(WorkspaceAction::Search);
                 }
                 if pending.is_none() && control(ui, AppIcon::Refresh, "刷新工作区", palette) {
