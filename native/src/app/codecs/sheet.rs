@@ -187,8 +187,15 @@ impl Picker {
                 "指定编码打开"
             });
             let name = self.path.file_name().unwrap_or_default().to_string_lossy();
-            ui.add(egui::Label::new(RichText::new(name).color(palette.secondary)).truncate())
-                .on_hover_text(self.path.display().to_string());
+            let label = ui.add(
+                egui::Label::new(RichText::new(name).color(palette.secondary))
+                    .truncate()
+                    .show_tooltip_when_elided(false),
+            );
+            ui.ctx().accesskit_node_builder(label.id, |node| {
+                node.set_description(self.path.display().to_string());
+            });
+            path_tooltip(&label, || self.path.display().to_string());
         });
         ui.add_space(10.);
         let mut action = None;

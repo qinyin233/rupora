@@ -850,6 +850,14 @@ fn workspace_file_filters_and_a_result_fit_the_zoomed_minimum_window() {
             .platform_output
             .accesskit_update
             .unwrap();
+        let rows = |tree: &TreeUpdate| {
+            tree.nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::ListBoxOption)
+                .map(|(_, n)| (n.position_in_set().unwrap(), n.bounds().unwrap().height()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&tree), [(1, 54.)]);
         let mut seen = Vec::new();
         for name in [
             "搜索正文",
@@ -878,6 +886,15 @@ fn workspace_file_filters_and_a_result_fit_the_zoomed_minimum_window() {
             }
             seen.push((name, rect));
         }
+        // A single row fits. Moving the keyboard selection should reveal
+        // the next row in full and retire the old click target.
+        let mut step = |key| {
+            editor_frame_at_size(&mut app, &ctx, vec![pressed(key)], size);
+            let out = editor_frame_at_size(&mut app, &ctx, vec![], size);
+            rows(out.platform_output.accesskit_update.as_ref().unwrap())
+        };
+        assert_eq!(step(Key::ArrowDown), [(2, 54.)]);
+        assert_eq!(step(Key::ArrowUp), [(1, 54.)]);
     }
 }
 

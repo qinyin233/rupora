@@ -169,7 +169,10 @@ impl Results {
         let gap = ui.spacing().item_spacing.y;
         let step = self.row_height + gap;
         let height = ((self.max_height + gap) / step).floor().max(1.) * step - gap;
+        // egui's default 64-point minimum can expose a blank sliver of
+        // the next result in a one-row viewport, including to AccessKit.
         let mut scroll = dialog_scroll(ui, height)
+            .min_scrolled_height(self.row_height)
             .id_salt(self.label)
             .animated(false)
             .auto_shrink([false, !self.fixed_height]);

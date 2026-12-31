@@ -420,5 +420,6 @@ pub(super) fn target_row(
         node.set_label(item.label.title.as_str());
         node.set_description(format!("{} · {}", item.badge, item.detail));
     });
-    response.on_hover_text(item.detail)
+    path_tooltip(&response, || item.detail.to_owned());
+    response
 }

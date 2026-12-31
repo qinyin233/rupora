@@ -592,6 +592,103 @@ fn compact_appearance_menu_opens_the_panel_and_resizing_restores_find() {
     }
 }
 
+fn check_hovered_path(app: &mut RuporaApp, ctx: &Context, size: Vec2, rect: egui::accesskit::Rect) {
+    let point = center(rect);
+    editor_frame_at_size(app, ctx, vec![Event::PointerMoved(point)], size);
+    for _ in 0..4 {
+        draw(app, ctx, size);
+    }
+    let tips = ctx.memory(|m| {
+        m.areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|layer| layer.order == egui::Order::Tooltip)
+            .filter_map(|layer| m.area_rect(layer.id))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(tips.len(), 1, "{tips:?}");
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let tip = tips[0];
+    assert!(screen.expand(0.5).contains_rect(tip), "{screen:?} {tip:?}");
+    assert!(
+        f64::from(tip.bottom()) <= rect.y0 || f64::from(tip.top()) >= rect.y1,
+        "{tip:?} {rect:?}"
+    );
+}
+
+#[test]
+fn quick_open_path_tooltip_stays_on_screen_and_clear_of_the_click_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = "湖岸记录和候鸟栖息地调查·".repeat(4);
+    let folder = dir.path().join(&common).join(&common).join("北岸");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("周报.md");
+    fs::write(&path, "北岸").unwrap();
+    let mut app = isolated_app(dir.path());
+    assert!(app.open_paths_now([path]));
+    let detail = app.session[0].path.as_ref().unwrap().display().to_string();
+    app.new_document();
+    app.state.show_sidebar = false;
+    let ctx = context();
+    ctx.set_zoom_factor(2.);
+    ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.);
+    let size = egui::vec2(410., 280.);
+    app.open_quick_open();
+    for _ in 0..6 {
+        draw(&mut app, &ctx, size);
+    }
+    let tree = draw(&mut app, &ctx, size);
+    let (_, row) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::ListBoxOption && n.label() == Some("周报.md"))
+        .unwrap();
+    assert!(row.description().unwrap().ends_with(&detail));
+    let rect = row.bounds().unwrap();
+    check_hovered_path(&mut app, &ctx, size, rect);
+    let point = center(rect);
+    for down in [true, false] {
+        editor_frame_at_size(&mut app, &ctx, mouse(point, down), size);
+    }
+    assert_eq!(app.session.active_index(), Some(0));
+    assert!(app.quick_open.is_none());
+}
+
+#[test]
+fn reopen_encoding_keeps_the_hovered_path_within_the_minimum_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = "湖岸记录和候鸟栖息地调查·".repeat(4);
+    let folder = dir.path().join(&common).join("北岸");
+    fs::create_dir_all(&folder).unwrap();
+    let title = format!("{common}周报.md");
+    let path = folder.join(&title);
+    fs::write(&path, "abc").unwrap();
+    let mut app = isolated_app(dir.path());
+    assert!(app.open_paths_now([path]));
+    app.state.show_sidebar = false;
+    let ctx = context();
+    ctx.set_zoom_factor(2.);
+    ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.);
+    let size = egui::vec2(410., 280.);
+    draw(&mut app, &ctx, size);
+    app.execute(AppCommand::ReopenEncoding);
+    super::panel_input::wait_for(&mut app, &ctx, "3 字节");
+    for _ in 0..6 {
+        draw(&mut app, &ctx, size);
+    }
+    let tree = draw(&mut app, &ctx, size);
+    let (_, name) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Label && n.label().or(n.value()) == Some(title.as_str()))
+        .expect("current filename on the encoding dialog");
+    check_hovered_path(&mut app, &ctx, size, name.bounds().unwrap());
+    let detail = app.session[0].path.as_ref().unwrap().display().to_string();
+    assert_eq!(name.description(), Some(detail.as_str()));
+    bounds(&tree, "取消", size);
+    bounds(&tree, "重新打开", size);
+}
+
 #[test]
 fn a_long_hover_path_does_not_cover_the_shelf_row_or_intercept_the_click() {
     let dir = tempfile::tempdir().unwrap();
