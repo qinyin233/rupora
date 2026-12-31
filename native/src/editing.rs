@@ -465,13 +465,51 @@ pub(crate) fn byte_matches<'a>(
         }
         // ASCII folding cannot change a UTF-8 continuation byte. A matching
         // window therefore always starts and ends at character boundaries.
-        let offset = text.as_bytes()[next..]
-            .windows(query.len())
-            .position(|bytes| bytes.eq_ignore_ascii_case(query.as_bytes()))?;
-        let start = next + offset;
-        next = start + query.len();
+        let rest = &text.as_bytes()[next..];
+        let needle = query.as_bytes();
+        let start = if rest.get(..needle.len())?.eq_ignore_ascii_case(needle) {
+            next
+        } else {
+            next + 1 + short_match(&rest[1..], needle)?
+        };
+        next = start + needle.len();
         Some(start..next)
     })
+}
+
+// Adjacent hits need only one comparison. For other short queries, test a
+// few nearby starts before paying for a byte search across a larger gap.
+#[inline(never)]
+fn short_match(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    const NEAR: usize = 6;
+    let mut start = 0;
+    loop {
+        let rest = &bytes[start..];
+        let near = rest.get(..needle.len() + NEAR).unwrap_or(rest);
+        if let Some(i) = near
+            .windows(needle.len())
+            .position(|w| w.eq_ignore_ascii_case(needle))
+        {
+            return Some(start + i);
+        }
+
+        // In the last rejected window, find one byte that differed. No
+        // later window can match until that byte lines up with the needle.
+        start += NEAR;
+        let window = bytes.get(start..start + needle.len())?;
+        let i = window
+            .iter()
+            .zip(needle)
+            .rposition(|(a, b)| !a.eq_ignore_ascii_case(b))?;
+        let byte = needle[i];
+        let tail = &bytes[start + i + 1..];
+        let skip = if byte.is_ascii_alphabetic() {
+            memchr::memchr2(byte.to_ascii_lowercase(), byte.to_ascii_uppercase(), tail)?
+        } else {
+            memchr::memchr(byte, tail)?
+        };
+        start += 1 + skip;
+    }
 }
 
 // Comparing every starting position with a long needle becomes quadratic
@@ -2821,6 +2859,40 @@ mod tests {
         assert_eq!(text, "é🙂aa中!é🙂aa中!尾");
         assert_eq!(replace_all(&mut text, "", "*", true), 0);
         assert_eq!(text, "é🙂aa中!é🙂aa中!尾");
+    }
+
+    #[test]
+    fn short_folded_matches_and_replacements_follow_literal_utf8_boundaries() {
+        for query in [
+            "A", "aa", "bAa", "aBa", "aaB", "A.", "ToDo", "新X", "k🙂", "🙂.Ab", "A中文", "éCé",
+        ] {
+            for padding in 0..=24 {
+                let hit = query.to_ascii_lowercase();
+                let input = format!(
+                    "{}🙂{hit}{query}甲ÉcÉ。{}!{hit}尾",
+                    "aA".repeat(padding),
+                    "B".repeat(padding)
+                );
+                // ASCII folding preserves each UTF-8 byte offset.
+                let lower = input.to_ascii_lowercase();
+                let expected: Vec<_> = lower
+                    .match_indices(&hit)
+                    .map(|(i, s)| i..i + s.len())
+                    .collect();
+                let actual: Vec<_> = byte_matches(&input, query, false).collect();
+                assert_eq!(actual, expected, "{query:?} with {padding} pairs");
+                let mut output = input.clone();
+                assert_eq!(
+                    replace_all(&mut output, query, "文🙂", false),
+                    expected.len()
+                );
+                let mut reference = input.clone();
+                for range in expected.into_iter().rev() {
+                    reference.replace_range(range, "文🙂");
+                }
+                assert_eq!(output, reference);
+            }
+        }
     }
 
     #[test]

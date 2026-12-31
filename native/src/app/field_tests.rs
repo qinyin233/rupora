@@ -101,6 +101,54 @@ fn expanding_and_collapsing_replace_preserves_drafts_and_the_query_caret() {
 }
 
 #[test]
+fn find_controls_return_to_the_replacement_selection_without_applying_it() {
+    for label in ["区分大小写", "下一个匹配项", "上一个匹配项"] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context();
+        let mut app = isolated_app(dir.path());
+        find(&mut app, &ctx, FindField::Replacement);
+        let mut select_last = pressed(Key::ArrowLeft);
+        if let Event::Key { modifiers, .. } = &mut select_last {
+            modifiers.shift = true;
+        }
+        let tree = send(
+            &mut app,
+            &ctx,
+            vec![Event::Text("草🙂".into()), select_last],
+        );
+        assert_eq!(selected(&ctx, FindField::Replacement.id()), 1..2);
+        match label {
+            "区分大小写" => click(&mut app, &ctx, label),
+            "下一个匹配项" => {
+                send(&mut app, &ctx, vec![target(&tree, label, Action::Click)]);
+            }
+            _ => {
+                send(&mut app, &ctx, vec![target(&tree, label, Action::Focus)]);
+                let focused = send(&mut app, &ctx, vec![]);
+                assert_eq!(focused.focus, node(&focused, label));
+                send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+            }
+        }
+        let tree = send(&mut app, &ctx, vec![Event::Text("木".into())]);
+        assert_eq!(app.find_query, "中", "{label}");
+        assert_eq!(app.replace_query, "草木", "{label}");
+        assert_eq!(tree.focus, node(&tree, "替换为"));
+        assert_eq!(app.session[0].content, "中文🙂中文");
+        if label == "区分大小写" {
+            assert!(app.find_match_case);
+        } else {
+            assert_eq!(app.active_selection(0), 3..4);
+        }
+
+        send(&mut app, &ctx, vec![command_key(Key::F)]);
+        click(&mut app, &ctx, label);
+        send(&mut app, &ctx, vec![Event::Text("新".into())]);
+        assert_eq!(app.find_query, "新");
+        assert_eq!(app.replace_query, "草木");
+    }
+}
+
+#[test]
 fn replace_shortcut_with_no_query_shows_both_fields_and_types_into_find() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context();

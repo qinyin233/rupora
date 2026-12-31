@@ -300,6 +300,12 @@ impl RuporaApp {
             response.request_focus();
         }
         crate::editor_buffer::set_accessible_label(ui.ctx(), field.id(), hint);
+        // A pointer press or Tab can move focus to a button for several
+        // frames before it runs. Keep the last field inside this bar so
+        // navigating a match can resume its exact TextEdit selection.
+        if response.has_focus() {
+            self.find_bar_field = field;
+        }
         // Keep the text field focused. Forwarding Enter to the newly selected
         // document range would replace a match with a newline.
         if response.has_focus()
@@ -471,6 +477,7 @@ impl RuporaApp {
                 let available = width - ACTIONS - case_width - scope_width;
                 let count_width = (available - 100.0).clamp(COUNT_MIN, 116.0);
                 let field_width = (available - count_width).clamp(72.0, 360.0);
+                let mut resume = false;
                 let mut status = ui
                     .horizontal(|ui| {
                         let query = self.find_field(ui, FindField::Query, field_width);
@@ -493,7 +500,7 @@ impl RuporaApp {
                                 .command_clicked()
                             {
                                 self.find_match(forward);
-                                query.request_focus();
+                                resume = true;
                             }
                         }
                         let case = ui
@@ -505,7 +512,7 @@ impl RuporaApp {
                         crate::editor_buffer::set_accessible_label(ui.ctx(), case.id, "区分大小写");
                         if case.command_clicked() {
                             self.find_match_case = !self.find_match_case;
-                            query.request_focus();
+                            resume = true;
                         }
                         self.replace_toggle(ui, palette, &query);
                         self.workspace_button(ui, palette, scope_width);
@@ -520,6 +527,16 @@ impl RuporaApp {
                 if self.find_open {
                     if self.replace_expanded {
                         self.replacement_row(ui, palette, field_width);
+                    }
+                    if resume {
+                        // The release click is outside both fields. Request
+                        // focus only after both TextEdits have handled it.
+                        let field = if self.replace_expanded {
+                            self.find_bar_field
+                        } else {
+                            FindField::Query
+                        };
+                        ui.memory_mut(|m| m.request_focus(field.id()));
                     }
                     // Resolve after both rows. An option or a replacement may
                     // have invalidated the index in this same input pass.

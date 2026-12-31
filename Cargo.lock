@@ -4150,6 +4150,7 @@ dependencies = [
  "image",
  "indexmap",
  "libc",
+ "memchr",
  "mermaid-svg",
  "open",
  "pathdiff",
