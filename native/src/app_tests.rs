@@ -1739,7 +1739,7 @@ fn find_controls_fit_the_minimum_window_beside_a_wide_library() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());
     app.new_document();
-    app.open_find(FindField::Query);
+    app.open_find(FindField::Replacement);
     app.find_query = "很长的查找词🙂".repeat(40);
     app.replace_query = "替换".repeat(40);
     let ctx = Context::default();
@@ -4365,7 +4365,7 @@ fn find_bar_disables_only_the_commands_that_need_a_query() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());
     app.new_document();
-    app.find_open = true;
+    app.open_find(FindField::Replacement);
     let ctx = Context::default();
     ctx.enable_accesskit();
     for query in ["", " ", "🙂", ""] {

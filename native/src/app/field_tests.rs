@@ -73,6 +73,55 @@ fn selected(ctx: &Context, id: egui::Id) -> std::ops::Range<usize> {
 }
 
 #[test]
+fn expanding_and_collapsing_replace_preserves_drafts_and_the_query_caret() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = isolated_app(dir.path());
+    find(&mut app, &ctx, FindField::Query);
+    send(&mut app, &ctx, vec![Event::Text("春风".into())]);
+    send(&mut app, &ctx, vec![pressed(Key::ArrowLeft)]);
+    click(&mut app, &ctx, "展开替换");
+    assert!(ctx.memory(|m| m.has_focus(FindField::Replacement.id())));
+    send(&mut app, &ctx, vec![Event::Text("草木".into())]);
+    send(&mut app, &ctx, vec![preedit("xin")]);
+    click(&mut app, &ctx, "收起替换");
+    assert!(ctx.memory(|m| m.has_focus(FindField::Query.id())));
+    send(&mut app, &ctx, vec![Event::Text("与".into())]);
+    assert_eq!(app.find_query, "春与风");
+    assert_eq!(app.replace_query, "草木");
+    send(&mut app, &ctx, vec![pressed(Key::Escape)]);
+    send(&mut app, &ctx, vec![command_key(Key::F)]);
+    let tree = send(&mut app, &ctx, vec![]);
+    node(&tree, "展开替换");
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("替换为")));
+    send(&mut app, &ctx, vec![command_key(Key::H)]);
+    assert_eq!(selected(&ctx, FindField::Replacement.id()), 0..2);
+    assert_eq!(app.replace_query, "草木");
+    assert_eq!(app.session[0].content, "中文🙂中文");
+}
+
+#[test]
+fn replace_shortcut_with_no_query_shows_both_fields_and_types_into_find() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = isolated_app(dir.path());
+    app.new_document();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![command_key(Key::H), Event::Text("猫".into())],
+    );
+    let tree = send(&mut app, &ctx, vec![]);
+    assert_eq!(tree.focus, node(&tree, "查找内容"));
+    node(&tree, "替换为");
+    node(&tree, "收起替换");
+    assert_eq!(app.find_query, "猫");
+    assert!(app.replace_query.is_empty());
+    assert!(app.session[0].content.is_empty());
+}
+
+#[test]
 fn query_cancel_preserves_original_highlights_selection_and_undo_history() {
     for cancel in [preedit(""), commit(""), pressed(Key::Escape)] {
         let dir = tempfile::tempdir().unwrap();

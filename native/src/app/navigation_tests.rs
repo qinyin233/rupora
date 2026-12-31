@@ -81,6 +81,105 @@ fn with_panels(root: &Path) -> RuporaApp {
 }
 
 #[test]
+fn compact_find_keeps_results_visible_and_expandable_at_every_zoom() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_panels(dir.path());
+    let ctx = context();
+    app.find_query = "不存在的查找内容🙂".repeat(8);
+    app.open_find(FindField::Query);
+    for dark in [false, true] {
+        apply_theme(&ctx, dark);
+        app.state.dark = dark;
+        for zoom in [1., 1.1, 1.2, 1.3, 1.4, 1.5, 1.7, 2.] {
+            ctx.set_zoom_factor(zoom);
+            let size = egui::vec2(820., 560.) / zoom;
+            let tree = draw(&mut app, &ctx, size);
+            let panel = PanelState::load(&ctx, egui::Id::new("find-and-replace"))
+                .unwrap()
+                .outer_rect;
+            assert!(panel.height() <= 54., "find bar {panel:?} at {zoom}");
+            for hidden in ["替换为", "全部替换", "收起替换"] {
+                assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(hidden)));
+            }
+            let mut seen = Vec::new();
+            for label in [
+                "查找内容",
+                "匹配结果：无匹配",
+                "上一个匹配项",
+                "下一个匹配项",
+                "区分大小写",
+                "展开替换",
+                "关闭查找",
+            ] {
+                let r = bounds(&tree, label, size);
+                for &(other, prev) in &seen {
+                    assert!(
+                        r.intersect(prev).area() <= 0.,
+                        "{other} overlaps {label} at {zoom}"
+                    );
+                }
+                seen.push((label, r));
+            }
+            assert!(ctx.memory(|m| m.has_focus(FindField::Query.id())));
+        }
+    }
+}
+
+#[test]
+fn find_options_keep_their_place_and_report_their_state_to_accesskit() {
+    use egui::accesskit::Toggled;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_panels(dir.path());
+    app.session[0].content = "Cat cat CAT".to_owned();
+    app.session[0].update_after_edit();
+    let ctx = context();
+    let size = egui::vec2(410., 280.);
+    app.open_find(FindField::Query);
+    let empty = draw(&mut app, &ctx, size);
+    let buttons = |tree: &TreeUpdate, toggle: &str| {
+        [
+            "上一个匹配项",
+            "下一个匹配项",
+            "区分大小写",
+            toggle,
+            "关闭查找",
+        ]
+        .map(|name| bounds(tree, name, size))
+    };
+    let initial = buttons(&empty, "展开替换");
+    let control = |tree: &TreeUpdate, label: &str| {
+        let n = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .unwrap();
+        (n.1.is_expanded(), n.1.toggled())
+    };
+    assert_eq!(control(&empty, "展开替换").0, Some(false));
+    assert_eq!(control(&empty, "区分大小写").1, Some(Toggled::False));
+    editor_frame_at_size(&mut app, &ctx, vec![Event::Text("cat".into())], size);
+    let matches = draw(&mut app, &ctx, size);
+    node(&matches, "匹配结果：3 处");
+    assert_eq!(buttons(&matches, "展开替换"), initial);
+    let exact = click(&mut app, &ctx, size, &matches, "区分大小写");
+    assert_eq!(control(&exact, "区分大小写").1, Some(Toggled::True));
+    node(&exact, "匹配结果：1 处");
+    let toggle = target(&exact, "展开替换", Action::Click);
+    editor_frame_at_size(&mut app, &ctx, vec![toggle], size);
+    let expanded = draw(&mut app, &ctx, size);
+    assert_eq!(control(&expanded, "收起替换").0, Some(true));
+    assert_eq!(buttons(&expanded, "收起替换"), initial);
+    assert_eq!(expanded.focus, node(&expanded, "替换为"));
+    node(&expanded, "匹配结果：1 处");
+    let collapse = target(&expanded, "收起替换", Action::Click);
+    editor_frame_at_size(&mut app, &ctx, vec![collapse], size);
+    let closed = draw(&mut app, &ctx, size);
+    assert_eq!(closed.focus, node(&closed, "查找内容"));
+    assert_eq!(buttons(&closed, "展开替换"), initial);
+    assert_eq!(app.session[0].content, "Cat cat CAT");
+}
+
+#[test]
 fn zoomed_find_and_toolbar_fit_and_restore_the_pinned_widths() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = with_panels(dir.path());
@@ -113,6 +212,7 @@ fn zoomed_find_and_toolbar_fit_and_restore_the_pinned_widths() {
             "阅读",
             "查找内容",
             "替换为",
+            "收起替换",
             "上一个匹配项",
             "下一个匹配项",
             "区分大小写",

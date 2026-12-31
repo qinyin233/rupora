@@ -6,9 +6,15 @@ use crate::editing::find::MAX_LIVE_QUERY;
 use std::task::Poll;
 
 const SIDE_MARGIN: i8 = 20;
-const FIELD_MIN: f32 = 110.0;
-const ACTIONS_WIDTH: f32 = 278.0;
-pub(super) const BAR_MIN: f32 = 2.0 * SIDE_MARGIN as f32 + FIELD_MIN + ACTIONS_WIDTH;
+const GAP: f32 = 4.0;
+const TOGGLE_WIDTH: f32 = 72.0;
+const CASE_COMPACT: f32 = 36.0;
+const COUNT_MIN: f32 = 60.0;
+// Previous, next and close use the shell's 32-point icon buttons. Keep
+// space for a 100-point query before pinning another side panel.
+const ACTIONS: f32 = 3.0 * 32.0 + TOGGLE_WIDTH + 6.0 * GAP;
+pub(super) const BAR_MIN: f32 =
+    2.0 * SIDE_MARGIN as f32 + ACTIONS + CASE_COMPACT + COUNT_MIN + 100.0;
 
 pub(super) struct PendingFind {
     selection: Option<std::ops::Range<usize>>,
@@ -96,6 +102,7 @@ impl RuporaApp {
         }
         self.editor_surface.cancel_focus_request();
         self.find_open = true;
+        self.replace_expanded |= field == FindField::Replacement;
         self.find_focus_requested = Some(FindFocus::SelectAll(if self.find_query.is_empty() {
             FindField::Query
         } else {
@@ -105,6 +112,7 @@ impl RuporaApp {
 
     pub(super) fn close_find(&mut self) {
         self.find_open = false;
+        self.replace_expanded = false;
         self.pending_find = None;
         self.find_index = FindIndex::default();
         self.find_focus_requested = None;
@@ -323,6 +331,71 @@ impl RuporaApp {
         response
     }
 
+    fn replace_toggle(&mut self, ui: &mut Ui, palette: AppPalette, query: &egui::Response) {
+        let (icon, label) = if self.replace_expanded {
+            (AppIcon::ChevronDown, "收起替换")
+        } else {
+            (AppIcon::ChevronRight, "展开替换")
+        };
+        let toggle = app_action_button(
+            ui,
+            icon,
+            "替换",
+            self.replace_expanded,
+            palette,
+            TOGGLE_WIDTH,
+        );
+        ui.ctx().accesskit_node_builder(toggle.id, |node| {
+            node.set_label(label);
+            node.set_expanded(self.replace_expanded);
+        });
+        let tooltip = if self.replace_expanded {
+            label.to_owned()
+        } else {
+            format!("{label} · {}", self.state.key_bindings.replace)
+        };
+        if toggle.on_hover_text(tooltip).command_clicked() {
+            self.replace_expanded = !self.replace_expanded;
+            if self.replace_expanded && !self.find_query.is_empty() {
+                self.find_focus_requested = Some(FindFocus::SelectAll(FindField::Replacement));
+            } else {
+                // The query is already drawn. Restore its caret without
+                // selecting the draft or leaving focus on a hidden TextEdit.
+                self.find_focus_requested = None;
+                query.request_focus();
+            }
+        }
+    }
+
+    fn replacement_row(&mut self, ui: &mut Ui, palette: AppPalette, field_width: f32) {
+        ui.horizontal(|ui| {
+            let replacement = self.find_field(ui, FindField::Replacement, field_width);
+            let can_replace = !self.find_query.is_empty() && !fields::busy(ui.ctx());
+            if ui
+                .add_enabled(
+                    can_replace,
+                    Button::new(RichText::new("替换").color(palette.accent))
+                        .fill(palette.accent_soft)
+                        .min_size(Vec2::new(64.0, 30.0)),
+                )
+                .command_clicked()
+            {
+                self.replace_current();
+                replacement.request_focus();
+            }
+            if ui
+                .add_enabled(
+                    can_replace,
+                    Button::new("全部替换").min_size(Vec2::new(88.0, 30.0)),
+                )
+                .command_clicked()
+            {
+                self.replace_all_matches();
+                replacement.request_focus();
+            }
+        });
+    }
+
     pub(super) fn find_bar(&mut self, root: &mut Ui) {
         if !self.find_open {
             return;
@@ -332,68 +405,74 @@ impl RuporaApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette.canvas)
-                    .inner_margin(Margin::symmetric(SIDE_MARGIN, 10)),
+                    .inner_margin(Margin::symmetric(SIDE_MARGIN, 8)),
             )
             .show(root, |ui| {
-                let field_width = (ui.available_width() - ACTIONS_WIDTH).clamp(FIELD_MIN, 360.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("查找").size(13.0));
-                    let query = self.find_field(ui, FindField::Query, field_width);
-                    for (icon, forward, label) in [
-                        (AppIcon::ArrowUp, false, "上一个匹配项 · Shift+Enter"),
-                        (AppIcon::ArrowDown, true, "下一个匹配项 · Enter"),
-                    ] {
-                        if ui
-                            .add_enabled(
-                                !self.find_query.is_empty() && !fields::busy(ui.ctx()),
-                                icon_button_widget(icon, false, palette),
+                ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+                let width = ui.available_width();
+                let (case_label, case_width) = if width < 520.0 {
+                    ("Aa", CASE_COMPACT)
+                } else {
+                    ("区分大小写", 96.0)
+                };
+                // A fixed slot prevents the controls from jumping as a new
+                // query is counted or the user steps through its matches.
+                let available = width - ACTIONS - case_width;
+                let count_width = (available - 100.0).clamp(COUNT_MIN, 116.0);
+                let field_width = (available - count_width).clamp(72.0, 360.0);
+                let mut status = ui
+                    .horizontal(|ui| {
+                        let query = self.find_field(ui, FindField::Query, field_width);
+                        let (_, slot) = ui.allocate_space(Vec2::new(count_width, 30.0));
+                        let status = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(slot)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        for (icon, forward, label) in [
+                            (AppIcon::ArrowUp, false, "上一个匹配项 · Shift+Enter"),
+                            (AppIcon::ArrowDown, true, "下一个匹配项 · Enter"),
+                        ] {
+                            if ui
+                                .add_enabled(
+                                    !self.find_query.is_empty() && !fields::busy(ui.ctx()),
+                                    icon_button_widget(icon, false, palette),
+                                )
+                                .on_hover_text(label)
+                                .command_clicked()
+                            {
+                                self.find_match(forward);
+                                query.request_focus();
+                            }
+                        }
+                        let case = ui
+                            .add_sized(
+                                [case_width, 30.0],
+                                Button::selectable(self.find_match_case, case_label),
                             )
-                            .on_hover_text(label)
-                            .command_clicked()
-                        {
-                            self.find_match(forward);
+                            .on_hover_text("区分大小写 · 关闭时忽略英文字母 A–Z 的大小写");
+                        crate::editor_buffer::set_accessible_label(ui.ctx(), case.id, "区分大小写");
+                        if case.command_clicked() {
+                            self.find_match_case = !self.find_match_case;
                             query.request_focus();
                         }
+                        self.replace_toggle(ui, palette, &query);
+                        let close = app_icon_button(ui, AppIcon::Close, false, "关闭查找", palette);
+                        crate::editor_buffer::set_accessible_label(ui.ctx(), close.id, "关闭查找");
+                        if close.command_clicked() {
+                            self.close_find();
+                        }
+                        status
+                    })
+                    .inner;
+                if self.find_open {
+                    if self.replace_expanded {
+                        self.replacement_row(ui, palette, field_width);
                     }
-                    ui.scope(|ui| {
-                        let widgets = &mut ui.visuals_mut().widgets;
-                        widgets.inactive.bg_stroke = egui::Stroke::new(1.0, palette.secondary);
-                        widgets.hovered.bg_stroke = egui::Stroke::new(1.0, palette.accent);
-                        ui.checkbox(&mut self.find_match_case, "区分大小写")
-                            .on_hover_text("关闭时忽略英文字母 A–Z 的大小写。");
-                    });
-                    let close = app_icon_button(ui, AppIcon::Close, false, "关闭查找", palette);
-                    crate::editor_buffer::set_accessible_label(ui.ctx(), close.id, "关闭查找");
-                    if close.command_clicked() {
-                        self.close_find();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("替换").size(13.0));
-                    let replacement = self.find_field(ui, FindField::Replacement, field_width);
-                    let can_replace = !self.find_query.is_empty() && !fields::busy(ui.ctx());
-                    if ui
-                        .add_enabled(
-                            can_replace,
-                            Button::new("替换").min_size(Vec2::new(64.0, 30.0)),
-                        )
-                        .command_clicked()
-                    {
-                        self.replace_current();
-                        replacement.request_focus();
-                    }
-                    if ui
-                        .add_enabled(
-                            can_replace,
-                            Button::new("全部替换").min_size(Vec2::new(88.0, 30.0)),
-                        )
-                        .command_clicked()
-                    {
-                        self.replace_all_matches();
-                        replacement.request_focus();
-                    }
-                    self.show_match_count(ui, palette);
-                });
+                    // Resolve after both rows. An option or a replacement may
+                    // have invalidated the index in this same input pass.
+                    self.show_match_count(&mut status, palette);
+                }
             });
     }
 }
