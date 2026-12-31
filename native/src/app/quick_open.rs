@@ -204,17 +204,21 @@ impl RuporaApp {
         let mut picker = self.quick_open.take().expect("quick open is active");
         let mut open = true;
         let mut choose = None;
-        let max_height = (root.ctx().content_rect().height() - 228.0).clamp(94.0, 404.0);
+        let screen = root.ctx().content_rect();
+        let max_height = (screen.height() - 216.).clamp(98., 404.);
+        let top = if screen.height() < 450. { 8. } else { 40. };
+        let width = (screen.width() - 66.).clamp(220., 510.);
         let palette = app_palette(self.state.dark);
         egui::Window::new("快速打开")
             .id(egui::Id::new("quick-open"))
-            .anchor(egui::Align2::CENTER_TOP, [0., 40.])
-            .default_width((root.ctx().content_rect().width() - 80.0).clamp(240., 510.))
+            .anchor(egui::Align2::CENTER_TOP, [0., top])
+            .default_width(width)
             .collapsible(false)
             .resizable(false)
             .fade_in(false)
             .open(&mut open)
             .show(root.ctx(), |ui| {
+                ui.set_width(width);
                 let id = query_id();
                 let opening = std::mem::take(&mut self.command_focus_requested);
                 if opening {
@@ -268,31 +272,19 @@ impl RuporaApp {
                     });
                     return;
                 }
-                dialog_scroll(ui, max_height)
-                    .id_salt("file-results")
-                    .animated(false)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.ctx().accesskit_node_builder(ui.id(), |node| {
-                            node.set_role(egui::accesskit::Role::ListBox);
-                            node.set_label("匹配文件");
-                        });
-                        for (i, item) in picker.items.iter().enumerate() {
-                            let active = self.command_selected == Some(i);
-                            let row = item_row(ui, item, active, palette).reveal_on_focus();
-                            if active {
-                                ui.ctx().accesskit_node_builder(id, |node| {
-                                    node.set_active_descendant(row.id.accesskit_id())
-                                });
-                                if reveal {
-                                    row.scroll_to_me(None);
-                                }
-                            }
-                            if row.command_clicked() {
-                                choose = Some(i);
-                            }
-                        }
-                    });
+                let click = palette::Results {
+                    label: "匹配文件",
+                    field: id,
+                    max_height,
+                    row_height: ROW_HEIGHT,
+                    fixed_height: false,
+                    selected: self.command_selected,
+                    reveal,
+                }
+                .show(ui, count, |ui, rect, i, active| {
+                    item_row(ui, rect, &picker.items[i], active, palette)
+                });
+                choose = click.or(choose);
                 ui.separator();
                 let counts = if picker.total > count {
                     format!("前 {count} 项，共 {} 项", picker.total)
@@ -325,10 +317,17 @@ impl RuporaApp {
     }
 }
 
-fn item_row(ui: &mut Ui, item: &Item, active: bool, palette: AppPalette) -> egui::Response {
+fn item_row(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    item: &Item,
+    active: bool,
+    palette: AppPalette,
+) -> egui::Response {
     let id = ui.make_persistent_id(("quick-file", &item.target));
     target_row(
         ui,
+        rect,
         id,
         TargetRow {
             label: &item.label,
@@ -353,77 +352,73 @@ pub(super) struct TargetRow<'a> {
 /// Keyboard selection, pointer hit area and spoken description stay together.
 pub(super) fn target_row(
     ui: &mut Ui,
+    rect: egui::Rect,
     id: egui::Id,
     item: TargetRow<'_>,
     active: bool,
     palette: AppPalette,
 ) -> egui::Response {
-    let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), ROW_HEIGHT));
     let response = ui.interact(rect, id, egui::Sense::click());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        if active || response.hovered() {
-            painter.rect_filled(
-                rect,
-                5.,
-                if active {
-                    palette.accent_soft
-                } else {
-                    palette.hover
-                },
-            );
-        }
-        if response.has_focus() {
-            painter.rect_stroke(
-                rect,
-                5.,
-                egui::Stroke::new(1.5, palette.accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let color = if active { palette.accent } else { palette.text };
-        paint_app_icon(
-            painter,
-            egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 18., rect.center().y),
-                Vec2::splat(19.),
-            ),
-            item.icon,
-            color,
+    let painter = ui.painter();
+    if active || response.hovered() {
+        painter.rect_filled(
+            rect,
+            5.,
+            if active {
+                palette.accent_soft
+            } else {
+                palette.hover
+            },
         );
-        let badge = painter.text(
-            egui::pos2(rect.right() - 10., rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            item.badge,
-            egui::FontId::proportional(12.),
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            5.,
+            egui::Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if active { palette.accent } else { palette.text };
+    paint_app_icon(
+        painter,
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 18., rect.center().y),
+            Vec2::splat(19.),
+        ),
+        item.icon,
+        color,
+    );
+    let badge = painter.text(
+        egui::pos2(rect.right() - 10., rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        item.badge,
+        egui::FontId::proportional(12.),
+        palette.secondary,
+    );
+    let x = rect.left() + 36.;
+    let name = item.label;
+    let width = badge.left() - x - 10.;
+    for (label, prefix, y, size, ink) in [
+        (&name.title, name.title_prefix, 13., 14., color),
+        (
+            &name.subtitle,
+            name.subtitle_prefix,
+            32.,
+            12.,
             palette.secondary,
+        ),
+    ] {
+        let text = document_line(ui, label, prefix, width, size, ink);
+        painter.galley(
+            egui::pos2(x, rect.top() + y - text.size().y * 0.5),
+            text,
+            ink,
         );
-        let x = rect.left() + 36.;
-        let name = item.label;
-        let width = badge.left() - x - 10.;
-        for (label, prefix, y, size, ink) in [
-            (&name.title, name.title_prefix, 13., 14., color),
-            (
-                &name.subtitle,
-                name.subtitle_prefix,
-                32.,
-                12.,
-                palette.secondary,
-            ),
-        ] {
-            let text = document_line(ui, label, prefix, width, size, ink);
-            painter.galley(
-                egui::pos2(x, rect.top() + y - text.size().y * 0.5),
-                text,
-                ink,
-            );
-        }
     }
     ui.ctx().accesskit_node_builder(id, |node| {
-        node.set_role(egui::accesskit::Role::ListBoxOption);
         node.set_label(item.label.title.as_str());
         node.set_description(format!("{} · {}", item.badge, item.detail));
-        node.set_selected(active);
     });
     response.on_hover_text(item.detail)
 }

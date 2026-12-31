@@ -81,6 +81,98 @@ fn with_panels(root: &Path) -> RuporaApp {
 }
 
 #[test]
+fn command_picker_exposes_only_visible_results_and_rejects_stale_clicks() {
+    let dir = tempfile::tempdir().unwrap();
+    for size in [Vec2::new(820., 560.), Vec2::new(410., 280.)] {
+        let ctx = context();
+        let mut app = with_panels(dir.path());
+        app.state.show_outline = false;
+        let original = app.session[0].snapshot_token();
+        draw(&mut app, &ctx, size);
+        app.open_command_palette();
+        draw(&mut app, &ctx, size);
+        let tree = draw(&mut app, &ctx, size);
+        let stale = target(&tree, "新建文档", Action::Click);
+        let check = |tree: &TreeUpdate, first: bool| {
+            let mut rows: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::ListBoxOption)
+                .collect();
+            // Updates carry changed nodes in arbitrary order.
+            rows.sort_by(|a, b| {
+                a.1.bounds()
+                    .unwrap()
+                    .y0
+                    .total_cmp(&b.1.bounds().unwrap().y0)
+            });
+            assert!(
+                !rows.is_empty() && rows.len() < 16,
+                "{size:?}: {} exposed",
+                rows.len()
+            );
+            let list = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::ListBox && n.label() == Some("匹配命令"))
+                .unwrap();
+            let count = list.1.size_of_set().unwrap();
+            assert!(count > rows.len());
+            let heading = bounds(tree, "搜索命令", size);
+            for (_, row) in &rows {
+                let rect = row.bounds().unwrap();
+                assert!(
+                    rect.y0 > heading.y1 && rect.y1 < f64::from(size.y) - 22.,
+                    "{rect:?} at {size:?}"
+                );
+                assert!(rect.x0 >= 0. && rect.x1 <= f64::from(size.x), "{rect:?}");
+            }
+            if first {
+                assert_eq!(rows[0].1.label(), Some("新建文档"));
+                assert_eq!(rows[0].1.position_in_set(), Some(1));
+                assert!(rows.iter().all(|(_, n)| n.label() != Some("搜索工作区")));
+            } else {
+                let last = rows.last().unwrap();
+                assert_eq!(last.1.label(), Some("格式：代码块"));
+                assert_eq!(last.1.position_in_set(), Some(count));
+                let field = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+                assert_eq!(field.1.active_descendant(), Some(last.0));
+            }
+        };
+        check(&tree, true);
+        editor_frame_at_size(&mut app, &ctx, vec![pressed(Key::ArrowUp)], size);
+        check(&draw(&mut app, &ctx, size), false);
+        editor_frame_at_size(&mut app, &ctx, vec![Event::Text("搜索工作区".into())], size);
+        let filtered = draw(&mut app, &ctx, size);
+        let result = filtered
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::ListBoxOption && n.label() == Some("搜索工作区"))
+            .unwrap();
+        assert_eq!(result.1.position_in_set(), Some(1));
+        editor_frame_at_size(&mut app, &ctx, vec![stale], size);
+        let tree = draw(&mut app, &ctx, size);
+        assert!(app.command_palette_open && !app.workspace_search.open);
+        assert_eq!(app.session.documents().len(), 1);
+        let pos = center(
+            tree.nodes
+                .iter()
+                .find(|(id, _)| *id == result.0)
+                .unwrap()
+                .1
+                .bounds()
+                .unwrap(),
+        );
+        for down in [true, false] {
+            editor_frame_at_size(&mut app, &ctx, mouse(pos, down), size);
+        }
+        draw(&mut app, &ctx, size);
+        assert!(app.workspace_search.open);
+        assert_eq!(app.session[0].snapshot_token(), original);
+    }
+}
+
+#[test]
 fn compact_find_keeps_results_visible_and_expandable_at_every_zoom() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = with_panels(dir.path());

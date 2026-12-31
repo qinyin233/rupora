@@ -228,48 +228,37 @@ impl Picker {
                 |ui| ui.weak(message),
             );
         } else {
-            dialog_scroll(ui, list_height)
-                .id_salt("link-targets")
-                .animated(false)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.ctx().accesskit_node_builder(ui.id(), |node| {
-                        node.set_role(egui::accesskit::Role::ListBox);
-                        node.set_label(heading);
-                    });
-                    for (i, item) in self.items.iter().enumerate() {
-                        let active = Some(i) == self.selected;
-                        let icon = match &self.source {
-                            Targets::Headings(_) => AppIcon::Heading,
-                            Targets::Files { .. } => AppIcon::File,
-                        };
-                        let row_id = ui.make_persistent_id(("link-target", &item.url));
-                        let row = quick_open::target_row(
-                            ui,
-                            row_id,
-                            quick_open::TargetRow {
-                                label: &item.label,
-                                detail: &item.label.subtitle,
-                                badge: &item.badge,
-                                icon,
-                            },
-                            active,
-                            palette,
-                        )
-                        .reveal_on_focus();
-                        if active {
-                            ui.ctx().accesskit_node_builder(id, |node| {
-                                node.set_active_descendant(row.id.accesskit_id())
-                            });
-                            if reveal {
-                                row.scroll_to_me(None);
-                            }
-                        }
-                        if row.command_clicked() {
-                            pick = Some(i);
-                        }
-                    }
-                });
+            let icon = match &self.source {
+                Targets::Headings(_) => AppIcon::Heading,
+                Targets::Files { .. } => AppIcon::File,
+            };
+            let click = palette::Results {
+                label: heading,
+                field: id,
+                max_height: list_height,
+                row_height: quick_open::ROW_HEIGHT,
+                fixed_height: true,
+                selected: self.selected,
+                reveal,
+            }
+            .show(ui, self.items.len(), |ui, rect, i, active| {
+                let item = &self.items[i];
+                let row_id = ui.make_persistent_id(("link-target", &item.url));
+                quick_open::target_row(
+                    ui,
+                    rect,
+                    row_id,
+                    quick_open::TargetRow {
+                        label: &item.label,
+                        detail: &item.label.subtitle,
+                        badge: &item.badge,
+                        icon,
+                    },
+                    active,
+                    palette,
+                )
+            });
+            pick = click.or(pick);
         }
         ui.separator();
         let count = if self.count > self.items.len() {

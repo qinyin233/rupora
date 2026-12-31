@@ -146,6 +146,83 @@ impl Navigation {
     }
 }
 
+/// One scroll model for the command, file, link and body search lists.
+/// Only build rows in view. An offscreen accessibility target can otherwise
+/// land on the editor behind the dialog when activated by coordinates.
+pub(super) struct Results {
+    pub label: &'static str,
+    pub field: egui::Id,
+    pub max_height: f32,
+    pub row_height: f32,
+    pub fixed_height: bool,
+    pub selected: Option<usize>,
+    pub reveal: bool,
+}
+
+impl Results {
+    pub fn show(
+        self,
+        ui: &mut Ui,
+        count: usize,
+        mut draw: impl FnMut(&mut Ui, egui::Rect, usize, bool) -> egui::Response,
+    ) -> Option<usize> {
+        let gap = ui.spacing().item_spacing.y;
+        let step = self.row_height + gap;
+        let height = ((self.max_height + gap) / step).floor().max(1.) * step - gap;
+        let mut scroll = dialog_scroll(ui, height)
+            .id_salt(self.label)
+            .animated(false)
+            .auto_shrink([false, !self.fixed_height]);
+        if self.reveal {
+            let previous =
+                egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(self.label))
+                    .map_or(0., |s| s.offset.y);
+            let top = self.selected.unwrap_or_default() as f32 * step;
+            let offset = previous.clamp((top + self.row_height - height).max(0.), top);
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        let mut clicked = None;
+        scroll.show_rows(ui, self.row_height, count, |ui, visible| {
+            ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+                node.set_role(egui::accesskit::Role::ListBox);
+                node.set_label(self.label);
+                node.set_size_of_set(count);
+            });
+            for i in visible {
+                let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), self.row_height));
+                // show_rows overscans. A partially visible row is clickable
+                // only inside the viewport, including for assistive technology.
+                let hit = rect.intersect(ui.clip_rect());
+                if !hit.is_positive() || !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let active = self.selected == Some(i);
+                let row = draw(ui, rect, i, active).reveal_on_focus();
+                ui.ctx().accesskit_node_builder(row.id, |node| {
+                    node.set_role(egui::accesskit::Role::ListBoxOption);
+                    node.set_selected(active);
+                    node.set_position_in_set(i + 1);
+                    node.set_bounds(egui::accesskit::Rect {
+                        x0: hit.min.x.into(),
+                        y0: hit.min.y.into(),
+                        x1: hit.max.x.into(),
+                        y1: hit.max.y.into(),
+                    });
+                });
+                if active {
+                    ui.ctx().accesskit_node_builder(self.field, |node| {
+                        node.set_active_descendant(row.id.accesskit_id());
+                    });
+                }
+                if row.command_clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+        clicked
+    }
+}
+
 impl RuporaApp {
     pub(super) fn open_command_palette(&mut self) {
         if self.quick_open.is_some() || self.line_jump.is_some() || self.workspace_search.open {
@@ -188,16 +265,20 @@ impl RuporaApp {
         }
         let mut open = true;
         let mut command = None;
-        let max_height = (root.ctx().content_rect().height() - 240.0).clamp(84.0, 360.0);
+        let screen = root.ctx().content_rect();
+        let max_height = (screen.height() - 220.).clamp(78., 360.);
+        let top = if screen.height() < 450. { 8. } else { 40. };
+        let width = (screen.width() - 66.).clamp(220., 430.);
         egui::Window::new("命令面板")
             .id(egui::Id::new("command-palette"))
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
+            .anchor(egui::Align2::CENTER_TOP, [0., top])
             .fade_in(false)
-            .default_width(460.0)
+            .default_width(width)
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(root.ctx(), |ui| {
+                ui.set_width(width);
                 let id = query_id();
                 let navigation = Navigation::take(ui, id);
                 let response = fields::edit(ui, id, &mut self.command_query, |ui, value| {
@@ -240,49 +321,44 @@ impl RuporaApp {
                     ui.label(RichText::new("没有匹配命令").weak());
                     return;
                 }
-                dialog_scroll(ui, max_height)
-                    .id_salt("command-results")
-                    .auto_shrink([false, true])
-                    .animated(false)
-                    .show(ui, |ui| {
-                        ui.ctx().accesskit_node_builder(ui.id(), |node| {
-                            node.set_role(egui::accesskit::Role::ListBox);
-                            node.set_label("匹配命令");
-                        });
-                        for (i, (label, action)) in filtered.into_iter().enumerate() {
-                            let active = self.command_selected == Some(i);
-                            let retry = match action {
-                                AppCommand::CheckUpdates => self.update_retry_label(ui.ctx()),
-                                _ => None,
-                            };
-                            let label = retry.as_deref().unwrap_or(label);
-                            let shortcut = shortcut_label(action, &self.state.key_bindings)
-                                .map(|binding| shortcuts::display_shortcut(ui, binding))
-                                .unwrap_or_default();
-                            let button = Button::selectable(active, label)
-                                .shortcut_text(shortcut)
-                                .truncate();
-                            let row = ui
-                                .add_sized([ui.available_width(), 26.0], button)
-                                .reveal_on_focus();
-                            ui.ctx().accesskit_node_builder(row.id, |node| {
-                                node.set_role(egui::accesskit::Role::ListBoxOption);
-                                node.set_label(label);
-                                node.set_selected(active);
-                            });
-                            if active {
-                                ui.ctx().accesskit_node_builder(id, |node| {
-                                    node.set_active_descendant(row.id.accesskit_id());
-                                });
-                            }
-                            if reveal && self.command_selected.unwrap_or_default() == i {
-                                row.scroll_to_me(None);
-                            }
-                            if row.command_clicked() {
-                                command = Some(action);
-                            }
-                        }
-                    });
+                let click = Results {
+                    label: "匹配命令",
+                    field: id,
+                    max_height,
+                    row_height: ui.spacing().interact_size.y.max(26.),
+                    fixed_height: false,
+                    selected: self.command_selected,
+                    reveal,
+                }
+                .show(ui, count, |ui, rect, i, active| {
+                    let (name, action) = filtered[i];
+                    let retry = match action {
+                        AppCommand::CheckUpdates => self.update_retry_label(ui.ctx()),
+                        _ => None,
+                    };
+                    let label = retry.as_deref().unwrap_or(name);
+                    let shortcut = shortcut_label(action, &self.state.key_bindings)
+                        .map(|binding| shortcuts::display_shortcut(ui, binding))
+                        .unwrap_or_default();
+                    // Use the command's identity, not its filtered position.
+                    let mut slot = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("palette-row", name))
+                            .max_rect(rect)
+                            .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
+                    );
+                    let row = slot.add(
+                        Button::selectable(active, label)
+                            .shortcut_text(shortcut)
+                            .truncate(),
+                    );
+                    ui.ctx()
+                        .accesskit_node_builder(row.id, |node| node.set_label(label));
+                    row
+                });
+                if let Some(i) = click {
+                    command = Some(filtered[i].1);
+                }
                 ui.separator();
                 ui.weak(format!(
                     "↑ ↓ 选择    Enter 执行    Esc 关闭    ·    {count} 项"

@@ -42,7 +42,6 @@ pub(super) struct WorkspaceSearch {
     pub(super) hits: Vec<Hit>,
     pub(super) progress: Progress,
     error: Option<String>,
-    offset: f32,
     generation: u64,
 }
 
@@ -96,7 +95,6 @@ impl WorkspaceSearch {
             );
             self.progress = Progress::default();
             self.hits.clear();
-            self.offset = 0.;
             self.generation = self.generation.wrapping_add(1);
             self.error = None;
             app.command_selected = None;
@@ -362,53 +360,32 @@ impl WorkspaceSearch {
     }
 
     fn list(
-        &mut self,
+        &self,
         ui: &mut Ui,
         palette: AppPalette,
         selected: Option<usize>,
         reveal: bool,
     ) -> Option<usize> {
-        let mut choose = None;
-        let gap = ui.spacing().item_spacing.y;
-        let available =
-            (ui.ctx().content_rect().bottom() - ui.cursor().top() - 62.).clamp(HEIGHT, 426.);
-        let height = ((available + gap) / (HEIGHT + gap)).floor() * (HEIGHT + gap) - gap;
-        let count = self.hits.len();
-        let mut scroll = dialog_scroll(ui, height)
-            .id_salt("content-results")
-            .animated(false)
-            .auto_shrink([false, true]);
-        if reveal && let Some(i) = selected {
-            let top = i as f32 * (HEIGHT + ui.spacing().item_spacing.y);
-            self.offset = self.offset.clamp((top + HEIGHT - height).max(0.), top);
-            scroll = scroll.vertical_scroll_offset(self.offset);
+        palette::Results {
+            label: "正文搜索结果",
+            field: active_field(ui),
+            max_height: (ui.ctx().content_rect().bottom() - ui.cursor().top() - 62.)
+                .clamp(HEIGHT, 426.),
+            row_height: HEIGHT,
+            fixed_height: false,
+            selected,
+            reveal,
         }
-        let shown = scroll.show_rows(ui, HEIGHT, count, |ui, visible| {
-            ui.ctx().accesskit_node_builder(ui.id(), |node| {
-                node.set_role(egui::accesskit::Role::ListBox);
-                node.set_label("正文搜索结果");
-            });
-            for i in visible {
-                let active = Some(i) == selected;
-                let Some(row) =
-                    result_row(ui, (self.generation, i), &self.hits[i], active, palette)
-                else {
-                    continue;
-                };
-                let row = row.reveal_on_focus();
-                if active {
-                    ui.ctx().accesskit_node_builder(active_field(ui), |node| {
-                        node.set_active_descendant(row.id.accesskit_id())
-                    });
-                }
-                if row.command_clicked() {
-                    choose = Some(i);
-                }
-            }
-        });
-        self.offset = shown.state.offset.y;
-
-        choose
+        .show(ui, self.hits.len(), |ui, rect, i, active| {
+            result_row(
+                ui,
+                rect,
+                (self.generation, i),
+                &self.hits[i],
+                active,
+                palette,
+            )
+        })
     }
 
     fn tip(&self, workspace: bool) -> &'static str {
@@ -416,12 +393,12 @@ impl WorkspaceSearch {
             "↑ ↓ 选择    Enter 定位    Esc 关闭"
         } else if self.error.is_some() {
             "更改关键词后重试，或按 Esc 关闭"
+        } else if workspace && self.progress.done && self.options.open_only {
+            "关闭「仅已打开」以搜索整个工作区"
         } else if self.progress.done && !self.options.file_filter.trim().is_empty() {
             "试试清除文件筛选，或更改关键词"
         } else if !workspace {
             "打开文件夹后可搜索整个工作区"
-        } else if self.progress.done && self.options.open_only {
-            "关闭「仅已打开」以搜索整个工作区"
         } else if self.query.is_empty() {
             "输入文字查找，支持中文和符号"
         } else if self.progress.done && self.options.match_case {
@@ -563,17 +540,12 @@ impl RuporaApp {
 
 fn result_row(
     ui: &mut Ui,
+    rect: egui::Rect,
     key: (u64, usize),
     hit: &Hit,
     active: bool,
     palette: AppPalette,
-) -> Option<egui::Response> {
-    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), HEIGHT));
-    // show_rows requests overscan around the viewport. Hidden options
-    // must not receive focus or overlap the dialog footer in AccessKit.
-    if !ui.is_rect_visible(rect) {
-        return None;
-    }
+) -> egui::Response {
     let id = ui.make_persistent_id(("content-result", key));
     let row = ui.interact(rect, id, egui::Sense::click());
     let location = format!("{}:{}", hit.line, hit.column);
@@ -589,10 +561,8 @@ fn result_row(
     }
     let excerpt = format!("{}{}{}", hit.before, hit.matched, hit.after);
     ui.ctx().accesskit_node_builder(id, |node| {
-        node.set_role(egui::accesskit::Role::ListBoxOption);
         node.set_label(&*label);
         node.set_description(&*excerpt);
-        node.set_selected(active);
     });
     let painter = ui.painter_at(rect);
     if active || row.hovered() {
@@ -678,5 +648,5 @@ fn result_row(
         rect.width() - 20.,
         37.,
     );
-    Some(row.on_hover_text(format!("{label}\n{excerpt}")))
+    row.on_hover_text(format!("{label}\n{excerpt}"))
 }

@@ -261,6 +261,66 @@ fn send(app: &mut RuporaApp, ctx: &Context, events: Vec<egui::Event>) -> TreeUpd
 }
 
 #[test]
+fn quick_open_picker_exposes_only_visible_results_and_wraps_to_the_last_file() {
+    let directory = tempfile::tempdir().unwrap();
+    for i in 0..32 {
+        fs::write(directory.path().join(format!("书稿{i:02}.md")), "正文").unwrap();
+    }
+    let mut app = isolated_app(directory.path());
+    app.new_document();
+    app.open_workspace(directory.path().to_owned());
+    finish_scan(&mut app);
+    app.state.show_sidebar = false;
+    let ctx = context();
+    send(&mut app, &ctx, vec![]);
+    send(
+        &mut app,
+        &ctx,
+        vec![command_key(Key::P), egui::Event::Text("书稿".into())],
+    );
+    for (step, name) in [("first", "书稿00.md"), ("last", "书稿31.md")] {
+        if step == "last" {
+            send(&mut app, &ctx, vec![pressed(Key::ArrowUp)]);
+        }
+        let tree = send(&mut app, &ctx, vec![]);
+        let rows: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::ListBoxOption)
+            .collect();
+        assert!(
+            !rows.is_empty() && rows.len() < 10,
+            "{} exposed",
+            rows.len()
+        );
+        assert!(
+            rows.iter()
+                .all(|(_, n)| n.bounds().is_some_and(|r| r.y0 > 90. && r.y1 < 535.))
+        );
+        let active = rows
+            .iter()
+            .find(|(_, n)| n.is_selected() == Some(true))
+            .unwrap();
+        assert_eq!(active.1.label(), Some(name));
+        assert_eq!(
+            active.1.position_in_set(),
+            Some(if step == "first" { 1 } else { 32 })
+        );
+        assert_eq!(tree.focus, node(&tree, "搜索文稿和文件"));
+    }
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert!(
+        app.session
+            .active()
+            .unwrap()
+            .path
+            .as_ref()
+            .unwrap()
+            .ends_with("书稿31.md")
+    );
+}
+
+#[test]
 fn quick_open_paints_the_different_parts_of_long_titles_and_directories() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = isolated_app(directory.path());

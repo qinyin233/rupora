@@ -561,6 +561,44 @@ fn picker_links_to_the_chosen_workspace_file_with_literal_path_characters() {
 }
 
 #[test]
+fn heading_picker_exposes_only_visible_results_and_keeps_the_last_target_selectable() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let source = format!("开头\n\n{}# 终点\n", "# 清晨\n\n".repeat(45));
+    let mut app = setup(dir.path(), &ctx, ViewMode::Edit, &source, 0..0);
+    app.open_heading_picker();
+    send(&mut app, &ctx, vec![]);
+    send(&mut app, &ctx, vec![pressed(Key::ArrowUp)]);
+    let tree = send(&mut app, &ctx, vec![]);
+    let rows: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::ListBoxOption)
+        .collect();
+    assert!(
+        !rows.is_empty() && rows.len() <= 6,
+        "{} exposed",
+        rows.len()
+    );
+    let last = rows
+        .iter()
+        .max_by(|a, b| {
+            a.1.bounds()
+                .unwrap()
+                .y0
+                .total_cmp(&b.1.bounds().unwrap().y0)
+        })
+        .unwrap();
+    assert_eq!(last.1.label(), Some("终点"));
+    assert_eq!(last.1.position_in_set(), Some(46));
+    assert_eq!(last.1.is_selected(), Some(true));
+    assert_eq!(tree.focus, node(&tree, "搜索标题或锚点"));
+    send(&mut app, &ctx, vec![pressed(Key::Enter)]);
+    assert_eq!(app.link_editor.as_ref().unwrap().draft.destination, "#终点");
+    assert_eq!(app.session[0].content, source);
+}
+
+#[test]
 fn filtering_targets_keeps_the_query_in_place_for_one_or_zero_results() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context();
